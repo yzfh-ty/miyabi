@@ -118,3 +118,39 @@ func subtitleCuesHandler(subtitles SubtitleManager) gin.HandlerFunc {
 		respond(c, cues, err)
 	}
 }
+
+// subtitleAutoHandler explicitly checks one local movie, bypassing its retry timer.
+func subtitleAutoHandler(subtitles SubtitleManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		uri, ok := bindURI[subtitleMovieURI](c)
+		if !ok {
+			return
+		}
+		service, ok := subtitles.(interface {
+			EnsureChinese(context.Context, int) (subtitle.AutoResult, error)
+		})
+		if !ok {
+			c.Status(501)
+			return
+		}
+		result, err := service.EnsureChinese(c.Request.Context(), uri.ID)
+		respond(c, result, err)
+	}
+}
+func subtitleAutoStatusHandler(subtitles SubtitleManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		uri, ok := bindURI[subtitleMovieURI](c)
+		if !ok {
+			return
+		}
+		service, ok := subtitles.(interface {
+			AutoStatus(context.Context, int) (subtitle.AutoResult, error)
+		})
+		if !ok {
+			c.Status(501)
+			return
+		}
+		result, err := service.AutoStatus(c.Request.Context(), uri.ID)
+		respond(c, result, err)
+	}
+}

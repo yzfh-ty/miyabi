@@ -30,3 +30,27 @@ a mapping whose local_dir covers the actual source directory.
 Deployment backups and preserved frontend: /home/yzfh/data/codex/miyabi/backups and web/dist.
 Rollback image on the deployment host: miyabi-upstream:v1.0.3-backup.
 Changing back to the upstream image removes this customization.
+
+## Automatic Chinese subtitles
+
+Commit message: Add automatic Chinese subtitles for local media libraries
+
+Local movies are checked by a separate worker on startup, after scraping, and
+every 30 minutes. Existing valid Chinese tracks are retained; otherwise Simplified
+Chinese is preferred and Traditional Chinese is the fallback. Multi-file movies
+are skipped automatically because whole-movie subtitles cannot safely fit parts.
+Results persist in settings: empty searches retry after 24 hours, errors after
+30 minutes. The library pause control also pauses scheduled checks.
+
+Manual search, preview and download use the existing movie subtitle dialog.
+Downloaded copies now accompany the original local media filename. A new POST
+`/api/library/movies/:id/subtitles/auto` checks one local movie immediately; GET
+on the same path returns its latest check status. No Picix account/API is used.
+
+SubtitleCat parsing supports plain SRT links and language tags in target filenames.
+Only exact HTTPS subtitlecat.com/www.subtitlecat.com /subs/*.srt downloads use a
+provider-specific transport compatible with router fake-IP DNS. Other URLs retain
+the generic SSRF-protected transport. Network proxy settings are reused.
+
+Deployment image: miyabi:local-subtitles-v1.0.3. The official frontend is unchanged.
+Backups for this deployment are under backups/subtitle-deploy-*.

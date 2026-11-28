@@ -110,3 +110,14 @@ func TestRankKeepsOnlyTheMovieAndOrdersByRelevance(t *testing.T) {
 		t.Fatalf("label-prefixed catalogue number did not match: %+v", labelled)
 	}
 }
+
+func TestSubtitleCatPlainLinksAndTargetLanguage(t *testing.T) {
+	body := []byte(`<a href="/subs/1/ABP-123.ja-zh-CN.srt">CN</a><a href="/subs/1/ABP-123.zh-cn-zh-TW.srt">TW</a><a href="/subs/1/ABP-123.zh-cn(by%20transub).srt">CN</a><a href="/subs/1/ABP-123.ja-orig.srt">orig</a>`)
+	results := parseSubtitleCatDetail(body, "ABP-123", "https://subtitlecat.com")
+	if len(results) != 3 {
+		t.Fatalf("results: %+v", results)
+	}
+	if results[0].Language != subtitlemeta.LangSimplifiedChinese || results[1].Language != subtitlemeta.LangTraditionalChinese || results[2].Language != subtitlemeta.LangSimplifiedChinese {
+		t.Fatalf("languages: %+v", results)
+	}
+}

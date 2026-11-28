@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ppxb/miyabi/internal/atomicfile"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -40,11 +41,14 @@ type Service struct {
 	// files serializes the check-then-write steps of Save, Delete and
 	// SyncExport so concurrent calls cannot duplicate a track or resurrect a
 	// deleted copy. Downloads stay outside it.
-	files sync.Mutex
+	files      sync.Mutex
+	localRoots func(context.Context) ([]string, error)
+	autoMu     sync.Mutex
+	wake       chan struct{}
 }
 
 func NewService(db *ent.Client, finder *Finder, dir string, exportDir func() string, notifier MediaNotifier) *Service {
-	return &Service{db: db, finder: finder, dir: dir, exportDir: exportDir, notifier: notifier}
+	return &Service{db: db, finder: finder, dir: dir, exportDir: exportDir, notifier: notifier, wake: make(chan struct{}, 1)}
 }
 
 // Track is a subtitle recorded for a movie. Only downloaded tracks are
@@ -136,7 +140,15 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 	if err != nil && !ent.IsNotFound(err) {
 		return Track{}, fmt.Errorf("check movie subtitles: %w", err)
 	}
-	if existing != nil {
+	if existing != nil && existing.SourceURL == "" && chinese(kind.Language) && !localChineseSubtitle(existing.StoragePath, existing.Format) && validSubtitle(existing.StoragePath, existing.Format) {
+		// Legacy local indexing defaulted unlabelled tracks to Chinese. Keep the
+		// original file and reclassify the row so it cannot block a real Chinese track.
+		if err := s.db.Subtitle.UpdateOne(existing).SetLanguage("").Exec(ctx); err != nil {
+			return Track{}, err
+		}
+		existing = nil
+	}
+	if existing != nil && validSubtitle(existing.StoragePath, existing.Format) {
 		if existing.SourceURL == "" {
 			return Track{}, domain.E(domain.KindConflict, "影片目录中已有相同语言、版本和格式的本地字幕", nil)
 		}
@@ -144,6 +156,11 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 	}
 	target := subtitlemeta.Target{Dir: filepath.Join(s.dir, strconv.Itoa(movieID)), Stem: nfo.FileStem(record.Code)}
 	destination := target.Path(kind)
+	if existing != nil && existing.StoragePath == destination && fileExists(destination) {
+		if err := os.Rename(destination, destination+".invalid-"+strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
+			return Track{}, err
+		}
+	}
 	if err := writeFile(destination, body); err != nil {
 		return Track{}, err
 	}
@@ -151,22 +168,32 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 	if provider == "" {
 		provider = "online"
 	}
-	saved, err := s.db.Subtitle.Create().SetMovieID(movieID).SetName(filepath.Base(destination)).
-		SetLanguage(string(kind.Language)).SetFormat(kind.Format).SetVersionTag(string(kind.Version)).
-		SetSource(provider).SetSourceURL(offer.URL).SetStoragePath(destination).Save(ctx)
+	var saved *ent.Subtitle
+	if existing != nil {
+		saved, err = s.db.Subtitle.UpdateOne(existing).SetName(filepath.Base(destination)).SetSource(provider).SetSourceURL(offer.URL).SetStoragePath(destination).Save(ctx)
+	} else {
+		saved, err = s.db.Subtitle.Create().SetMovieID(movieID).SetName(filepath.Base(destination)).
+			SetLanguage(string(kind.Language)).SetFormat(kind.Format).SetVersionTag(string(kind.Version)).
+			SetSource(provider).SetSourceURL(offer.URL).SetStoragePath(destination).Save(ctx)
+	}
 	if err != nil {
 		_ = os.Remove(destination)
 		return Track{}, fmt.Errorf("record subtitle: %w", err)
 	}
 	// The track is saved either way; a failed copy is restored by the next
 	// export's SyncExport rather than reported as a failed download.
-	if dir := s.exportMovieDir(record.Code); dir != "" {
-		if err := copyFile(saved.StoragePath, exportPath(dir, record.Code, kind)); err != nil {
-			slog.WarnContext(ctx, "export subtitle copy", "movie_id", movieID, "error", err)
+	targets, targetErr := s.targets(ctx, movieID, record.Code)
+	if targetErr != nil {
+		slog.WarnContext(ctx, "resolve subtitle targets", "error", targetErr)
+	}
+	for _, target := range targets {
+		if err := copySubtitle(saved.StoragePath, target.Path(kind)); err != nil {
+			slog.WarnContext(ctx, "copy subtitle beside local media", "movie_id", movieID, "error", err)
 		} else {
-			s.notify(ctx, dir)
+			s.notify(ctx, target.Dir)
 		}
 	}
+
 	return trackOf(saved), nil
 }
 
@@ -251,16 +278,22 @@ func (s *Service) Delete(ctx context.Context, movieID, trackID int) error {
 	if track.SourceURL == "" {
 		return domain.E(domain.KindInvalid, "本地字幕请在其所在目录中管理", nil)
 	}
-	if err := removeFile(track.StoragePath); err != nil {
+	targets, err := s.targets(ctx, movieID, record.Code)
+	if err != nil {
 		return err
 	}
-	if dir := s.exportMovieDir(record.Code); dir != "" {
-		if exported := exportPath(dir, record.Code, trackKind(track)); exported != track.StoragePath {
+	for _, target := range targets {
+		exported := target.Path(trackKind(track))
+		if exported != track.StoragePath && sameContent(track.StoragePath, exported) {
 			if err := removeFile(exported); err != nil {
 				return err
 			}
+			s.notify(ctx, target.Dir)
 		}
-		defer s.notify(ctx, dir)
+	}
+
+	if err := removeFile(track.StoragePath); err != nil {
+		return err
 	}
 	return s.db.Subtitle.DeleteOne(track).Exec(ctx)
 }
@@ -274,30 +307,37 @@ func (s *Service) SyncExport(ctx context.Context, movieID int) error {
 	if err != nil {
 		return err
 	}
-	dir := s.exportMovieDir(record.Code)
-	if dir == "" {
-		return nil
+	targets, err := s.targets(ctx, movieID, record.Code)
+	if err != nil {
+		return err
 	}
 	tracks, err := s.db.Subtitle.Query().Where(subtitle.MovieIDEQ(movieID), subtitle.SourceURLNEQ("")).All(ctx)
 	if err != nil {
-		return fmt.Errorf("list movie subtitles: %w", err)
+		return err
 	}
-	copied := false
 	var errs []error
-	for _, track := range tracks {
-		destination := exportPath(dir, record.Code, trackKind(track))
-		if destination == track.StoragePath || sameContent(track.StoragePath, destination) {
-			continue
+	for _, target := range targets {
+		copied := false
+		for _, track := range tracks {
+			destination := target.Path(trackKind(track))
+			if destination == track.StoragePath || sameContent(track.StoragePath, destination) {
+				continue
+			}
+			if err := copySubtitle(track.StoragePath, destination); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			copied = true
 		}
-		if err := copyFile(track.StoragePath, destination); err != nil {
-			errs = append(errs, err)
-			continue
+		if copied {
+			s.notify(ctx, target.Dir)
 		}
-		copied = true
 	}
-	if copied {
-		s.notify(ctx, dir)
+	select {
+	case s.wake <- struct{}{}:
+	default:
 	}
+
 	return errors.Join(errs...)
 }
 

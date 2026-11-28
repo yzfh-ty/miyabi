@@ -52,6 +52,7 @@ const (
 
 // App is the composition root assembling services, background workers, and the HTTP server.
 type App struct {
+	subtitles *subtitle.Service
 	cfg       *config.Config
 	logger    *slog.Logger
 	store     *database.Store
@@ -210,6 +211,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	libSvc.SetMediaNotifier(embySvc)
 	subtitleSvc := subtitle.NewService(store.Client, subtitle.NewFinder(networkSvc.ProxyManager()),
 		filepath.Join(cfg.DataDir, "subtitles"), func() string { return exportMgr.Config().EmbyDir }, embySvc)
+	subtitleSvc.ConfigureLocalRoots(sourceSvc.LocalRoots)
 	scrapeSvc := scrape.New(store.Client, driveSvc, metadataSvc, images, taskSvc, scrape.Dependencies{
 		ExportManager: exportMgr, MediaNotifier: embySvc, Subtitles: subtitleSvc, Merger: actorsSvc,
 	})
@@ -257,6 +259,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	}
 
 	return &App{
+		subtitles: subtitleSvc,
 		cfg:       cfg,
 		logger:    logger,
 		store:     store,
@@ -302,6 +305,9 @@ func (a *App) Run(ctx context.Context) error {
 	a.start(ctx)
 
 	var workers sync.WaitGroup
+	if a.subtitles != nil {
+		workers.Go(func() { a.subtitles.RunLocalAuto(ctx, a.logger) })
+	}
 	poolError := make(chan error, len(a.pools))
 	for _, pool := range a.pools {
 		workers.Go(func() {
