@@ -68,3 +68,25 @@ local scrape publication. The event worker polls pending intent only, never the
 whole movie library. No repeated online searches after failures or empty results.
 
 Deployment image: miyabi:local-schedule-v1.0.3.
+
+## Realtime discovery and integrated settings
+
+Commit message: Watch local media directories and integrate discovery settings
+
+Settings → Data → Media library synchronization now contains independent
+realtime monitoring and scheduled fallback controls. Legacy /local-scan-settings
+bookmarks redirect there. Existing settings migrate with realtime monitoring on;
+timed fallback retains its previous value and interval.
+
+Linux inotify watches enabled local sources recursively. New media writes,
+moved-in files and directories are coalesced; newly created media wait for close,
+and media facts must remain unchanged across the debounce window. Existing
+readers do not block discovery. Watches repair after directory moves, overflow,
+or registration failures. Only queued scans are reused, so a running scan cannot
+swallow a later change. Pause retains pending work. Symlink directories are not
+traversed. Other platforms retain scheduled discovery.
+
+The frontend is built from this repository (pnpm install --frozen-lockfile,
+pnpm run build). No prebuilt upstream UI is required anymore. The existing
+first-import/rebuild/manual subtitle event rules remain unchanged.
+Deployment image: miyabi:local-watch-v1.0.3.

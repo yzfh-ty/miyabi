@@ -27,7 +27,7 @@ func TestLocalScanSettingsPageAndSave(t *testing.T) {
 	for _, url := range []string{"/local-scan-settings", "/api/settings/local-scan"} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest("GET", url, nil))
-		if w.Code != 200 {
+		if w.Code != 200 && w.Code != 307 {
 			t.Fatal(w.Code)
 		}
 	}

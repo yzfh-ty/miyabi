@@ -15,6 +15,7 @@ import (
 const localScheduleKey = "library.local_scan_schedule"
 
 type LocalScanSchedule struct {
+	WatchEnabled    bool `json:"watch_enabled"`
 	Enabled         bool `json:"enabled"`
 	IntervalMinutes int  `json:"interval_minutes"`
 }
@@ -30,11 +31,19 @@ func NewLocalScanScheduler(library *Service) *LocalScanScheduler {
 	return &LocalScanScheduler{library: library, wake: make(chan struct{}, 1)}
 }
 func (s *LocalScanScheduler) Config(ctx context.Context) (LocalScanSchedule, error) {
-	cfg, found, err := database.LoadSetting[LocalScanSchedule](ctx, s.library.database, localScheduleKey)
+	cfg, found, err := database.LoadSetting[struct {
+		LocalScanSchedule
+		WatchEnabled *bool `json:"watch_enabled"`
+	}](ctx, s.library.database, localScheduleKey)
 	if !found && err == nil {
-		cfg = LocalScanSchedule{Enabled: true, IntervalMinutes: 30}
+		cfg.LocalScanSchedule = LocalScanSchedule{Enabled: true, IntervalMinutes: 30}
 	}
-	return cfg, err
+	if cfg.WatchEnabled == nil {
+		cfg.LocalScanSchedule.WatchEnabled = true
+	} else {
+		cfg.LocalScanSchedule.WatchEnabled = *cfg.WatchEnabled
+	}
+	return cfg.LocalScanSchedule, err
 }
 func (s *LocalScanScheduler) Update(ctx context.Context, cfg LocalScanSchedule) error {
 	if cfg.IntervalMinutes < 1 || cfg.IntervalMinutes > 10080 {

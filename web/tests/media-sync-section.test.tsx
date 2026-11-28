@@ -16,6 +16,8 @@ const state = vi.hoisted(() => ({
   scanActive: null as Record<string, unknown> | null
 }))
 
+vi.mock('@/features/settings/local-discovery-settings', () => ({ LocalDiscoverySettings: () => null }))
+
 vi.mock('@/api/library', () => ({
   useLibraryPending: () => ({ data: { count: 1 } }),
   useFailedRescrapeCount: () => ({ data: { count: state.failedCount }, isPending: false }),

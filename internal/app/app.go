@@ -311,6 +311,7 @@ func (a *App) Run(ctx context.Context) error {
 	var workers sync.WaitGroup
 	if a.localSchedule != nil {
 		workers.Go(func() { a.localSchedule.Run(ctx, a.logger) })
+		workers.Go(func() { a.localSchedule.Watch(ctx, a.logger) })
 	}
 	if a.subtitles != nil {
 		workers.Go(func() { a.subtitles.RunLocalAuto(ctx, a.logger) })
