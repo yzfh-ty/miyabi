@@ -143,6 +143,20 @@ func (service *Service) submissions(ctx context.Context, records []*ent.OfflineD
 			Error:       record.Error,
 			Phase:       "available",
 		}
+		if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" {
+			item.OrganizeTargetID = record.Recovery.OrganizeTargetID
+			item.Phase = "organizing"
+			item.Processing = record.Status == offlinedownload.StatusRunning
+			item.CanSwitch = false
+			item.CanCancel = record.Status == offlinedownload.StatusRunning
+			if record.Recovery.Organized {
+				item.Phase = "organized"
+				item.Processing = false
+			} else if record.Progress < 100 {
+				item.Phase = "downloading"
+			}
+			continue
+		}
 		if source == nil || source.AccountID != record.AccountID || source.Directory.ID != record.DirectoryID {
 			continue
 		}

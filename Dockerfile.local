@@ -1,5 +1,5 @@
 ARG MIYABI_BASE=ghcr.io/ppxb/miyabi:v1.0.3
 FROM ${MIYABI_BASE}
 COPY build/miyabi /app/miyabi
-LABEL org.opencontainers.image.version="v1.0.3-local-watch.1"
-LABEL org.opencontainers.image.revision="f320315-local-watch.1"
+LABEL org.opencontainers.image.version="v1.0.3-cloud-organize-test.1"
+LABEL org.opencontainers.image.revision="022a5eb-cloud-organize-test.1"

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/storagesource"
@@ -124,6 +125,13 @@ func (s *Service) LibrarySources(ctx context.Context) ([]domain.LibrarySource, e
 			continue
 		}
 		accountID := strings.TrimSpace(src.Config["account_id"])
+		only, _, err := database.LoadSetting[bool](ctx, s.client, "pan.download_only."+accountID)
+		if err != nil {
+			return nil, err
+		}
+		if only {
+			continue
+		}
 		if accountID == "" {
 			continue
 		}

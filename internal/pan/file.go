@@ -111,3 +111,10 @@ func SHA1(body []byte) string {
 	sum := sha1.Sum(body)
 	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }
+
+// Move moves a single file or folder without renaming it.
+// 115 Open API: POST /open/ufile/move (file_ids, to_cid).
+func (client *Client) Move(ctx context.Context, token, fileID, targetID string) error {
+	_, err := apiRequest[apiResponse](client, client.http.R().SetContext(ctx).SetAuthToken(token).SetFormData(map[string]string{"file_ids": fileID, "to_cid": targetID}), http.MethodPost, apiURL+"/open/ufile/move", "file move")
+	return err
+}

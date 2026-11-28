@@ -48,7 +48,7 @@ func (service *Service) warmMetadata(code string) {
 	}()
 }
 
-func (service *Service) addForAccount(ctx context.Context, accountID, movieID, hash string) (domain.OfflineSubmission, error) {
+func (service *Service) addForAccount(ctx context.Context, accountID, movieID, hash string, organizeTarget ...string) (domain.OfflineSubmission, error) {
 	hash = strings.ToLower(hash)
 	code, err := service.resolveMagnet(ctx, movieID, hash)
 	if err != nil {
@@ -74,6 +74,22 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 		return domain.OfflineSubmission{}, fmt.Errorf("open 115 account for offline download: %w", err)
 	}
 	directory := source.Directory
+	target := ""
+	if len(organizeTarget) > 0 {
+		target = organizeTarget[0]
+	}
+	only, modeErr := service.drive.DownloadOnly(ctx, accountID)
+	if modeErr != nil {
+		return domain.OfflineSubmission{}, modeErr
+	}
+	if target == "" && only {
+		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "此账号为仅下载整理模式，请使用下载后整理入口", nil)
+	}
+	if target != "" {
+		if err := service.drive.ValidateOrganizeTarget(ctx, accountID, target); err != nil {
+			return domain.OfflineSubmission{}, err
+		}
+	}
 
 	unlock, err := service.operations.Lock(ctx, source.AccountID, hash)
 	if err != nil {
@@ -85,7 +101,11 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 		offlinedownload.AccountIDEQ(source.AccountID), candidateHash(hash),
 		offlinedownload.StatusEQ(offlinedownload.StatusRunning)).First(ctx)
 	if err == nil {
-		if existing.DirectoryID != directory.ID {
+		existingTarget := ""
+		if existing.Recovery != nil {
+			existingTarget = existing.Recovery.OrganizeTargetID
+		}
+		if existing.DirectoryID != directory.ID || existingTarget != target {
 			return domain.OfflineSubmission{}, domain.E(domain.KindConflict, "该磁力正在下载到另一个目录，请先在网盘客户端处理该任务", nil)
 		}
 		return service.submission(ctx, existing, &source)
@@ -122,7 +142,7 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 	// Once a remote mutation starts, finish recording it even if the tab closes.
 	submitContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), service.submitTimeout)
 	defer cancel()
-	state := &download.Recovery{Preferences: prefs, CurrentHash: hash, Action: actionSubmit, SubmissionStarted: true,
+	state := &download.Recovery{OrganizeTargetID: target, Preferences: prefs, CurrentHash: hash, Action: actionSubmit, SubmissionStarted: true,
 		Attempts: []download.Attempt{{Hash: hash, StartedAt: service.now()}}}
 	var created *ent.OfflineDownload
 	if err := service.drive.Commit(submitContext, func(tx *ent.Tx) error {
@@ -145,7 +165,9 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 
 	// Prewarm the metadata cache only after a successful submission, so failed
 	// attempts do not trigger a wasted metadata scrape.
-	service.warmMetadata(code)
+	if target == "" {
+		service.warmMetadata(code)
+	}
 	service.tasks.NotifyOfflineChanged()
 	service.wakeSync()
 	created, err = service.database.OfflineDownload.Get(submitContext, created.ID)
@@ -153,4 +175,13 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 		return domain.OfflineSubmission{}, err
 	}
 	return service.submission(submitContext, created, &source)
+}
+
+// AddOrganizeForAccount reuses ordinary offline validation/submission/polling,
+// changing only the completion action to a cloud move.
+func (s *Service) AddOrganizeForAccount(ctx context.Context, accountID, code, hash, targetID string) (domain.OfflineSubmission, error) {
+	if targetID == "" {
+		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "请选择整理目标目录", nil)
+	}
+	return s.addForAccount(ctx, accountID, code, hash, targetID)
 }

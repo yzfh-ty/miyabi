@@ -17,6 +17,10 @@ type Attempt struct {
 // Recovery is a durable checkpoint. A replacement is never submitted until
 // removal of its predecessor has succeeded. The task ID remains unchanged.
 type Recovery struct {
+	// OrganizeTargetID selects cloud-only processing; no media indexing follows.
+	OrganizeTargetID  string             `json:"organize_target_id,omitempty"`
+	Organized         bool               `json:"organized,omitempty"`
+	OrganizeError     string             `json:"organize_error,omitempty"`
 	Preferences       magnet.Preferences `json:"preferences"`
 	Attempts          []Attempt          `json:"attempts"`
 	CurrentHash       string             `json:"current_hash"`

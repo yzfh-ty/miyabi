@@ -157,6 +157,13 @@ func New(database *ent.Client, d *drive.Drive, tasks *tasks.Service, images *med
 	}
 	if d != nil && tasks != nil {
 		d.SetMountListener(func(ctx context.Context, event drive.MountEvent) error {
+			only, err := d.DownloadOnly(ctx, event.Source.AccountID)
+			if err != nil {
+				return err
+			}
+			if only {
+				return nil
+			}
 			if event.Source.Directory.ID != "" {
 				if _, err := svc.EnqueueFreshScan(ctx, event.Source); err != nil {
 					return err
@@ -285,6 +292,20 @@ func (s *Service) SetMediaNotifier(notifier export.MediaNotifier) {
 }
 
 func (s *Service) Scan(ctx context.Context, job tasks.Job) error {
+	guard, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
+	if err != nil {
+		return err
+	}
+	if guard.Source.AccountID != domain.LocalAccountID && s.drive != nil {
+		only, err := s.drive.DownloadOnly(ctx, guard.Source.AccountID)
+		if err != nil {
+			return err
+		}
+		if only {
+			return nil
+		}
+	}
+
 	if err := s.scanLock.Lock(ctx); err != nil {
 		return err
 	}

@@ -157,6 +157,16 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 	if input.Completed {
 		return nil
 	}
+	if input.Source.AccountID != "" && input.Source.AccountID != domain.LocalAccountID {
+		only, _, err := database.LoadSetting[bool](ctx, service.db, "pan.download_only."+input.Source.AccountID)
+		if err != nil {
+			return err
+		}
+		if only {
+			return nil
+		}
+	}
+
 	input.Code = codeid.Normalize(input.Code)
 	// Local files are read from disk and need no 115 session.
 	local := input.Source.AccountID == domain.LocalAccountID

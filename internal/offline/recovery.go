@@ -92,6 +92,9 @@ func (s *Service) recoverSource(ctx context.Context, source domain.LibrarySource
 			return errors.Join(append(errs, err)...)
 		}
 		state := recovery(record, prefs)
+		if state.OrganizeTargetID != "" && state.Action == "" {
+			continue
+		}
 		if s.now().Before(state.RetryAt) {
 			continue
 		}

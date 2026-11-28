@@ -59,6 +59,9 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	if requested == actionCancel {
 		state.Action, state.NextHash = actionCancel, ""
 	} else if (requested == actionSwitch || requested == "next") && state.Action == "" {
+		if state.OrganizeTargetID != "" {
+			return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "整理任务不自动切换磁力，请取消后重新添加", nil)
+		}
 		next, err := s.nextCandidate(ctx, record, state)
 		if err != nil {
 			return domain.OfflineSubmission{}, s.deferAction(ctx, record, state, err)
@@ -161,6 +164,14 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 	remote, found, err := s.lookupRemoteTask(ctx, sess, hash, cache)
 	if err != nil {
 		return err
+	}
+	if state.OrganizeTargetID != "" && state.Action == actionCancel && found && remote.Status == pan.OfflineStatusDone {
+		state.Action = ""
+		state.NextHash = ""
+		state.RetryAt = time.Time{}
+		return sess.CommitAccount(ctx, func(tx *ent.Tx) error {
+			return tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusCancelled).SetRecovery(state).ClearError().Exec(ctx)
+		})
 	}
 	if found && remote.Status == pan.OfflineStatusDone {
 		mount, err := s.currentMountFor(ctx, record)

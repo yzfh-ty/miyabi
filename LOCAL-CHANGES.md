@@ -90,3 +90,28 @@ The frontend is built from this repository (pnpm install --frozen-lockfile,
 pnpm run build). No prebuilt upstream UI is required anymore. The existing
 first-import/rebuild/manual subtitle event rules remain unchanged.
 Deployment image: miyabi:local-watch-v1.0.3.
+
+## Cloud-only organization (test deployment)
+
+Commit message: Add cloud-only organization to existing 115 offline workflows
+
+The existing offline download submission, state machine, retry recovery, polling
+and task table are reused. Organize tasks carry a target directory checkpoint;
+completion moves the explicit task folder/file in 115 with its name retained.
+There is no media indexing, scraping, STRM export or subtitle acquisition.
+
+Settings → Download contains the organizer. Log into 115, enable download-only
+account mode BEFORE selecting a staging mount, then select a non-overlapping
+target folder. This account mode excludes mount callbacks, configured cloud
+sources and queued scan/scrape execution from the media library. An account in
+this mode cannot use ordinary scrape-oriented download submission.
+
+Only explicit staging-directory children are moved; ambiguous nested outputs
+remain untouched. Same-name conflicts never intentionally merge or overwrite.
+After a remote move, stable file identity/location is verified before marking
+organized, so retry/restart does not repeat a confirmed move. Cancellation of an
+already downloaded organize task preserves the files and stops organization.
+
+Test container: miyabi-test, http://192.168.2.6:8081, compose and fresh data at
+/home/yzfh/docker/miyabi-test. No production volume or credentials are shared.
+Production deployment requires the user's explicit instruction.
