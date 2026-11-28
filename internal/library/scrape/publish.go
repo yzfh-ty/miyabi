@@ -119,9 +119,8 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 	return nil
 }
 
-// publishLocal completes a movie found in a local source. Its files are read
-// from disk, so there are no remote positions to verify. The Emby export points
-// at this server, which streams local file IDs from disk (see /api/strm/play).
+// publishLocal completes a movie by writing NFO and artwork beside its local
+// media. Existing media names and STRM playback URLs remain unchanged.
 func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input Payload) error {
 	artwork := *input.Artwork
 	poster, err := service.images.ReadURL(artwork.Poster)
@@ -153,43 +152,20 @@ func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input P
 		if len(files) == 0 {
 			return domain.E(domain.KindConflict, "媒体文件索引已变化，请重新扫描", nil)
 		}
-		// The 115 export owns the Emby directory of a movie that also has 115
-		// files; writing local .strm files there would remove its .strm files.
-		shared, err := service.db.File.Query().
-			Where(file.MovieIDEQ(input.MovieID), file.AccountIDNEQ(domain.LocalAccountID)).Exist(ctx)
+		// Local sources keep their original media and playback URLs. Only write
+		// metadata beside each indexed file, including files in the export root.
+		var paths []string
+		for _, entry := range files {
+			if !withinDir(input.Source.Directory.ID, entry.Path) {
+				return fmt.Errorf("local media is outside its source: %s", entry.Path)
+			}
+			paths = append(paths, entry.Path)
+		}
+		directories, err := export.WriteLocalSidecars(paths, input.Document, poster, fanart)
 		if err != nil {
 			return err
 		}
-		exported := !shared && cfg.Validate() == nil
-		videos := make([]pan.File, 0, len(files))
-		for _, entry := range files {
-			// Files inside the export directory are already Emby's; exporting
-			// them would overwrite a .strm with a link to itself.
-			if exported && withinDir(cfg.EmbyDir, entry.Path) {
-				exported = false
-			}
-			videos = append(videos, pan.File{ID: entry.FileID, Name: entry.Name, Size: entry.Size})
-		}
-		// Without an export, keep the snapshot describing the existing one so its
-		// owner can still find and replace it.
-		var snapshot *domain.MetadataSnapshot
-		oldDir := ""
-		if exported {
-			snapshot = &domain.MetadataSnapshot{
-				Code:          input.Code,
-				AccountID:     input.Source.AccountID,
-				DirectoryID:   input.Source.Directory.ID,
-				PosterVersion: input.PosterVersion,
-				Videos:        VideoFingerprint(videos),
-			}
-			if _, err := export.WriteMedia(cfg, input.Code, input.Document, videos, poster, fanart); err != nil {
-				return err
-			}
-			if oldDir, err = service.removePreviousExport(ctx, cfg.EmbyDir, record, input.Code); err != nil {
-				return err
-			}
-		}
-		return service.commitPublished(ctx, cfg, job.ID, input, encoded, snapshot, oldDir, exported)
+		return service.commitPublished(ctx, cfg, job.ID, input, encoded, nil, "", false, directories...)
 	}); err != nil {
 		return fmt.Errorf("publish local movie: %w", err)
 	}
@@ -213,7 +189,7 @@ func withinDir(dir, path string) bool {
 // commitPublished marks the movie done with its published artwork and, when its
 // Emby files were written, queues the media server refresh in the same transaction.
 func (service *Service) commitPublished(ctx context.Context, cfg export.Config, jobID int, input Payload,
-	encoded json.RawMessage, snapshot *domain.MetadataSnapshot, oldDir string, exported bool) error {
+	encoded json.RawMessage, snapshot *domain.MetadataSnapshot, oldDir string, exported bool, localDirectories ...string) error {
 	artwork := *input.Artwork
 	return ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
 		update := tx.Movie.UpdateOneID(input.MovieID).SetCode(input.Code).SetMetadata(&input.Document).
@@ -227,6 +203,13 @@ func (service *Service) commitPublished(ctx context.Context, cfg export.Config, 
 		}
 		if err := tx.Task.UpdateOneID(jobID).SetPayload(encoded).Exec(ctx); err != nil {
 			return err
+		}
+		if service.mediaNotifier != nil {
+			for _, dir := range localDirectories {
+				if err := service.mediaNotifier.NotifyUpdatedTx(ctx, tx, dir); err != nil {
+					return err
+				}
+			}
 		}
 		if !exported || service.mediaNotifier == nil || cfg.EmbyDir == "" {
 			return nil

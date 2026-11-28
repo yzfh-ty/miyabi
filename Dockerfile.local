@@ -1,0 +1,4 @@
+FROM ghcr.io/ppxb/miyabi:v1.0.3
+COPY build/miyabi /app/miyabi
+LABEL org.opencontainers.image.version="v1.0.3-local-sidecars.1"
+LABEL org.opencontainers.image.revision="e0920c58b0d5d9294b725c2dc251c235602ac397-local-sidecars.1"

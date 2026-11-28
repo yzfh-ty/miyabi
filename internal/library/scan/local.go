@@ -25,6 +25,7 @@ type LocalScanResult struct {
 	MoviesAdded     int   `json:"movies_added"`
 	NFORead         int   `json:"nfo_read"`
 	PendingMovieIDs []int `json:"-"`
+	rebuild         bool
 }
 
 func (r *LocalScanResult) addPending(movieID int) {
@@ -65,6 +66,11 @@ type dirGroup struct {
 
 // Scan walks rootDir and imports any found media (.strm, .mp4, etc.) into the SQLite database.
 func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResult, error) {
+	return s.ScanMode(ctx, rootDir, false)
+}
+
+// ScanMode can explicitly refresh all matched movies, even with existing NFOs.
+func (s *LocalScanner) ScanMode(ctx context.Context, rootDir string, rebuild bool) (*LocalScanResult, error) {
 	rootDir, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve local directory: %w", err)
@@ -77,7 +83,7 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 		return nil, fmt.Errorf("local path %s is not a directory", rootDir)
 	}
 
-	result := &LocalScanResult{}
+	result := &LocalScanResult{rebuild: rebuild}
 	dirs := make(map[string]*dirGroup)
 
 	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {

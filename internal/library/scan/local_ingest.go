@@ -202,12 +202,12 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				existing, files[media.fileID] = updated, updated
 			}
 			// A stale exported NFO must not undo a manual correction or reassign its files.
-			if existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] {
+			if existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] && !result.rebuild {
 				continue
 			}
 			// Unchanged Miyabi output for a completed movie: its sidecars were not
 			// read and Emby already has the directory.
-			if settled[media.fileID] && existing != nil && existing.MovieID != nil {
+			if !result.rebuild && settled[media.fileID] && existing != nil && existing.MovieID != nil {
 				for _, subPath := range media.subPaths {
 					if err := indexLocalSubtitle(ctx, tx, *existing.MovieID, subPath); err != nil {
 						return err
@@ -216,6 +216,12 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				continue
 			}
 			record := matcher.find(media.code)
+			if result.rebuild && existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] {
+				record, err = tx.Movie.Get(ctx, *existing.MovieID)
+				if err != nil {
+					return err
+				}
+			}
 			if record == nil {
 				// Create lazily so manual corrections and settled exports never
 				// produce a movie row; store the spelling indexMovies would pick
@@ -228,7 +234,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				added++
 			}
 			// An old exported NFO does not mean a failed refresh has recovered.
-			if media.document != nil && record.ScrapeStatus != movie.ScrapeStatusFailed {
+			if !result.rebuild && media.document != nil && record.ScrapeStatus != movie.ScrapeStatusFailed {
 				nfoRead++
 				var current *ent.Movie
 				if err := scrape.SaveMovieMetadata(ctx, tx, record.ID, *media.document); err != nil {
@@ -248,7 +254,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				matcher.add(current)
 				record = current
 			}
-			if media.document == nil && record.ScrapeStatus == movie.ScrapeStatusPending {
+			if result.rebuild || (media.document == nil && record.ScrapeStatus == movie.ScrapeStatusPending) {
 				result.addPending(record.ID)
 			}
 			if media.artwork != (mediaimage.Artwork{}) {

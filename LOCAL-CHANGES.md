@@ -1,0 +1,32 @@
+# Local sidecar support
+
+Patch originally developed and deployed on Miyabi v1.0.3 (e0920c58b0d5d9294b725c2dc251c235602ac397).
+Repository patch rebased onto fork master a6e56744c41c9a474c24bf70e13f9b32fbfef356, including unreleased upstream changes.
+The running container remains the previously deployed v1.0.3 customization.
+Commit message: Fix local STRM sidecar publishing and rebuild task propagation
+
+Local auto-complete writes NFO and artwork beside existing media. Original STRM
+names and contents are preserved. Single-media folders use poster.jpg and
+fanart.jpg; shared folders use per-media artwork names. NFO names match media
+stems. Existing NFO/artwork are replaced only when contents change.
+
+Local rebuild now propagates the rebuild flag, queues completed movies even with
+NFOs, and does not reuse ordinary scrape jobs in place of fresh rebuild jobs.
+Local-only metadata mode remains local-only.
+
+Build dependencies: `go mod download` (requires Go 1.27 or later).
+Validation: `go test -tags dev ./internal/export ./internal/library ./internal/library/scan ./internal/library/scrape ./internal/app`.
+Build: `CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags='-s -w' -o build/miyabi ./cmd`.
+Image: `docker build --pull=false -f Dockerfile.local -t miyabi:local-sidecars-v1.0.3 .`.
+Before building, provide the v1.0.3 frontend in web/dist (the deployed build used the installed official frontend assets).
+The standard Dockerfile can rebuild the frontend from web/.
+
+Compose: /home/yzfh/docker/miyabi/docker-compose.yml.
+Source STRMs: /media/zl/miyabi inside the container.
+Emby notifications remain disabled in the current deployment. If enabled later,
+use matching /media paths in both containers and an empty media_path, or configure
+a mapping whose local_dir covers the actual source directory.
+
+Deployment backups and preserved frontend: /home/yzfh/data/codex/miyabi/backups and web/dist.
+Rollback image on the deployment host: miyabi-upstream:v1.0.3-backup.
+Changing back to the upstream image removes this customization.

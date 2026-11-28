@@ -36,3 +36,6 @@ web/tests
 Dockerfile*
 README.md
 AGENTS.md
+
+!build
+!build/miyabi
