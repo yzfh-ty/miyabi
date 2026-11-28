@@ -52,21 +52,22 @@ const (
 
 // App is the composition root assembling services, background workers, and the HTTP server.
 type App struct {
-	subtitles *subtitle.Service
-	cfg       *config.Config
-	logger    *slog.Logger
-	store     *database.Store
-	server    *http.Server
-	pools     []*tasks.Pool
-	offline   *offline.Service
-	monitors  *monitor.Service
-	driveSvc  *drive.Drive
-	play      *playback.Service
-	catalogue *catalogue.Service
-	metadata  *metadata.Service
-	embySvc   *emby.Service
-	library   *library.Service
-	export    *export.Manager
+	subtitles     *subtitle.Service
+	localSchedule *library.LocalScanScheduler
+	cfg           *config.Config
+	logger        *slog.Logger
+	store         *database.Store
+	server        *http.Server
+	pools         []*tasks.Pool
+	offline       *offline.Service
+	monitors      *monitor.Service
+	driveSvc      *drive.Drive
+	play          *playback.Service
+	catalogue     *catalogue.Service
+	metadata      *metadata.Service
+	embySvc       *emby.Service
+	library       *library.Service
+	export        *export.Manager
 }
 
 // New initializes all services, database connections, and registers task handlers.
@@ -212,6 +213,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	subtitleSvc := subtitle.NewService(store.Client, subtitle.NewFinder(networkSvc.ProxyManager()),
 		filepath.Join(cfg.DataDir, "subtitles"), func() string { return exportMgr.Config().EmbyDir }, embySvc)
 	subtitleSvc.ConfigureLocalRoots(sourceSvc.LocalRoots)
+	localSchedule := library.NewLocalScanScheduler(libSvc)
 	scrapeSvc := scrape.New(store.Client, driveSvc, metadataSvc, images, taskSvc, scrape.Dependencies{
 		ExportManager: exportMgr, MediaNotifier: embySvc, Subtitles: subtitleSvc, Merger: actorsSvc,
 	})
@@ -246,6 +248,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		Sources:        sourceSvc,
 		Actors:         actorsSvc,
 		Subtitles:      subtitleSvc,
+		LocalSchedule:  localSchedule,
 		Frontend:       miyabi.Frontend(),
 		STRMToken:      cfg.STRMToken,
 		TrustedProxies: cfg.TrustedProxies,
@@ -259,21 +262,22 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	}
 
 	return &App{
-		subtitles: subtitleSvc,
-		cfg:       cfg,
-		logger:    logger,
-		store:     store,
-		server:    server,
-		pools:     pools,
-		offline:   offlineSvc,
-		monitors:  monitorSvc,
-		driveSvc:  driveSvc,
-		play:      playSvc,
-		catalogue: catalogueSvc,
-		metadata:  metadataSvc,
-		embySvc:   embySvc,
-		library:   libSvc,
-		export:    exportMgr,
+		subtitles:     subtitleSvc,
+		localSchedule: localSchedule,
+		cfg:           cfg,
+		logger:        logger,
+		store:         store,
+		server:        server,
+		pools:         pools,
+		offline:       offlineSvc,
+		monitors:      monitorSvc,
+		driveSvc:      driveSvc,
+		play:          playSvc,
+		catalogue:     catalogueSvc,
+		metadata:      metadataSvc,
+		embySvc:       embySvc,
+		library:       libSvc,
+		export:        exportMgr,
 	}, nil
 }
 
@@ -305,6 +309,9 @@ func (a *App) Run(ctx context.Context) error {
 	a.start(ctx)
 
 	var workers sync.WaitGroup
+	if a.localSchedule != nil {
+		workers.Go(func() { a.localSchedule.Run(ctx, a.logger) })
+	}
 	if a.subtitles != nil {
 		workers.Go(func() { a.subtitles.RunLocalAuto(ctx, a.logger) })
 	}

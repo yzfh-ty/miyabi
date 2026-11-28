@@ -25,6 +25,7 @@ type LocalScanResult struct {
 	MoviesAdded     int   `json:"movies_added"`
 	NFORead         int   `json:"nfo_read"`
 	PendingMovieIDs []int `json:"-"`
+	NewMovieIDs     []int `json:"-"`
 	rebuild         bool
 }
 

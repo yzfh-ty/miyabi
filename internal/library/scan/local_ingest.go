@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
+	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
@@ -161,6 +162,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 		}
 	}
 	var added, nfoRead int
+	var newMovieIDs []int
 	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
 		records, err := tx.File.Query().Where(file.FileIDIn(fileIDs...)).All(ctx)
 		if err != nil {
@@ -264,6 +266,10 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				}
 			}
 			if existing == nil {
+				newMovieIDs = append(newMovieIDs, record.ID)
+				if err := database.QueueSubtitleEvent(ctx, tx.Client(), record.ID, false); err != nil {
+					return err
+				}
 				created, err := tx.File.Create().SetFileID(media.fileID).SetName(media.name).SetSize(media.size).
 					SetAccountID(domain.LocalAccountID).SetRootID(domain.LocalAccountID).
 					SetPath(media.path).SetMovieID(record.ID).Save(ctx)
@@ -297,6 +303,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 	if err != nil {
 		return fmt.Errorf("ingest local batch starting at %s: %w", batch[0].path, err)
 	}
+	result.NewMovieIDs = append(result.NewMovieIDs, newMovieIDs...)
 	result.MoviesAdded += added
 	result.NFORead += nfoRead
 	return nil

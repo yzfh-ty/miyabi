@@ -198,7 +198,7 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 	if err != nil {
 		return err
 	}
-	// Subtitles are picked by the user; re-exporting only restores their copies.
+	// Existing subtitle copies are restored; acquisition is driven by import/rebuild events.
 	if service.subtitles != nil {
 		if err := service.subtitles.SyncExport(ctx, input.MovieID); err != nil {
 			slog.WarnContext(ctx, "export movie subtitles", "movie_id", input.MovieID, "error", err)

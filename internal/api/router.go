@@ -16,6 +16,7 @@ import (
 )
 
 type Dependencies struct {
+	LocalSchedule  LocalScheduleManager
 	Logger         *slog.Logger
 	Access         AccessGate
 	Catalogue      CatalogueManager
@@ -142,6 +143,11 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.POST("/library/scan", libraryScanHandler(deps.Library, deps.Emby))
 	protected.GET("/library/scrape-failed", libraryScrapeFailedCountHandler(deps.Library))
 	protected.POST("/library/scrape-failed", libraryScrapeFailedHandler(deps.Library))
+	if deps.LocalSchedule != nil {
+		protected.GET("/settings/local-scan", localScheduleGet(deps.LocalSchedule))
+		protected.PUT("/settings/local-scan", localSchedulePut(deps.LocalSchedule))
+		router.GET("/local-scan-settings", authMiddleware(deps.Access), localSchedulePage)
+	}
 	protected.GET("/library/pending", libraryPendingHandler(deps.Library))
 	protected.POST("/library/rebuild", libraryRebuildHandler(deps.Library))
 	protected.GET("/library/artwork/:key", libraryArtworkHandler(deps.Artwork))

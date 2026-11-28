@@ -35,12 +35,10 @@ Changing back to the upstream image removes this customization.
 
 Commit message: Add automatic Chinese subtitles for local media libraries
 
-Local movies are checked by a separate worker on startup, after scraping, and
-every 30 minutes. Existing valid Chinese tracks are retained; otherwise Simplified
-Chinese is preferred and Traditional Chinese is the fallback. Multi-file movies
-are skipped automatically because whole-movie subtitles cannot safely fit parts.
-Results persist in settings: empty searches retry after 24 hours, errors after
-30 minutes. The library pause control also pauses scheduled checks.
+Chinese subtitle checks now run only for durable first-import or rebuild events,
+or a manual request. Ordinary scans, restarts, and elapsed time never re-search
+already checked movies. Failures require a rebuild or manual retry. Pending
+work survives restarts and library pause; metadata must complete before search.
 
 Manual search, preview and download use the existing movie subtitle dialog.
 Downloaded copies now accompany the original local media filename. A new POST
@@ -54,3 +52,19 @@ the generic SSRF-protected transport. Network proxy settings are reused.
 
 Deployment image: miyabi:local-subtitles-v1.0.3. The official frontend is unchanged.
 Backups for this deployment are under backups/subtitle-deploy-*.
+
+## Scheduled local directory discovery
+
+Commit message: Add configurable local scans and event-driven subtitle checks
+
+Open /local-scan-settings to enable/disable scans and configure an interval of
+1–10080 minutes (default enabled, 30 minutes). Settings persist in SQLite and
+changes reset the timer immediately. GET/PUT /api/settings/local-scan exposes
+the same setting. Only enabled local sources are scheduled, using incremental
+scans that reuse active tasks. Existing startup/manual scan behavior remains.
+
+Subtitle events are written atomically with first local file ingestion or
+local scrape publication. The event worker polls pending intent only, never the
+whole movie library. No repeated online searches after failures or empty results.
+
+Deployment image: miyabi:local-schedule-v1.0.3.

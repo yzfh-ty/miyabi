@@ -95,7 +95,7 @@ func TestAutoChineseRecordsNetworkFailure(t *testing.T) {
 		t.Fatalf("%+v %v", result, err)
 	}
 	saved, err := f.service.AutoStatus(t.Context(), f.movieID)
-	if err != nil || saved.Status != "error" || saved.RetryAt.Sub(saved.CheckedAt).Minutes() != 30 {
+	if err != nil || saved.Status != "error" || !saved.RetryAt.IsZero() {
 		t.Fatalf("status: %+v %v", saved, err)
 	}
 }
@@ -146,5 +146,44 @@ func TestUntaggedJapaneseIsNotChinese(t *testing.T) {
 	}
 	if !hasChineseText("這是一個關於開發的問題") {
 		t.Fatal("Traditional Chinese rejected")
+	}
+}
+
+func TestSubtitleEventsDoNotSearchPeriodically(t *testing.T) {
+	f := newSubtitleFixture(t, nil)
+	localFixture(t, f, 1)
+	f.db.Movie.UpdateOneID(f.movieID).SetScrapeStatus("done").ExecX(t.Context())
+	if err := f.service.checkLocal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	initial, _ := f.service.AutoStatus(t.Context(), f.movieID)
+	if !initial.CheckedAt.IsZero() {
+		t.Fatal("startup searched existing movie without event")
+	}
+	if err := f.service.QueueLocal(t.Context(), f.movieID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.checkLocal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := f.service.AutoStatus(t.Context(), f.movieID)
+	if first.CheckedAt.IsZero() || first.Status != "not_found" {
+		t.Fatalf("first event: %+v", first)
+	}
+	f.service.QueueLocal(t.Context(), f.movieID, false)
+	if err := f.service.checkLocal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := f.service.AutoStatus(t.Context(), f.movieID)
+	if !second.CheckedAt.Equal(first.CheckedAt) {
+		t.Fatal("normal scan repeated subtitle search")
+	}
+	f.service.QueueLocal(t.Context(), f.movieID, true)
+	if err := f.service.checkLocal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	third, _ := f.service.AutoStatus(t.Context(), f.movieID)
+	if third.CheckedAt.Equal(first.CheckedAt) {
+		t.Fatal("rebuild did not trigger subtitle search")
 	}
 }

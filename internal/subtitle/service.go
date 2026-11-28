@@ -33,6 +33,7 @@ type MediaNotifier interface {
 // the application data directory; a movie exported as a single .strm also gets
 // a copy beside it so media servers attach the track.
 type Service struct {
+	queueMu   sync.Mutex
 	db        *ent.Client
 	finder    *Finder
 	dir       string
@@ -332,10 +333,6 @@ func (s *Service) SyncExport(ctx context.Context, movieID int) error {
 		if copied {
 			s.notify(ctx, target.Dir)
 		}
-	}
-	select {
-	case s.wake <- struct{}{}:
-	default:
 	}
 
 	return errors.Join(errs...)

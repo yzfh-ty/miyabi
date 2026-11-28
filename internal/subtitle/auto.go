@@ -10,17 +10,20 @@ import (
 	"strings"
 	"time"
 
+	"entgo.io/ent/dialect/sql"
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
+	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
+	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/ent/subtitle"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
 // AutoResult is also the durable record of the latest Chinese subtitle check.
-// Network errors and empty searches have different retry times.
+// Each acquisition is event-driven; there is no scheduled retry search.
 type AutoResult struct {
 	Status    string    `json:"status"`
 	Message   string    `json:"message,omitempty"`
@@ -36,35 +39,62 @@ func (s *Service) AutoStatus(ctx context.Context, id int) (AutoResult, error) {
 	return result, err
 }
 
-// RunLocalAuto is a separate worker, so subtitle requests never block metadata jobs.
+// QueueLocal records only first-import or explicit rebuild events. Normal scans
+// and restarts never create a new acquisition attempt for a checked movie.
+func (s *Service) QueueLocal(ctx context.Context, id int, rebuild bool) error {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if err := database.QueueSubtitleEvent(ctx, s.db, id, rebuild); err != nil {
+		return err
+	}
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// RunLocalAuto only consumes persisted import/rebuild events. The timer resumes
+// pending work after pause or metadata completion; it never searches all movies.
 func (s *Service) RunLocalAuto(ctx context.Context, logger *slog.Logger) {
-	tasks.RunPeriodic(ctx, logger, "check local Chinese subtitles", 30*time.Minute, s.wake, s.checkLocal)
+	tasks.RunPeriodic(ctx, logger, "process local subtitle events", time.Minute, s.wake, s.checkLocal)
 }
 func (s *Service) checkLocal(ctx context.Context) error {
-	if s.localRoots == nil {
-		return nil
-	}
 	paused, err := tasks.LibraryPaused(ctx, s.db)
 	if err != nil || paused {
 		return err
 	}
-	records, err := s.db.Movie.Query().Where(movie.ScrapeStatusEQ(movie.ScrapeStatusDone), movie.HasFilesWith(file.AccountIDEQ(domain.LocalAccountID))).All(ctx)
+	events, err := s.db.Setting.Query().Where(setting.KeyHasPrefix("subtitle.pending.")).All(ctx)
 	if err != nil {
 		return err
 	}
-	for _, record := range records {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for _, event := range events {
+		var id int
+		if _, err := fmt.Sscanf(event.Key, "subtitle.pending.%d", &id); err != nil {
+			continue
 		}
-		previous, err := s.AutoStatus(ctx, record.ID)
+		record, err := s.db.Movie.Query().Where(movie.IDEQ(id)).Only(ctx)
+		if ent.IsNotFound(err) {
+			s.db.Setting.DeleteOneID(event.ID).Exec(ctx)
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		if !previous.RetryAt.IsZero() && previous.RetryAt.After(time.Now()) {
+		if record.ScrapeStatus != movie.ScrapeStatusDone {
 			continue
 		}
-		if _, err := s.EnsureChinese(ctx, record.ID); err != nil && ctx.Err() == nil {
-			slog.WarnContext(ctx, "automatic subtitle check failed", "code", record.Code, "error", err)
+		if _, err := s.EnsureChinese(ctx, id); err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "local subtitle event failed", "code", record.Code, "error", err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Publishers write inside their own transactions, so compare-and-delete
+		// atomically preserves a newer rebuild event arriving during this check.
+		_, err = s.db.Setting.Delete().Where(setting.IDEQ(event.ID), func(sel *sql.Selector) { sel.Where(sql.EQ(sel.C(setting.FieldValue), []byte(event.Value))) }).Exec(ctx)
+		if err != nil && !ent.IsNotFound(err) {
+			return err
 		}
 	}
 	return nil
@@ -79,12 +109,12 @@ func (s *Service) EnsureChinese(ctx context.Context, id int) (result AutoResult,
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	result.CheckedAt = time.Now()
-	result.RetryAt = result.CheckedAt.Add(24 * time.Hour)
+
 	defer func() {
 		if err != nil {
 			result.Status = "error"
 			result.Message = domain.PublicMessage(err)
-			result.RetryAt = result.CheckedAt.Add(30 * time.Minute)
+
 		}
 		if parentCtx.Err() == nil {
 			if saveErr := database.SaveSetting(parentCtx, s.db, autoKey(id), result); saveErr != nil {
@@ -199,7 +229,7 @@ func (s *Service) EnsureChinese(ctx context.Context, id int) (result AutoResult,
 		return result, domain.E(domain.KindUpstream, "中文字幕下载失败", errors.Join(failures...))
 	}
 	result.Status = "not_found"
-	result.Message = "未找到匹配的中文字幕，24 小时后重查"
+	result.Message = "未找到匹配的中文字幕，可手动触发或重建后再查"
 	return result, nil
 }
 func chinese(language subtitlemeta.Language) bool {

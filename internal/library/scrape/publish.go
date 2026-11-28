@@ -192,6 +192,11 @@ func (service *Service) commitPublished(ctx context.Context, cfg export.Config, 
 	encoded json.RawMessage, snapshot *domain.MetadataSnapshot, oldDir string, exported bool, localDirectories ...string) error {
 	artwork := *input.Artwork
 	return ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
+		if input.Source.AccountID == domain.LocalAccountID {
+			if err := database.QueueSubtitleEvent(ctx, tx.Client(), input.MovieID, input.Rebuild); err != nil {
+				return err
+			}
+		}
 		update := tx.Movie.UpdateOneID(input.MovieID).SetCode(input.Code).SetMetadata(&input.Document).
 			SetCover(artwork.Thumbnail).SetPoster(artwork.Poster).SetFanarts([]string{artwork.Fanart}).
 			SetScrapeStatus(movie.ScrapeStatusDone)

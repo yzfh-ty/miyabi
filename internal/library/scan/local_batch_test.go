@@ -349,3 +349,18 @@ func TestLocalArtworkPreparationAllowsWritesAndBlocksPruningUntilCommit(t *testi
 	}
 	scraper.UnlockArtwork()
 }
+
+func TestLocalImportEventOnlyReportsNewMedia(t *testing.T) {
+	scanner := localScannerFixture(t)
+	root := t.TempDir()
+	writeLocalFile(t, root, "ABP-123.strm", []byte("https://example/video"))
+	writeLocalFile(t, root, "ABP-123.nfo", []byte("<movie><num>ABP-123</num><title>Local</title></movie>"))
+	first, err := scanner.Scan(t.Context(), root)
+	if err != nil || len(first.NewMovieIDs) != 1 {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	second, err := scanner.Scan(t.Context(), root)
+	if err != nil || len(second.NewMovieIDs) != 0 {
+		t.Fatalf("repeat: %+v %v", second, err)
+	}
+}
