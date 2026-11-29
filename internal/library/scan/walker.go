@@ -19,6 +19,7 @@ import (
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -35,13 +36,14 @@ func DefaultPacing(ctx context.Context) error {
 
 // Scanner encapsulates the dependencies required to execute library scan jobs.
 type Scanner struct {
-	driveSvc  *drive.Drive
-	db        *ent.Client
-	images    *mediaimage.Cache
-	tasksSvc  *tasks.Service
-	exportMgr *export.Manager
-	pace      func(context.Context) error
-	notifier  export.MediaNotifier
+	driveSvc     *drive.Drive
+	db           *ent.Client
+	images       *mediaimage.Cache
+	tasksSvc     *tasks.Service
+	exportMgr    *export.Manager
+	pace         func(context.Context) error
+	notifier     export.MediaNotifier
+	scrapePolicy *source.Service
 }
 
 // New creates a new Scanner with the provided dependencies.
@@ -50,17 +52,22 @@ func New(driveSvc *drive.Drive, db *ent.Client, images *mediaimage.Cache, tasksS
 		pace = DefaultPacing
 	}
 	return &Scanner{
-		driveSvc:  driveSvc,
-		db:        db,
-		images:    images,
-		tasksSvc:  tasksSvc,
-		exportMgr: exportMgr,
-		pace:      pace,
+		driveSvc:     driveSvc,
+		db:           db,
+		images:       images,
+		tasksSvc:     tasksSvc,
+		exportMgr:    exportMgr,
+		pace:         pace,
+		scrapePolicy: source.New(db, driveSvc),
 	}
 }
 
 func (s *Scanner) SetMediaNotifier(notifier export.MediaNotifier) {
 	s.notifier = notifier
+}
+
+func (s *Scanner) SetScrapePolicy(policy *source.Service) {
+	s.scrapePolicy = policy
 }
 
 // Run executes a library scan job: it walks the media directories, matches NFOs
@@ -113,13 +120,14 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 
 // scanRun holds mutable state for one job; none of it is shared across runs.
 type scanRun struct {
-	scanner     *Scanner
-	session     drive.Session
-	taskID      int
-	payload     *domain.ScanPayload
-	directories []Directory
-	seen        map[string]bool
-	codes       map[string]bool
+	scanner       *Scanner
+	session       drive.Session
+	taskID        int
+	payload       *domain.ScanPayload
+	directories   []Directory
+	seen          map[string]bool
+	codes         map[string]bool
+	scrapeEnabled bool
 	// Persist directory-start counters while its chunks commit independently.
 	checkpointProgress *domain.ScanProgress
 }
@@ -131,6 +139,10 @@ func (r *scanRun) savePage(ctx context.Context, directoryPath string, videos []V
 }
 
 func (r *scanRun) reconcile(ctx context.Context) error {
+	policy := r.scanner.scrapePolicy
+	if policy == nil {
+		policy = source.New(r.scanner.db, r.scanner.driveSvc)
+	}
 	// Cover jobs acquire artwork protection before export configuration and
 	// source protection; keep the same order while restoring cached exports.
 	if r.scanner.images != nil {
@@ -141,13 +153,6 @@ func (r *scanRun) reconcile(ctx context.Context) error {
 	}
 	return r.scanner.exportMgr.WithConfig(func(expCfg export.Config) error {
 		finish := func() error {
-			if err := r.cleanupReassignedExports(ctx, expCfg); err != nil {
-				return err
-			}
-			reusable, err := r.prepareReconcile(ctx, expCfg)
-			if err != nil {
-				return err
-			}
 			// Enqueue decisions must observe a consistent queue; every enqueue
 			// path takes this lock before opening its transaction.
 			if r.scanner.tasksSvc != nil {
@@ -156,8 +161,26 @@ func (r *scanRun) reconcile(ctx context.Context) error {
 				}
 				defer r.scanner.tasksSvc.Queue().Unlock()
 			}
-			return ent.WithTx(ctx, r.scanner.db, func(tx *ent.Tx) error {
-				return r.reconcileTx(ctx, tx, expCfg, reusable)
+			return policy.WithScrapePolicy(ctx, func() error {
+				allowed, err := source.CanScrape(ctx, r.scanner.db, r.payload.Source)
+				if err != nil {
+					return err
+				}
+				r.scrapeEnabled = allowed
+				cfg := expCfg
+				if !allowed {
+					cfg = export.Config{}
+				}
+				if err := r.cleanupReassignedExports(ctx, cfg); err != nil {
+					return err
+				}
+				reusable, err := r.prepareReconcile(ctx, cfg)
+				if err != nil {
+					return err
+				}
+				return ent.WithTx(ctx, r.scanner.db, func(tx *ent.Tx) error {
+					return r.reconcileTx(ctx, tx, cfg, reusable)
+				})
 			})
 		}
 		if r.session != nil {

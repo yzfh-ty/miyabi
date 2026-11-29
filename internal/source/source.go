@@ -4,13 +4,15 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/panaccount"
 	"github.com/ppxb/miyabi/internal/ent/storagesource"
+	"github.com/ppxb/miyabi/internal/syncx"
 )
 
 // Kind identifies how a storage source is reached.
@@ -34,8 +36,9 @@ type Source struct {
 
 // Service persists the configured storage sources, one StorageSource row each.
 type Service struct {
-	client *ent.Client
-	mounts MountProvider
+	client       *ent.Client
+	mounts       MountProvider
+	scrapePolicy syncx.ContextLock
 }
 
 // MountProvider lists every mounted 115 account directory.
@@ -78,22 +81,34 @@ func (s *Service) Replace(ctx context.Context, sources []Source) ([]Source, erro
 		}
 	}
 	// The settings page submits the whole ordered list, so replace every row.
-	err := ent.WithTx(ctx, s.client, func(tx *ent.Tx) error {
-		if _, err := tx.StorageSource.Delete().Exec(ctx); err != nil {
-			return err
-		}
-		builders := make([]*ent.StorageSourceCreate, 0, len(sources))
-		for i, src := range sources {
-			builders = append(builders, tx.StorageSource.Create().
-				SetID(src.ID).SetKind(string(src.Kind)).SetName(src.Name).
-				SetEnabled(src.Enabled).SetConfig(src.Config).SetPosition(i))
-		}
-		return tx.StorageSource.CreateBulk(builders...).Exec(ctx)
+	err := s.WithScrapePolicy(ctx, func() error {
+		return ent.WithTx(ctx, s.client, func(tx *ent.Tx) error {
+			if _, err := tx.StorageSource.Delete().Exec(ctx); err != nil {
+				return err
+			}
+			builders := make([]*ent.StorageSourceCreate, 0, len(sources))
+			for i, src := range sources {
+				builders = append(builders, tx.StorageSource.Create().
+					SetID(src.ID).SetKind(string(src.Kind)).SetName(src.Name).
+					SetEnabled(src.Enabled).SetConfig(src.Config).SetPosition(i))
+			}
+			return tx.StorageSource.CreateBulk(builders...).Exec(ctx)
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
 	return sources, nil
+}
+
+// WithScrapePolicy serializes publishing and enqueue decisions with source
+// configuration changes. Callers acquire export/source/queue locks first.
+func (s *Service) WithScrapePolicy(ctx context.Context, fn func() error) error {
+	if err := s.scrapePolicy.Lock(ctx); err != nil {
+		return err
+	}
+	defer s.scrapePolicy.Unlock()
+	return fn()
 }
 
 // LibrarySources returns the enabled 115 sources that have a mounted directory.
@@ -102,6 +117,13 @@ func (s *Service) LibrarySources(ctx context.Context) ([]domain.LibrarySource, e
 	sources, err := s.List(ctx)
 	if err != nil {
 		return nil, err
+	}
+	return s.librarySources(ctx, sources)
+}
+
+func (s *Service) librarySources(ctx context.Context, sources []Source) ([]domain.LibrarySource, error) {
+	if s.mounts == nil {
+		return []domain.LibrarySource{}, nil
 	}
 	mounted, err := s.mounts.Mounts(ctx)
 	if err != nil {
@@ -125,13 +147,6 @@ func (s *Service) LibrarySources(ctx context.Context) ([]domain.LibrarySource, e
 			continue
 		}
 		accountID := strings.TrimSpace(src.Config["account_id"])
-		only, _, err := database.LoadSetting[bool](ctx, s.client, "pan.download_only."+accountID)
-		if err != nil {
-			return nil, err
-		}
-		if only {
-			continue
-		}
 		if accountID == "" {
 			continue
 		}
@@ -140,6 +155,98 @@ func (s *Service) LibrarySources(ctx context.Context) ([]domain.LibrarySource, e
 		}
 	}
 	return result, nil
+}
+
+// ScrapeSources returns only configured sources explicitly opted into metadata
+// scraping. Local files are scoped by their configured directory, not by the
+// shared local account or the export directory.
+func (s *Service) ScrapeSources(ctx context.Context) ([]domain.LibrarySource, error) {
+	sources, err := s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var enabled []Source
+	result := make([]domain.LibrarySource, 0)
+	for _, src := range sources {
+		if !scrapeEnabled(src) {
+			continue
+		}
+		if src.Kind != KindLocal {
+			enabled = append(enabled, src)
+			continue
+		}
+		if localMetadataOnly(src) {
+			continue
+		}
+		path, err := localDirectory(src)
+		if err != nil {
+			continue
+		}
+		result = append(result, domain.LibrarySource{
+			AccountID: domain.LocalAccountID,
+			Directory: domain.LibraryDirectory{ID: path, Name: "本地目录", Path: path},
+		})
+	}
+	if len(enabled) > 0 {
+		cloud, err := s.librarySources(ctx, enabled)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, cloud...)
+	}
+	return result, nil
+}
+
+// CanScrape checks the current source configuration. Taking the caller's
+// client also lets task completion check the setting inside its transaction.
+func CanScrape(ctx context.Context, client *ent.Client, target domain.LibrarySource) (bool, error) {
+	if target.AccountID == "" || target.Directory.ID == "" {
+		return false, nil
+	}
+	sources, err := New(client, nil).List(ctx)
+	if err != nil {
+		return false, err
+	}
+	provider := target.Provider
+	if provider == "" {
+		provider = string(Kind115)
+	}
+	for _, src := range sources {
+		if !scrapeEnabled(src) {
+			continue
+		}
+		if target.AccountID == domain.LocalAccountID {
+			if src.Kind != KindLocal {
+				continue
+			}
+			path, err := localDirectory(src)
+			if err == nil && path == target.Directory.ID {
+				return true, nil
+			}
+		} else if string(src.Kind) == provider && strings.TrimSpace(src.Config["account_id"]) == target.AccountID {
+			return client.PanAccount.Query().Where(
+				panaccount.AccountIDEQ(target.AccountID), panaccount.ProviderEQ(provider),
+				panaccount.DirectoryIDEQ(target.Directory.ID),
+			).Exist(ctx)
+		}
+	}
+	return false, nil
+}
+
+func scrapeEnabled(src Source) bool {
+	return src.Enabled && src.Config["scrape_enabled"] == "true"
+}
+
+func localDirectory(src Source) (string, error) {
+	path := strings.TrimSpace(src.Config["path"])
+	if path == "" {
+		return "", fmt.Errorf("local source has no directory")
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(path)
 }
 
 // LocalTargets returns the enabled local source directories with their mode.

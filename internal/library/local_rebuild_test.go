@@ -16,7 +16,10 @@ import (
 
 func TestLocalRebuildQueuesCompletedMoviesWithNFO(t *testing.T) {
 	ctx := t.Context()
-	root := t.TempDir()
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, body := range map[string]string{"ABP-123.strm": "https://example/video.mp4", "ABP-123.nfo": "<movie><num>ABP-123</num><title>Old title</title></movie>"} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0600); err != nil {
 			t.Fatal(err)
@@ -27,6 +30,7 @@ func TestLocalRebuildQueuesCompletedMoviesWithNFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	enableLocalScraping(t, store.Client, root)
 	svc := tasks.NewService(store.Client, tasks.NewRegistry())
 	lib := New(store.Client, nil, svc, nil, Options{LocalSources: func(context.Context) ([]domain.LocalScanTarget, error) {
 		return []domain.LocalScanTarget{{Path: root}}, nil

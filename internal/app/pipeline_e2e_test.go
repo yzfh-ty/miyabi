@@ -31,6 +31,7 @@ import (
 	scrapePkg "github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
+	sourcePkg "github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -313,6 +314,7 @@ type pipelineFixture struct {
 	source       domain.LibrarySource
 	dataDir      string
 	embyDir      string
+	sources      *sourcePkg.Service
 }
 
 func newPipelineFixture(t *testing.T) *pipelineFixture {
@@ -334,13 +336,16 @@ func newPipelineFixture(t *testing.T) *pipelineFixture {
 		account: drive.Account, list: drive.List, info: drive.Info,
 		readMetadata: drive.ReadMetadata,
 	}, source)
+	sources := sourcePkg.New(store.Client, d)
+	store.Client.StorageSource.Create().SetID("fixture-cloud").SetKind("115").SetName("Cloud").SetEnabled(true).
+		SetConfig(map[string]string{"account_id": source.AccountID, "scrape_enabled": "true"}).ExecX(ctx)
 
 	images, err := mediaimage.NewCache(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	catalogueClient := &fakeCatalogue{ids: make(map[string]string), details: make(map[string]domain.MovieDetail), cover: fixtureJPEG(t, 600, 400)}
-	library := library.New(store.Client, d, taskSvc, images, library.Options{Pacing: func(context.Context) error { return nil }})
+	library := library.New(store.Client, d, taskSvc, images, library.Options{Pacing: func(context.Context) error { return nil }, ScrapePolicy: sources})
 	discover, err := catalogue.NewWithClients(ctx, store.Client, catalogueClient, nil, library, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -350,6 +355,7 @@ func newPipelineFixture(t *testing.T) *pipelineFixture {
 		return catalogueClient.ids[code]
 	}}, images, taskSvc, scrapePkg.Dependencies{
 		ExportManager: export.NewManager(export.Config{EmbyDir: embyDir, PublicURL: "http://127.0.0.1:8080"}),
+		ScrapePolicy:  sources,
 	})
 	taskSvc.Registry().Register(tasks.NewHandler(tasks.KindScan, library.Scan, library.Finished))
 	taskSvc.Registry().Register(tasks.NewHandler(tasks.KindScrape, scrape.Scrape, scrape.Finished))
@@ -357,6 +363,7 @@ func newPipelineFixture(t *testing.T) *pipelineFixture {
 		store: store, drive: drive, driveService: d, catalogue: catalogueClient, tasks: taskSvc,
 		library: library, discover: discover, scrape: scrape, images: images, source: source,
 		dataDir: dataDir, embyDir: embyDir,
+		sources: sources,
 	}
 }
 

@@ -404,7 +404,7 @@ function SourceDialog({
   const [name, setName] = useState(source.name)
   const [kind, setKind] = useState<SourceKind>(source.kind)
   const [path, setPath] = useState(sourcePath(source))
-  const [scrapeMode, setScrapeMode] = useState(source.config?.scrape_mode ?? 'auto')
+  const [scrapeEnabled, setScrapeEnabled] = useState(source.config?.scrape_enabled === 'true')
   const [enabled, setEnabled] = useState(source.enabled)
   const [nameError, setNameError] = useState<string | null>(null)
   const [pathError, setPathError] = useState<string | null>(null)
@@ -428,7 +428,11 @@ function SourceDialog({
       kind,
       name: name.trim(),
       enabled,
-      config: needsPath ? { ...kept, path: path.trim(), scrape_mode: scrapeMode } : { ...kept }
+      config: {
+        ...kept,
+        ...(needsPath ? { path: path.trim(), scrape_mode: 'auto' } : {}),
+        scrape_enabled: String(scrapeEnabled)
+      }
     })
   }
 
@@ -471,7 +475,13 @@ function SourceDialog({
 
           <Field>
             <FieldLabel>类型</FieldLabel>
-            <Select value={kind} onValueChange={value => setKind(value as SourceKind)}>
+            <Select
+              value={kind}
+              onValueChange={value => {
+                setKind(value as SourceKind)
+                setScrapeEnabled(false)
+              }}
+            >
               <SelectTrigger>
                 <SelectValue>{KIND_LABELS[kind]}</SelectValue>
               </SelectTrigger>
@@ -502,21 +512,6 @@ function SourceDialog({
                 />
                 {pathError ? <FieldError>{pathError}</FieldError> : null}
               </Field>
-
-              <Field>
-                <FieldLabel>刮削方式</FieldLabel>
-                <Select value={scrapeMode} onValueChange={value => value && setScrapeMode(value)}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue>
-                      {scrapeMode === 'local' ? '仅使用本地数据' : '自动补全'}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">自动补全</SelectItem>
-                    <SelectItem value="local">仅使用本地数据</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
             </>
           ) : (
             <FieldDescription>
@@ -536,6 +531,21 @@ function SourceDialog({
               checked={enabled}
               disabled={saving}
               onCheckedChange={checked => setEnabled(checked)}
+            />
+          </Field>
+
+          <Field orientation="horizontal">
+            <FieldContent>
+              <FieldLabel htmlFor="source-scrape-enabled">刮削</FieldLabel>
+              <FieldDescription>
+                默认关闭。开启后补全该源影片的元数据，并生成已配置的导出文件。
+              </FieldDescription>
+            </FieldContent>
+            <Switch
+              id="source-scrape-enabled"
+              checked={scrapeEnabled}
+              disabled={saving}
+              onCheckedChange={setScrapeEnabled}
             />
           </Field>
 

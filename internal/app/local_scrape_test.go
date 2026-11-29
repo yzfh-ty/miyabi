@@ -20,6 +20,8 @@ func TestLocalSourceAutoCompleteScrapesAndExports(t *testing.T) {
 	ctx := t.Context()
 	f.addCatalogueMovie(fixtureDetail())
 	root := t.TempDir()
+	f.store.Client.StorageSource.Create().SetID("fixture-local").SetKind("local").SetName("Local").SetEnabled(true).
+		SetConfig(map[string]string{"path": root, "scrape_enabled": "true"}).ExecX(ctx)
 	for name, body := range map[string]string{"ABP-123.mp4": "video", "XYZ-999.mp4": "other"} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -68,6 +70,8 @@ func TestLocalSourceInsideEmbyDirectoryIsNotReexported(t *testing.T) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	f.store.Client.StorageSource.Create().SetID("fixture-local").SetKind("local").SetName("Local").SetEnabled(true).
+		SetConfig(map[string]string{"path": root, "scrape_enabled": "true"}).ExecX(ctx)
 	strmPath := filepath.Join(root, "ABP-123.strm")
 	const original = "https://example.com/video.mp4\n"
 	if err := os.WriteFile(strmPath, []byte(original), 0o600); err != nil {

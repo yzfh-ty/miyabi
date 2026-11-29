@@ -21,6 +21,7 @@ import (
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -94,6 +95,7 @@ type Service struct {
 
 	exportMgr     *export.Manager
 	mediaNotifier export.MediaNotifier
+	scrapePolicy  *source.Service
 }
 
 func (service *Service) exportConfig() export.Config {
@@ -108,6 +110,7 @@ type Dependencies struct {
 	MediaNotifier export.MediaNotifier
 	Subtitles     SubtitleExporter
 	Merger        ActorMerger
+	ScrapePolicy  *source.Service
 }
 
 // New installs the scrape dependencies.
@@ -123,6 +126,10 @@ func New(db *ent.Client, d *drive.Drive, metadata MetadataSource, images *mediai
 		mediaNotifier: deps.MediaNotifier,
 		subtitles:     deps.Subtitles,
 		merger:        deps.Merger,
+		scrapePolicy:  deps.ScrapePolicy,
+	}
+	if service.scrapePolicy == nil {
+		service.scrapePolicy = source.New(db, d)
 	}
 	return service
 }
@@ -158,14 +165,12 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 	if input.Completed {
 		return nil
 	}
-	if input.Source.AccountID != "" && input.Source.AccountID != domain.LocalAccountID {
-		only, _, err := database.LoadSetting[bool](ctx, service.db, "pan.download_only."+input.Source.AccountID)
-		if err != nil {
-			return err
-		}
-		if only {
-			return nil
-		}
+	if input.Source.AccountID == "" || input.Source.Directory.ID == "" {
+		return domain.E(domain.KindInvalid, "刮削任务缺少存储源", nil)
+	}
+	allowed, err := source.CanScrape(ctx, service.db, input.Source)
+	if err != nil || !allowed {
+		return err
 	}
 
 	input.Code = codeid.Normalize(input.Code)
@@ -201,6 +206,10 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 	if err := tasks.Checkpoint(ctx, service.db); err != nil {
 		return err
 	}
+	allowed, err = source.CanScrape(ctx, service.db, input.Source)
+	if err != nil || !allowed {
+		return err
+	}
 	if local {
 		err = service.publishLocal(ctx, job, input)
 	} else {
@@ -211,7 +220,9 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 	}
 	// Existing subtitle copies are restored; acquisition is driven by import/rebuild events.
 	if service.subtitles != nil {
-		if err := service.subtitles.SyncExport(ctx, input.MovieID); err != nil {
+		if err := service.withScrapePolicy(ctx, input.Source, func() error {
+			return service.subtitles.SyncExport(ctx, input.MovieID)
+		}); err != nil {
 			slog.WarnContext(ctx, "export movie subtitles", "movie_id", input.MovieID, "error", err)
 		}
 	}
@@ -280,7 +291,7 @@ func (service *Service) prepareMetadata(ctx context.Context, commit func(func(*e
 }
 
 // Finished marks the movie scrape as failed inside the completion transaction
-// when a scrape job fails. Source changes and download-only accounts leave the
+// when a scrape job fails. Source changes and disabled scraping leave the
 // movie untouched and only advance the download workflow projection.
 func (service *Service) Finished(ctx context.Context, tx *ent.Tx, job tasks.Job, result error) (tasks.Change, error) {
 	if result == nil || errors.Is(result, drive.ErrSourceChanged) {
@@ -290,14 +301,12 @@ func (service *Service) Finished(ctx context.Context, tx *ent.Tx, job tasks.Job,
 	if err != nil {
 		return 0, err
 	}
-	if input.Source.AccountID != "" && input.Source.AccountID != domain.LocalAccountID {
-		only, _, err := database.LoadSetting[bool](ctx, tx.Client(), "pan.download_only."+input.Source.AccountID)
-		if err != nil {
-			return 0, err
-		}
-		if only {
-			return tasks.ChangeOffline, nil
-		}
+	allowed, err := source.CanScrape(ctx, tx.Client(), input.Source)
+	if err != nil {
+		return 0, err
+	}
+	if !allowed {
+		return tasks.ChangeOffline, nil
 	}
 	update := tx.Movie.Update().Where(
 		movie.IDEQ(input.MovieID),
@@ -313,13 +322,12 @@ func (service *Service) Finished(ctx context.Context, tx *ent.Tx, job tasks.Job,
 	return tasks.ChangeLibrary, nil
 }
 
-// movieFiles scopes a movie's indexed files to the job's source. Local scans
-// index every directory under one shared root, unlike mounted 115 sources.
-func movieFiles(source domain.LibrarySource) predicate.File {
-	if source.AccountID == domain.LocalAccountID {
-		return file.AccountIDEQ(domain.LocalAccountID)
+// movieFiles scopes a movie's indexed files to the job's configured source.
+func movieFiles(src domain.LibrarySource) predicate.File {
+	if src.AccountID == domain.LocalAccountID {
+		return database.LocalFiles(src.Directory.ID)
 	}
-	return database.LibraryFiles(source)
+	return database.LibraryFiles(src)
 }
 
 // MovieDirectory groups a movie's indexed videos with the current directory listing.

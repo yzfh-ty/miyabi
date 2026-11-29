@@ -14,6 +14,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/nfo"
+	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -24,11 +25,11 @@ func (s *Scanner) RescrapeMovie(ctx context.Context, id int, code string) (*ent.
 		return nil, domain.E(domain.KindInvalid, "请输入有效的影片番号", nil)
 	}
 	code = codeid.Normalize(code)
-	source, err := s.movieSource(ctx, id)
+	movieSource, err := s.movieSource(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	sess, err := s.driveSvc.OpenSource(ctx, source)
+	sess, err := s.driveSvc.OpenSource(ctx, movieSource)
 	if err != nil {
 		return nil, err
 	}
@@ -41,6 +42,13 @@ func (s *Scanner) RescrapeMovie(ctx context.Context, id int, code string) (*ent.
 		}
 		defer s.tasksSvc.Queue().Unlock()
 		return ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
+			allowed, err := source.CanScrape(ctx, tx.Client(), sess.Source())
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return domain.E(domain.KindInvalid, "该存储源未开启刮削，请在设置 → 源管理中开启", nil)
+			}
 			record, err := tx.Movie.Query().Where(movie.IDEQ(id), movie.HasFilesWith(database.LibraryFiles(sess.Source()))).Only(ctx)
 			if ent.IsNotFound(err) {
 				return domain.E(domain.KindNotFound, "当前挂载目录中未找到该影片的媒体文件", nil)
@@ -129,23 +137,35 @@ func (s *Scanner) RescrapeMovie(ctx context.Context, id int, code string) (*ent.
 	return parent, nil
 }
 
-// movieSource resolves the 115 source whose current mount holds the movie's files.
+// movieSource chooses a current cloud source opted into scraping, including
+// when the same movie also has files in a source whose scraping is disabled.
 func (s *Scanner) movieSource(ctx context.Context, id int) (domain.LibrarySource, error) {
-	record, err := s.db.File.Query().
+	records, err := s.db.File.Query().
 		Where(file.MovieIDEQ(id), file.AccountIDNEQ(domain.LocalAccountID)).
-		Select(file.FieldAccountID).First(ctx)
+		Select(file.FieldAccountID, file.FieldRootID).Order(file.ByID()).All(ctx)
 	if err != nil {
-		if ent.IsNotFound(err) {
-			return domain.LibrarySource{}, domain.E(domain.KindNotFound, "当前挂载目录中未找到该影片的媒体文件", nil)
+		return domain.LibrarySource{}, err
+	}
+	current := false
+	for _, record := range records {
+		mounted, ok, err := s.driveSvc.Mount(ctx, record.AccountID)
+		if err != nil {
+			return domain.LibrarySource{}, err
 		}
-		return domain.LibrarySource{}, err
+		if !ok || mounted.Directory.ID != record.RootID {
+			continue
+		}
+		current = true
+		allowed, err := source.CanScrape(ctx, s.db, mounted)
+		if err != nil {
+			return domain.LibrarySource{}, err
+		}
+		if allowed {
+			return mounted, nil
+		}
 	}
-	source, ok, err := s.driveSvc.Mount(ctx, record.AccountID)
-	if err != nil {
-		return domain.LibrarySource{}, err
+	if current {
+		return domain.LibrarySource{}, domain.E(domain.KindInvalid, "该存储源未开启刮削，请在设置 → 源管理中开启", nil)
 	}
-	if !ok {
-		return domain.LibrarySource{}, domain.E(domain.KindNotFound, "当前挂载目录中未找到该影片的媒体文件", nil)
-	}
-	return source, nil
+	return domain.LibrarySource{}, domain.E(domain.KindNotFound, "当前挂载目录中未找到该影片的媒体文件", nil)
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/task"
+	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -51,18 +52,40 @@ func (s *Service) RetryTask(ctx context.Context, id int) (domain.TaskInfo, error
 		if current.Status == task.StatusQueued || current.Status == task.StatusRunning {
 			return domain.E(domain.KindConflict, "任务正在处理中，无需重复重试", nil)
 		}
-		count, err := tx.Task.Update().Where(task.TypeEQ(string(tasks.KindScrape)),
+		failed, err := tx.Task.Query().Where(task.TypeEQ(string(tasks.KindScrape)),
 			task.StatusEQ(task.StatusFailed), func(selector *sql.Selector) {
 				selector.Where(sql.Or(sqljson.ValueEQ(task.FieldPayload, id, sqljson.Path("scan_task_id")),
 					sql.ExprP(selector.C(task.FieldID)+" IN (SELECT value FROM json_each(?, '$.reused_tasks'))", string(parent.Payload))))
-			}).SetStatus(task.StatusQueued).SetProgress(0).SetRetryCount(0).ClearRetryAt().ClearError().Save(ctx)
+			}).Select(task.FieldID, task.FieldPayload).All(ctx)
 		if err != nil {
 			return err
+		}
+		ids := make([]int, 0, len(failed))
+		for _, child := range failed {
+			payload, err := tasks.DecodePayload[struct {
+				Source domain.LibrarySource `json:"source"`
+			}](child.Payload)
+			if err != nil {
+				return err
+			}
+			allowed, err := source.CanScrape(ctx, tx.Client(), payload.Source)
+			if err != nil {
+				return err
+			}
+			if allowed {
+				ids = append(ids, child.ID)
+			}
+		}
+		if len(ids) > 0 {
+			if err := tx.Task.Update().Where(task.IDIn(ids...)).SetStatus(task.StatusQueued).
+				SetProgress(0).SetRetryCount(0).ClearRetryAt().ClearError().Exec(ctx); err != nil {
+				return err
+			}
 		}
 		if current.Status == task.StatusFailed {
 			return tx.Task.UpdateOneID(id).SetStatus(task.StatusQueued).SetProgress(0).SetRetryCount(0).ClearRetryAt().ClearError().Exec(ctx)
 		}
-		if count == 0 {
+		if len(ids) == 0 {
 			return domain.E(domain.KindConflict, "没有可重试的失败项", nil)
 		}
 		return nil

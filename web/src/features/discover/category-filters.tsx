@@ -1,4 +1,5 @@
 import type { Zone } from '@/api/discover'
+import { describeApiError } from '@/api/client'
 import { InlineError } from '@/components/error-state'
 import {
   Select,
@@ -43,7 +44,7 @@ export function CategoryFilters({
         }
       >
         <SelectTrigger className="w-full sm:w-32">
-          <SelectValue />
+          <SelectValue>{zones.find(item => item.value === zone)?.label}</SelectValue>
         </SelectTrigger>
         <SelectContent align="start">
           <SelectGroup>
@@ -68,7 +69,7 @@ export function CategoryFilters({
           retrying={taxonomy.isFetching}
           retryLabel="重试分类"
         >
-          分类加载失败
+          分类加载失败：{describeApiError(taxonomy.error)}
         </InlineError>
       ) : (
         <>

@@ -28,9 +28,14 @@ func TestApplyLocalMetadataModeQueuesAfterPublishedCheckpoint(t *testing.T) {
 	published := lib.database.Task.Create().SetType(tasks.KindScrape.String()).
 		SetResourceKey(fmt.Sprintf("movie:%d", film.ID)).SetPayload(body).SaveX(ctx)
 
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	enableLocalScraping(t, lib.database, root)
 	local := domain.LibrarySource{
 		AccountID: domain.LocalAccountID,
-		Directory: domain.LibraryDirectory{ID: t.TempDir(), Name: embyLocalDirectoryName},
+		Directory: domain.LibraryDirectory{ID: root, Name: embyLocalDirectoryName},
 	}
 	if err := lib.applyLocalMetadataMode(ctx, 7, domain.ScanPayload{Source: local}, []int{film.ID}); err != nil {
 		t.Fatal(err)

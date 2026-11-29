@@ -116,6 +116,8 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		ExportManager: exportMgr,
 		Sources:       sourceSvc.LibrarySources,
 		LocalSources:  sourceSvc.LocalTargets,
+		ScrapeSources: sourceSvc.ScrapeSources,
+		ScrapePolicy:  sourceSvc,
 	})
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
@@ -216,6 +218,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	localSchedule := library.NewLocalScanScheduler(libSvc)
 	scrapeSvc := scrape.New(store.Client, driveSvc, metadataSvc, images, taskSvc, scrape.Dependencies{
 		ExportManager: exportMgr, MediaNotifier: embySvc, Subtitles: subtitleSvc, Merger: actorsSvc,
+		ScrapePolicy: sourceSvc,
 	})
 	maintenanceSvc, err := maintenance.New(cfg.DataDir, store.Client, images, scrapeSvc)
 	if err != nil {

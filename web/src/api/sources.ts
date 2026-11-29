@@ -26,7 +26,13 @@ export function useSaveSources() {
   return useMutation({
     mutationFn: (sources: StorageSource[]) =>
       apiPut<StorageSource[]>('/api/settings/sources', sources),
-    onSuccess: next => queryClient.setQueryData(sourcesKey, next),
+    onSuccess: async next => {
+      queryClient.setQueryData(sourcesKey, next)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['library', 'pending'] }),
+        queryClient.invalidateQueries({ queryKey: ['library', 'scrape-failed'] })
+      ])
+    },
     onError: () => queryClient.invalidateQueries({ queryKey: sourcesKey })
   })
 }

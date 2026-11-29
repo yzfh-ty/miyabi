@@ -203,6 +203,7 @@ func TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending(t *testing.T) {
 	lib.localSources = func(context.Context) ([]domain.LocalScanTarget, error) {
 		return []domain.LocalScanTarget{{Path: root}}, nil
 	}
+	enableLocalScraping(t, db, root)
 	local := db.Movie.Create().SetCode("LOC-001").SetScrapeStatus(movie.ScrapeStatusFailed).SaveX(ctx)
 	db.File.Create().SetFileID(domain.LocalFileIDPrefix + "1").SetName("LOC-001.mp4").SetSize(1).
 		SetAccountID(domain.LocalAccountID).SetRootID("local").
@@ -269,8 +270,8 @@ func TestRescrapeFailedSkipsUnmappedAndMetadataOnlyMovies(t *testing.T) {
 	ctx := t.Context()
 	db := lib.database
 
-	// The source is configured but has no current mount, so its files stay in
-	// the library scope and must be reported as skipped.
+	// An unmounted source and unconfigured local files are outside the current
+	// scrape scope and must not contribute to failed-scrape counts or jobs.
 	lib.sources = func(context.Context) ([]domain.LibrarySource, error) {
 		return []domain.LibrarySource{{
 			AccountID: "999",
@@ -299,7 +300,7 @@ func TestRescrapeFailedSkipsUnmappedAndMetadataOnlyMovies(t *testing.T) {
 		t.Fatalf("FailedRescrapeCount = %d, %v", count, err)
 	}
 	created, reused, skipped, err := lib.RescrapeFailed(ctx)
-	if err != nil || created != 0 || reused != 0 || skipped != 3 {
+	if err != nil || created != 0 || reused != 0 || skipped != 0 {
 		t.Fatalf("RescrapeFailed = created %d reused %d skipped %d err %v", created, reused, skipped, err)
 	}
 	if count := db.Task.Query().Where(task.TypeEQ("scrape")).CountX(ctx); count != 0 {

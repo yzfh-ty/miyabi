@@ -8,6 +8,7 @@ import { MediaSyncSection } from '@/features/settings/media-sync-section'
 import { notifyTaskError } from '@/features/tasks/task-toast'
 
 const state = vi.hoisted(() => ({
+  pendingCount: 1,
   failedCount: 3,
   scanPending: false,
   scanMutate: vi.fn(),
@@ -19,7 +20,7 @@ const state = vi.hoisted(() => ({
 vi.mock('@/features/settings/local-discovery-settings', () => ({ LocalDiscoverySettings: () => null }))
 
 vi.mock('@/api/library', () => ({
-  useLibraryPending: () => ({ data: { count: 1 } }),
+  useLibraryPending: () => ({ data: { count: state.pendingCount } }),
   useFailedRescrapeCount: () => ({ data: { count: state.failedCount }, isPending: false }),
   useRescrapeFailedMovies: () => ({ mutate: state.rescrapeMutate, isPending: false }),
   useStartLibraryScan: () => ({ mutate: state.scanMutate, isPending: state.scanPending })
@@ -42,6 +43,7 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 beforeEach(() => {
   vi.clearAllMocks()
+  state.pendingCount = 1
   state.failedCount = 3
   state.scanPending = false
   state.scans = []
@@ -73,6 +75,13 @@ function button(label: string): ReactElement<Record<string, unknown>> {
   if (!found) throw new Error(`button ${label} not rendered`)
   return found
 }
+
+test('omits the pending scrape hint when no configured source needs scraping', () => {
+  state.pendingCount = 0
+  expect(renderToStaticMarkup(MediaSyncSection())).not.toContain('待刮削')
+  state.pendingCount = 2
+  expect(renderToStaticMarkup(MediaSyncSection())).toContain('待刮削 2 部影片')
+})
 
 test('renders only the failed movies that can be rescraped', () => {
   expect(renderToStaticMarkup(MediaSyncSection())).toContain('共 3 部刮削失败，可批量提交')

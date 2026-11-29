@@ -54,10 +54,15 @@ export function MediaSyncSection() {
     <SettingsSection
       icon={<ScanSearchIcon />}
       title="媒体库同步"
-      description={pending.data ? `待刮削 ${pending.data.count} 部影片` : undefined}
+      description={
+        pending.data && pending.data.count > 0 ? `待刮削 ${pending.data.count} 部影片` : undefined
+      }
     >
       <LocalDiscoverySettings />
-      <SettingRow title="扫描并修复媒体库" description="发现新增文件、修复导出并重试刮削失败的影片">
+      <SettingRow
+        title="扫描并修复媒体库"
+        description="发现新增文件；仅为已开启刮削的源修复导出和重试刮削"
+      >
         <LibraryScanButton
           rebuild={false}
           loading={tasks.isPending}
@@ -94,7 +99,7 @@ export function MediaSyncSection() {
           {bulkActive ? '正在重新刮削' : '重新刮削失败影片'}
         </Button>
       </SettingRow>
-      <SettingRow title="重建媒体库" description="重新刮削全部影片和重建索引">
+      <SettingRow title="重建媒体库" description="重建文件索引；仅重新刮削已开启刮削的源">
         <LibraryScanButton
           rebuild
           loading={tasks.isPending}
