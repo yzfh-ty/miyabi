@@ -3,14 +3,15 @@ package nfo
 import (
 	"encoding/xml"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 func TestActorAvatarSourceRoundTripsWithoutAnEmbyDownloadURL(t *testing.T) {
 	for _, input := range []string{
-		`<movie><num>ABP-001</num><actor provider="javdb"><sourceid>actor-1</sourceid><name>Actor</name><thumb>https://cdn.example/encoded.jpg</thumb></actor></movie>`,
-		`<movie><num>ABP-001</num><actor provider="javdb"><sourceid>actor-1</sourceid><name>Actor</name><miyabi_avatar>https://cdn.example/encoded.jpg</miyabi_avatar></actor></movie>`,
+		`<movie><num>ABP-001</num><actor miyabi_provider="javdb"><miyabi_sourceid>actor-1</miyabi_sourceid><sourceid>miyabi-actor-7</sourceid><name>Actor</name><thumb>https://cdn.example/encoded.jpg</thumb></actor></movie>`,
+		`<movie><num>ABP-001</num><actor miyabi_provider="javdb"><miyabi_sourceid>actor-1</miyabi_sourceid><sourceid>miyabi-actor-7</sourceid><name>Actor</name><miyabi_avatar>https://cdn.example/encoded.jpg</miyabi_avatar></actor></movie>`,
 	} {
 		doc, err := Decode([]byte(input))
 		if err != nil {
@@ -38,6 +39,93 @@ func TestActorAvatarSourceRoundTripsWithoutAnEmbyDownloadURL(t *testing.T) {
 		if err != nil || restored.Actors[0].Thumb != doc.Actors[0].Thumb || restored.Actors[0].ID != "actor-1" {
 			t.Fatalf("rescan lost avatar metadata: %+v, %v", restored.Actors, err)
 		}
+	}
+}
+
+func TestActorWritesStableSourceIDAndKeepsMiyabiIdentity(t *testing.T) {
+	doc := Movie{Code: "ABP-001", Actors: []Actor{
+		{Provider: "fanza", ID: "1061586", Name: "森日向子", MediaServerID: "miyabi-actor-107"},
+	}}
+	body, err := Encode(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, `miyabi_provider="fanza"`) ||
+		!strings.Contains(text, "<miyabi_sourceid>1061586</miyabi_sourceid>") ||
+		!strings.Contains(text, "<sourceid>miyabi-actor-107</sourceid>") {
+		t.Fatalf("unexpected actor identity: %s", body)
+	}
+	restored, err := Decode(body)
+	if err != nil || restored.Actors[0].Provider != "fanza" || restored.Actors[0].ID != "1061586" ||
+		restored.Actors[0].MediaServerID != "miyabi-actor-107" {
+		t.Fatalf("actor identity lost: %+v, %v", restored.Actors, err)
+	}
+}
+
+func TestActorReadsLegacyIdentityWithoutOverridingCurrentFields(t *testing.T) {
+	for _, testCase := range []struct {
+		name  string
+		xml   string
+		actor Actor
+	}{
+		{
+			name:  "legacy Miyabi actor",
+			xml:   `<actor provider="javdb"><sourceid>actor-1</sourceid><name>Actor</name></actor>`,
+			actor: Actor{Provider: "javdb", ID: "actor-1", Name: "Actor"},
+		},
+		{
+			name:  "current fields take precedence",
+			xml:   `<actor provider="legacy" miyabi_provider="fanza"><miyabi_sourceid>actor-2</miyabi_sourceid><sourceid>miyabi-actor-7</sourceid><name>Actor</name></actor>`,
+			actor: Actor{Provider: "fanza", ID: "actor-2", MediaServerID: "miyabi-actor-7", Name: "Actor"},
+		},
+		{
+			name:  "ordinary NFO source id",
+			xml:   `<actor><sourceid>external-actor</sourceid><name>Actor</name></actor>`,
+			actor: Actor{MediaServerID: "external-actor", Name: "Actor"},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			doc, err := Decode([]byte(`<movie><num>ABP-001</num>` + testCase.xml + `</movie>`))
+			if err != nil || len(doc.Actors) != 1 || doc.Actors[0] != testCase.actor {
+				t.Fatalf("decoded actor = %+v, %v", doc.Actors, err)
+			}
+			body, err := Encode(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored, err := Decode(body)
+			if err != nil || !reflect.DeepEqual(restored.Actors, doc.Actors) {
+				t.Fatalf("actor identity changed after round trip: %+v, %v", restored.Actors, err)
+			}
+		})
+	}
+}
+
+func TestCanonicalExportPreservesCompleteSourceCastOnRescan(t *testing.T) {
+	original := []Actor{
+		{Provider: "fanza", ID: "actor-1", Name: "Actor"},
+		{Provider: "javdb", ID: "actor-2", Name: "Actor alias"},
+	}
+	doc := Movie{Code: "ABP-001", Actors: []Actor{
+		{Provider: "fanza", ID: "actor-1", Name: "Actor", MediaServerID: "miyabi-actor-7"},
+	}, SourceActors: original}
+	body, err := Encode(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exported struct {
+		Actors []Actor `xml:"actor"`
+	}
+	if err := xml.Unmarshal(body, &exported); err != nil {
+		t.Fatal(err)
+	}
+	if len(exported.Actors) != 1 || exported.Actors[0].MediaServerID != "miyabi-actor-7" {
+		t.Fatalf("media-server cast = %+v", exported.Actors)
+	}
+	restored, err := Decode(body)
+	if err != nil || !reflect.DeepEqual(restored.Actors, original) {
+		t.Fatalf("rescan lost source actors: %+v, %v", restored.Actors, err)
 	}
 }
 
@@ -74,7 +162,7 @@ func TestRoundTripPreservesSourceIDs(t *testing.T) {
   <premiered>2024-01-02</premiered><runtime>120</runtime><rating>4.5</rating>
   <director provider="javdb" sourceid="director-1">Director</director>
   <studio provider="javdb" sourceid="maker-1">Maker</studio><set provider="javdb" sourceid="series-1"><name>Series</name></set>
-  <actor provider="javdb"><name>Actor</name><sourceid>actor-1</sourceid><name_zht>演員</name_zht><gender>female</gender></actor>
+  <actor miyabi_provider="javdb"><miyabi_sourceid>actor-1</miyabi_sourceid><name>Actor</name><sourceid>miyabi-actor-7</sourceid><name_zht>演員</name_zht><gender>female</gender></actor>
   <tag provider="javdb" sourceid="tag-1" category="category-1" name_zht="標籤">Tag</tag>
   <thumb aspect="poster">ABP-001-poster.jpg</thumb><fanart><thumb>ABP-001-fanart.jpg</thumb></fanart>
   <plot>Source synopsis</plot>
@@ -99,10 +187,13 @@ func TestRoundTripPreservesSourceIDs(t *testing.T) {
 		got.Runtime != 120 || got.Premiered != "2024-01-02" || got.Rating != 4.5 {
 		t.Fatalf("movie metadata changed: %#v", got)
 	}
-	if len(got.Actors) != 1 || got.Actors[0].ID != "actor-1" || got.Actors[0].Gender != "female" || got.Actors[0].NameZHT != "演員" {
+	// The fixture keeps a legacy actor <name_zht>; it must be ignored.
+	if len(got.Actors) != 1 || got.Actors[0].ID != "actor-1" || got.Actors[0].Gender != "female" ||
+		got.Actors[0].MediaServerID != "miyabi-actor-7" {
 		t.Fatalf("actor metadata changed: %#v", got.Actors)
 	}
-	if len(got.Tags) != 1 || got.Tags[0].ID != "tag-1" || got.Tags[0].CategoryID != "category-1" {
+	if len(got.Tags) != 1 || got.Tags[0].ID != "tag-1" || got.Tags[0].CategoryID != "category-1" ||
+		got.Tags[0].NameZHT != "標籤" {
 		t.Fatalf("tag metadata changed: %#v", got.Tags)
 	}
 	if got.Poster() != "ABP-001-poster.jpg" || got.Fanart != "ABP-001-fanart.jpg" {

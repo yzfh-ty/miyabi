@@ -102,7 +102,11 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 					service.dirMu.Unlock()
 					return &domain.RetryError{Cause: domain.E(domain.KindConflict, "媒体文件索引已更新，等待重新导出", nil)}
 				}
-				if _, err := export.WriteMedia(cfg, input.Code, input.Document, videos, poster, fanart); err != nil {
+				exportDoc, err := canonicalExportDocument(ctx, service.db, input.MovieID, input.Document)
+				if err != nil {
+					return err
+				}
+				if _, err := export.WriteMedia(cfg, input.Code, exportDoc, videos, poster, fanart); err != nil {
 					return err
 				}
 				oldDir, err := service.removePreviousExport(ctx, cfg.EmbyDir, record, input.Code)
@@ -165,7 +169,11 @@ func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input P
 				}
 				paths = append(paths, entry.Path)
 			}
-			directories, err := export.WriteLocalSidecars(paths, input.Document, poster, fanart)
+			exportDoc, err := canonicalExportDocument(ctx, service.db, input.MovieID, input.Document)
+			if err != nil {
+				return err
+			}
+			directories, err := export.WriteLocalSidecars(paths, exportDoc, poster, fanart)
 			if err != nil {
 				return err
 			}

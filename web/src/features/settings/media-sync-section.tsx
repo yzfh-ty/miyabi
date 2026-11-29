@@ -1,6 +1,7 @@
-import { RefreshCwIcon, ScanSearchIcon } from 'lucide-react'
+import { RefreshCwIcon, RotateCcwIcon, ScanSearchIcon } from 'lucide-react'
 import { toast } from 'sonner'
 
+import { useRebuildActorIdentities } from '@/api/actors'
 import { describeApiError } from '@/api/client'
 import {
   useFailedRescrapeCount,
@@ -10,6 +11,16 @@ import {
 } from '@/api/library'
 import { isTaskActive } from '@/api/tasks'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger
+} from '@/components/ui/dialog'
 import { Spinner } from '@/components/ui/spinner'
 import { LibraryScanButton } from '@/features/library/scan-button'
 import { useTaskConnection } from '@/features/tasks/task-events'
@@ -23,13 +34,19 @@ export function MediaSyncSection() {
   const failed = useFailedRescrapeCount()
   const rescrape = useRescrapeFailedMovies()
   const startScan = useStartLibraryScan()
+  const rebuildActors = useRebuildActorIdentities()
   const notifyScan = useNotifyScanTask()
   const { tasks, scans, active } = useActiveScan()
   const connection = useTaskConnection()
   const connected = connection.status === 'connected'
   const scanActive = active && !active.bulk_rescrape ? active : undefined
   const bulkActive = !!scans?.some(task => task.bulk_rescrape && isTaskActive(task))
-  const busy = startScan.isPending || rescrape.isPending || !!scanActive || bulkActive
+  const busy =
+    startScan.isPending ||
+    rescrape.isPending ||
+    rebuildActors.isPending ||
+    !!scanActive ||
+    bulkActive
   const failedTotal = failed.data?.count ?? 0
   const failedDescription = failed.isPending
     ? '正在统计刮削失败的影片'
@@ -50,10 +67,16 @@ export function MediaSyncSection() {
         )
     })
 
+  const submitActorRebuild = () =>
+    rebuildActors.mutate(undefined, {
+      onSuccess: result => toast.success(`已重建 ${result.profiles} 个演员档案`),
+      onError: error => toast.error(describeApiError(error))
+    })
+
   return (
     <SettingsSection
       icon={<ScanSearchIcon />}
-      title="媒体库同步"
+      title="数据同步"
       description={
         pending.data && pending.data.count > 0 ? `待刮削 ${pending.data.count} 部影片` : undefined
       }
@@ -70,7 +93,7 @@ export function MediaSyncSection() {
           active={!!scanActive && !scanActive.rebuild}
           connected={connected}
           pending={startScan.isPending}
-          blocked={bulkActive || rescrape.isPending}
+          blocked={bulkActive || rescrape.isPending || rebuildActors.isPending}
           onSubmit={submitScan}
         />
       </SettingRow>
@@ -107,9 +130,52 @@ export function MediaSyncSection() {
           active={!!scanActive && !!scanActive.rebuild}
           connected={connected}
           pending={startScan.isPending}
-          blocked={bulkActive || rescrape.isPending}
+          blocked={bulkActive || rescrape.isPending || rebuildActors.isPending}
           onSubmit={submitScan}
         />
+      </SettingRow>
+      <SettingRow title="重建演员数据" description="清空演员档案、别名、图片和关注">
+        <Dialog>
+          <DialogTrigger
+            render={
+              <Button variant="destructive" disabled={busy}>
+                {rebuildActors.isPending ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <RotateCcwIcon data-icon="inline-start" />
+                )}
+                重建演员数据
+              </Button>
+            }
+          />
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>重建演员数据？</DialogTitle>
+              <DialogDescription>将清空演员档案、别名、图片和关注</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <DialogClose
+                render={
+                  <Button variant="outline" disabled={rebuildActors.isPending}>
+                    取消
+                  </Button>
+                }
+              />
+              <DialogClose
+                render={
+                  <Button
+                    variant="destructive"
+                    onClick={submitActorRebuild}
+                    disabled={rebuildActors.isPending}
+                  >
+                    {rebuildActors.isPending ? <Spinner data-icon="inline-start" /> : null}
+                    重建演员数据
+                  </Button>
+                }
+              />
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </SettingRow>
     </SettingsSection>
   )

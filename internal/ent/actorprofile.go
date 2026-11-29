@@ -3,6 +3,7 @@
 package ent
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -25,8 +26,6 @@ type ActorProfile struct {
 	MatchKey string `json:"match_key,omitempty"`
 	// Name holds the value of the "name" field.
 	Name string `json:"name,omitempty"`
-	// NameZht holds the value of the "name_zht" field.
-	NameZht *string `json:"name_zht,omitempty"`
 	// Gender holds the value of the "gender" field.
 	Gender actorprofile.Gender `json:"gender,omitempty"`
 	// Avatar holds the value of the "avatar" field.
@@ -53,6 +52,8 @@ type ActorProfile struct {
 	DebutDate *string `json:"debut_date,omitempty"`
 	// SourceURL holds the value of the "source_url" field.
 	SourceURL *string `json:"source_url,omitempty"`
+	// Provider page URLs that supplied the profile, keyed by provider.
+	SourceUrls map[string]string `json:"source_urls,omitempty"`
 	// Set once actor providers were consulted (found or not); nil retries on the next detail view.
 	EnrichedAt *time.Time `json:"enriched_at,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
@@ -106,9 +107,11 @@ func (*ActorProfile) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
+		case actorprofile.FieldSourceUrls:
+			values[i] = new([]byte)
 		case actorprofile.FieldID, actorprofile.FieldHeight:
 			values[i] = new(sql.NullInt64)
-		case actorprofile.FieldMatchKey, actorprofile.FieldName, actorprofile.FieldNameZht, actorprofile.FieldGender, actorprofile.FieldAvatar, actorprofile.FieldSummary, actorprofile.FieldBirthday, actorprofile.FieldCupSize, actorprofile.FieldMeasurements, actorprofile.FieldBloodType, actorprofile.FieldNationality, actorprofile.FieldHobby, actorprofile.FieldSkill, actorprofile.FieldDebutDate, actorprofile.FieldSourceURL:
+		case actorprofile.FieldMatchKey, actorprofile.FieldName, actorprofile.FieldGender, actorprofile.FieldAvatar, actorprofile.FieldSummary, actorprofile.FieldBirthday, actorprofile.FieldCupSize, actorprofile.FieldMeasurements, actorprofile.FieldBloodType, actorprofile.FieldNationality, actorprofile.FieldHobby, actorprofile.FieldSkill, actorprofile.FieldDebutDate, actorprofile.FieldSourceURL:
 			values[i] = new(sql.NullString)
 		case actorprofile.FieldCreatedAt, actorprofile.FieldUpdatedAt, actorprofile.FieldEnrichedAt:
 			values[i] = new(sql.NullTime)
@@ -156,13 +159,6 @@ func (_m *ActorProfile) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field name", values[i])
 			} else if value.Valid {
 				_m.Name = value.String
-			}
-		case actorprofile.FieldNameZht:
-			if value, ok := values[i].(*sql.NullString); !ok {
-				return fmt.Errorf("unexpected type %T for field name_zht", values[i])
-			} else if value.Valid {
-				_m.NameZht = new(string)
-				*_m.NameZht = value.String
 			}
 		case actorprofile.FieldGender:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -254,6 +250,14 @@ func (_m *ActorProfile) assignValues(columns []string, values []any) error {
 				_m.SourceURL = new(string)
 				*_m.SourceURL = value.String
 			}
+		case actorprofile.FieldSourceUrls:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field source_urls", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.SourceUrls); err != nil {
+					return fmt.Errorf("unmarshal field source_urls: %w", err)
+				}
+			}
 		case actorprofile.FieldEnrichedAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
 				return fmt.Errorf("unexpected type %T for field enriched_at", values[i])
@@ -324,11 +328,6 @@ func (_m *ActorProfile) String() string {
 	builder.WriteString("name=")
 	builder.WriteString(_m.Name)
 	builder.WriteString(", ")
-	if v := _m.NameZht; v != nil {
-		builder.WriteString("name_zht=")
-		builder.WriteString(*v)
-	}
-	builder.WriteString(", ")
 	builder.WriteString("gender=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Gender))
 	builder.WriteString(", ")
@@ -391,6 +390,9 @@ func (_m *ActorProfile) String() string {
 		builder.WriteString("source_url=")
 		builder.WriteString(*v)
 	}
+	builder.WriteString(", ")
+	builder.WriteString("source_urls=")
+	builder.WriteString(fmt.Sprintf("%v", _m.SourceUrls))
 	builder.WriteString(", ")
 	if v := _m.EnrichedAt; v != nil {
 		builder.WriteString("enriched_at=")

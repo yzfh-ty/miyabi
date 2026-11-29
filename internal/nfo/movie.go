@@ -30,10 +30,13 @@ type Movie struct {
 	Studio        Entity                  `xml:"studio" json:"studio"`
 	Set           Series                  `xml:"set" json:"set"`
 	Actors        []Actor                 `xml:"actor" json:"actors"`
-	Tags          []Tag                   `xml:"tag" json:"tags"`
-	Genres        []string                `xml:"genre" json:"genres"`
-	Thumbs        []Thumb                 `xml:"thumb" json:"thumbs"`
-	Fanart        string                  `xml:"fanart>thumb,omitempty" json:"fanart"`
+	// SourceActors preserves the full source cast when the exported actor list
+	// is folded into canonical media-server identities.
+	SourceActors []Actor  `xml:"miyabi_source_actors>actor,omitempty" json:"-"`
+	Tags         []Tag    `xml:"tag" json:"tags"`
+	Genres       []string `xml:"genre" json:"genres"`
+	Thumbs       []Thumb  `xml:"thumb" json:"thumbs"`
+	Fanart       string   `xml:"fanart>thumb,omitempty" json:"fanart"`
 }
 
 type UniqueID struct {
@@ -55,26 +58,39 @@ type Series struct {
 }
 
 type Actor struct {
-	Provider string `xml:"provider,attr,omitempty" json:"provider,omitempty"`
-	ID       string `xml:"sourceid,omitempty" json:"id"`
+	// Provider and ID are Miyabi's source identity. They use miyabi_* names so
+	// media servers do not treat per-source ids as the person's identity.
+	Provider string `xml:"miyabi_provider,attr,omitempty" json:"provider,omitempty"`
+	ID       string `xml:"miyabi_sourceid,omitempty" json:"id"`
 	Name     string `xml:"name" json:"name"`
-	NameZHT  string `xml:"name_zht,omitempty" json:"name_zht"`
 	Gender   string `xml:"gender,omitempty" json:"gender"`
 	// Actor images are uploaded by Miyabi after decoding, not fetched by Emby.
 	Thumb string `xml:"miyabi_avatar,omitempty" json:"thumb"`
+	// MediaServerID is the stable person identity written to the standard
+	// <sourceid> element. It comes from the canonical ActorProfile.
+	MediaServerID string `xml:"sourceid,omitempty" json:"-"`
 }
 
-// Read ordinary NFO thumbnails as well as Miyabi's preserved source URL.
+// Read legacy Miyabi source identities and ordinary NFO thumbnails as well as
+// the current Miyabi fields. Untagged sourceid values remain media-server ids.
 func (actor *Actor) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
 	type actorXML Actor
 	var value struct {
 		actorXML
-		LegacyThumb string `xml:"thumb"`
+		LegacyProvider string `xml:"provider,attr"`
+		LegacyThumb    string `xml:"thumb"`
 	}
 	if err := decoder.DecodeElement(&value, &start); err != nil {
 		return err
 	}
 	*actor = Actor(value.actorXML)
+	if actor.Provider == "" && value.LegacyProvider != "" {
+		actor.Provider = value.LegacyProvider
+		if actor.ID == "" {
+			actor.ID = actor.MediaServerID
+			actor.MediaServerID = ""
+		}
+	}
 	if actor.Thumb == "" {
 		actor.Thumb = value.LegacyThumb
 	}
@@ -130,6 +146,10 @@ func Decode(body []byte) (Movie, error) {
 	var movie Movie
 	if err := xml.Unmarshal(body, &movie); err != nil {
 		return Movie{}, fmt.Errorf("decode movie NFO: %w", err)
+	}
+	if len(movie.SourceActors) > 0 {
+		movie.Actors = movie.SourceActors
+		movie.SourceActors = nil
 	}
 	if movie.Code == "" {
 		for _, id := range movie.IDs {

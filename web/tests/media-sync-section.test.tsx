@@ -11,8 +11,10 @@ const state = vi.hoisted(() => ({
   pendingCount: 1,
   failedCount: 3,
   scanPending: false,
+  actorPending: false,
   scanMutate: vi.fn(),
   rescrapeMutate: vi.fn(),
+  actorMutate: vi.fn(),
   scans: [] as Array<Record<string, unknown>>,
   scanActive: null as Record<string, unknown> | null
 }))
@@ -24,6 +26,9 @@ vi.mock('@/api/library', () => ({
   useFailedRescrapeCount: () => ({ data: { count: state.failedCount }, isPending: false }),
   useRescrapeFailedMovies: () => ({ mutate: state.rescrapeMutate, isPending: false }),
   useStartLibraryScan: () => ({ mutate: state.scanMutate, isPending: state.scanPending })
+}))
+vi.mock('@/api/actors', () => ({
+  useRebuildActorIdentities: () => ({ mutate: state.actorMutate, isPending: state.actorPending })
 }))
 vi.mock('@/features/tasks/use-active-scan', () => ({
   useActiveScan: () => ({
@@ -46,6 +51,7 @@ beforeEach(() => {
   state.pendingCount = 1
   state.failedCount = 3
   state.scanPending = false
+  state.actorPending = false
   state.scans = []
   state.scanActive = null
 })
@@ -58,7 +64,11 @@ function elements(node: ReactNode): ReactElement<Record<string, unknown>>[] {
       child.type === LibraryScanButton
         ? (child.type as unknown as (props: Record<string, unknown>) => ReactNode)(child.props)
         : (child.props.children as ReactNode)
-    return [child, ...elements(children)]
+    // Base UI renders triggers and closes through their render prop.
+    const rendered = isValidElement<Record<string, unknown>>(child.props.render)
+      ? (child.props.render as ReactElement<Record<string, unknown>>)
+      : null
+    return [child, ...(rendered ? [rendered] : []), ...elements(children)]
   })
 }
 
@@ -83,6 +93,16 @@ test('omits the pending scrape hint when no configured source needs scraping', (
   expect(renderToStaticMarkup(MediaSyncSection())).toContain('待刮削 2 部影片')
 })
 
+// Dialog triggers render a button through a prop and have no onClick of their
+// own; find the rendered button rather than the trigger wrapper.
+function findButton(label: string): ReactElement<Record<string, unknown>> {
+  const found = elements(MediaSyncSection()).find(
+    item => typeof item.props.disabled === 'boolean' && labelOf(item) === label
+  )
+  if (!found) throw new Error(`element ${label} not rendered`)
+  return found
+}
+
 test('renders only the failed movies that can be rescraped', () => {
   expect(renderToStaticMarkup(MediaSyncSection())).toContain('共 3 部刮削失败，可批量提交')
   state.failedCount = 0
@@ -105,6 +125,7 @@ test('both scan controls disable while a submission is pending', () => {
   for (const label of ['扫描并修复', '重建媒体库']) {
     expect(button(label).props.disabled).toBe(true)
   }
+  expect(findButton('重建演员数据').props.disabled).toBe(true)
 })
 
 test('a running bulk rescrape disables every action without showing a scan spinner', () => {
@@ -114,6 +135,7 @@ test('a running bulk rescrape disables every action without showing a scan spinn
   expect(button('扫描并修复').props.disabled).toBe(true)
   expect(button('重建媒体库').props.disabled).toBe(true)
   expect(button('正在重新刮削').props.disabled).toBe(true)
+  expect(findButton('重建演员数据').props.disabled).toBe(true)
 })
 
 test('a running library scan disables the bulk rescrape action', () => {
@@ -123,6 +145,22 @@ test('a running library scan disables the bulk rescrape action', () => {
   expect(button('正在扫描').props.disabled).toBe(true)
   expect(button('重建媒体库').props.disabled).toBe(true)
   expect(button('重新刮削失败影片').props.disabled).toBe(true)
+  expect(findButton('重建演员数据').props.disabled).toBe(true)
+})
+
+test('rebuilding actor identities submits and reports the profile count', () => {
+  ;(button('重建演员数据').props.onClick as () => void)()
+  expect(state.actorMutate).toHaveBeenCalledOnce()
+  const callbacks = state.actorMutate.mock.calls[0]![1] as {
+    onSuccess: (task: unknown) => void
+  }
+  callbacks.onSuccess({ profiles: 2 })
+  expect(toast.success).toHaveBeenCalledWith('已重建 2 个演员档案')
+})
+
+test('the rebuild-actors action disables while it is pending', () => {
+  state.actorPending = true
+  expect(findButton('重建演员数据').props.disabled).toBe(true)
 })
 
 test('scan submission reports its own failure message', () => {

@@ -155,6 +155,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	actorsAPI := protected.Group("/actors", noStore())
 	{
 		actorsAPI.GET("", actorListHandler(deps.Actors))
+		actorsAPI.POST("/rebuild", actorRebuildHandler(deps.Actors))
 		actorsAPI.GET("/:key", actorDetailHandler(deps.Actors, deps.Library))
 		actorsAPI.GET("/:key/avatar", actorAvatarHandler(deps.Actors))
 		actorsAPI.GET("/:key/image/:index", actorImageHandler(deps.Actors))
@@ -211,7 +212,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	panAPI.POST("/login", panBeginLoginHandler(deps.Drive))
 	panAPI.GET("/login/:id", panLoginStatusHandler(deps.Drive))
 	panAPI.POST("/guangya/login", panBeginGuangyaLoginHandler(deps.Drive))
-	panAPI.POST("/guangya/login/:id/verify", panVerifyGuangyaLoginHandler(deps.Drive))
+	panAPI.GET("/guangya/login/:id", panGuangyaLoginStatusHandler(deps.Drive))
 
 	if deps.Frontend != nil {
 		installFrontend(router, deps.Frontend)
