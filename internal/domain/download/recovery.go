@@ -14,11 +14,18 @@ type Attempt struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
+// OrganizeFile fixes a video's identity and final name before any cloud move.
+type OrganizeFile struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Recovery is a durable checkpoint. A replacement is never submitted until
 // removal of its predecessor has succeeded. The task ID remains unchanged.
 type Recovery struct {
-	// OrganizeTargetID selects cloud-only processing; no media indexing follows.
+	// Cloud organization indexes completed files without scheduling a scrape.
 	OrganizeTargetID  string             `json:"organize_target_id,omitempty"`
+	OrganizeFiles     []OrganizeFile     `json:"organize_files,omitempty"`
 	Organized         bool               `json:"organized,omitempty"`
 	OrganizeError     string             `json:"organize_error,omitempty"`
 	Preferences       magnet.Preferences `json:"preferences"`

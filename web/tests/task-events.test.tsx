@@ -677,6 +677,35 @@ for (const { action, useOperation } of [
   })
 
   if (action !== 'add') {
+    for (const aggregated of [false, true]) {
+      test(`${action}: the current task updates for ${aggregated ? 'multiple accounts' : 'separate download and media directories'}`, async () => {
+        const f = fixture()
+        const original = offlineSubmission({
+          directory_id: 'staging-dir', status: 'running', phase: 'downloading', progress: 0
+        })
+        observeActivity(f, [original])
+        const currentSource = aggregated ? undefined : {
+          ...source,
+          download_directory: { id: 'staging-dir', name: 'Staging', path: '/Staging' }
+        }
+        f.client.setQueryData<OfflineActivity>(offlineKeys.activity, {
+          source: currentSource, tasks: [original]
+        })
+        const { result, reads } = deferredResponses(f, '/api/offline/tasks')
+        const mutation = operation(f.client, useOperation).execute(1)
+        await vi.advanceTimersByTimeAsync(0)
+        const updated = action === 'next'
+          ? { ...original, hash: 'second-candidate', attempt_count: 2 }
+          : { ...original, status: 'cancelled' as const, phase: 'available' as const }
+        result.resolve(Response.json(updated))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(f.client.getQueryData<OfflineActivity>(offlineKeys.activity)?.tasks).toEqual([updated])
+        expect(reads).toHaveLength(1)
+        reads[0]!.resolve(Response.json({ source: currentSource, tasks: [updated] }))
+        await mutation
+      })
+    }
+
     test(`${action}: failures still reconcile a possibly changed server task`, async () => {
       const f = fixture()
       const original = offlineSubmission({ status: 'running', phase: 'downloading', progress: 0 })

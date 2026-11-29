@@ -19,7 +19,7 @@ type DriveManager interface {
 	VerifyGuangyaLogin(context.Context, string, string) (drive.AccountStatus, error)
 	DisconnectAccount(context.Context, string) error
 	FilesFor(context.Context, string, string, int) (pan.FilePage, error)
-	SelectDirectoryForAccount(context.Context, string, string) (domain.LibraryDirectory, error)
+	SelectDirectoryForAccount(context.Context, string, string, ...string) (domain.LibraryDirectory, error)
 	ClearDirectoryForAccount(context.Context, string) error
 }
 
@@ -37,7 +37,8 @@ type panFilesQuery struct {
 }
 
 type panDirectoryInput struct {
-	ID string `json:"id" binding:"required,number"`
+	ID         string `json:"id" binding:"required,number"`
+	DownloadID string `json:"download_id,omitempty" binding:"omitempty,number"`
 }
 
 func panAccountsHandler(pan DriveManager) gin.HandlerFunc {
@@ -91,7 +92,7 @@ func panAccountSelectDirectoryHandler(pan DriveManager) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		directory, err := pan.SelectDirectoryForAccount(c.Request.Context(), uri.AccountID, input.ID)
+		directory, err := pan.SelectDirectoryForAccount(c.Request.Context(), uri.AccountID, input.ID, input.DownloadID)
 		respond(c, directory, err)
 	}
 }

@@ -22,9 +22,24 @@ type LibraryDirectory struct {
 
 // LibrarySource uniquely identifies a mounted media storage location and account.
 type LibrarySource struct {
-	Provider  string           `json:"provider,omitempty"`
-	AccountID string           `json:"account_id"`
-	Directory LibraryDirectory `json:"directory"`
+	Provider          string            `json:"provider,omitempty"`
+	AccountID         string            `json:"account_id"`
+	Directory         LibraryDirectory  `json:"directory"`
+	DownloadDirectory *LibraryDirectory `json:"download_directory,omitempty"`
+}
+
+// OfflineDirectory is the staging directory, or the legacy single mount.
+func (s LibrarySource) OfflineDirectory() LibraryDirectory {
+	if s.DownloadDirectory != nil {
+		return *s.DownloadDirectory
+	}
+	return s.Directory
+}
+
+// DownloadSource describes the boundary of this account's offline downloads.
+func (s LibrarySource) DownloadSource() LibrarySource {
+	s.Directory = s.OfflineDirectory()
+	return s
 }
 
 // ScanProgress records the state and statistics of a library scan.

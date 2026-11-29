@@ -48,7 +48,7 @@ func (service *Service) warmMetadata(code string) {
 	}()
 }
 
-func (service *Service) addForAccount(ctx context.Context, accountID, movieID, hash string, organizeTarget ...string) (domain.OfflineSubmission, error) {
+func (service *Service) addForAccount(ctx context.Context, accountID, movieID, hash string) (domain.OfflineSubmission, error) {
 	hash = strings.ToLower(hash)
 	code, err := service.resolveMagnet(ctx, movieID, hash)
 	if err != nil {
@@ -73,22 +73,13 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 	if err != nil {
 		return domain.OfflineSubmission{}, fmt.Errorf("open 115 account for offline download: %w", err)
 	}
-	directory := source.Directory
+	directory := source.OfflineDirectory()
 	target := ""
-	if len(organizeTarget) > 0 {
-		target = organizeTarget[0]
-	}
-	only, modeErr := service.drive.DownloadOnly(ctx, accountID)
-	if modeErr != nil {
-		return domain.OfflineSubmission{}, modeErr
-	}
-	if target == "" && only {
-		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "此账号为仅下载整理模式，请使用下载后整理入口", nil)
-	}
-	if target != "" {
-		if err := service.drive.ValidateOrganizeTarget(ctx, accountID, target); err != nil {
-			return domain.OfflineSubmission{}, err
+	if source.Provider == "" || source.Provider == "115" {
+		if source.DownloadDirectory == nil {
+			return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "请在源管理中选择临时目录和整理后目录", nil)
 		}
+		target = source.Directory.ID
 	}
 
 	unlock, err := service.operations.Lock(ctx, source.AccountID, hash)
@@ -105,7 +96,7 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 		if existing.Recovery != nil {
 			existingTarget = existing.Recovery.OrganizeTargetID
 		}
-		if existing.DirectoryID != directory.ID || existingTarget != target {
+		if !taskMatchesSource(existing, &source) || existingTarget != "" && existingTarget != target {
 			return domain.OfflineSubmission{}, domain.E(domain.KindConflict, "该磁力正在下载到另一个目录，请先在网盘客户端处理该任务", nil)
 		}
 		return service.submission(ctx, existing, &source)
@@ -115,7 +106,7 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 	}
 
 	previous, err := service.database.OfflineDownload.Query().Where(
-		offlinedownload.AccountIDEQ(source.AccountID), offlinedownload.DirectoryIDEQ(directory.ID),
+		offlinedownload.AccountIDEQ(source.AccountID), offlinedownload.DirectoryIDIn(source.Directory.ID, directory.ID),
 		candidateHash(hash), offlinedownload.StatusEQ(offlinedownload.StatusDone)).
 		Order(ent.Desc(offlinedownload.FieldID)).First(ctx)
 	if err == nil {
@@ -123,7 +114,7 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 		if err != nil {
 			return domain.OfflineSubmission{}, err
 		}
-		if state.Processing {
+		if state.Processing || previous.Recovery != nil && previous.Recovery.Organized && state.Phase == "in_library" {
 			return state, nil
 		}
 	} else if !ent.IsNotFound(err) {
@@ -175,13 +166,4 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 		return domain.OfflineSubmission{}, err
 	}
 	return service.submission(submitContext, created, &source)
-}
-
-// AddOrganizeForAccount reuses ordinary offline validation/submission/polling,
-// changing only the completion action to a cloud move.
-func (s *Service) AddOrganizeForAccount(ctx context.Context, accountID, code, hash, targetID string) (domain.OfflineSubmission, error) {
-	if targetID == "" {
-		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "请选择整理目标目录", nil)
-	}
-	return s.addForAccount(ctx, accountID, code, hash, targetID)
 }

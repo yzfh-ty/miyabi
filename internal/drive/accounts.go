@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
@@ -143,21 +144,30 @@ func (d *Drive) bumpAccountAuthorization(accountID string) {
 // saveAccountMount stores the mounted directory of an existing account; an
 // empty directory clears the mount. An account removed meanwhile reports
 // ErrUnauthorized, so callers do not publish a mount for it.
-func (d *Drive) saveAccountMount(ctx context.Context, accountID string, mount mountRecord) error {
+func (d *Drive) saveAccountMount(ctx context.Context, accountID string, mount mountRecord, download ...domain.LibraryDirectory) error {
 	if accountID == "" {
 		return nil
 	}
-	d.bumpAccountAuthorization(accountID)
-	updated, err := d.database.PanAccount.Update().
-		Where(panaccount.AccountID(accountID)).
-		SetDirectoryID(mount.ID).
-		SetDirectoryName(mount.Name).
-		SetDirectoryPath(mount.Path).
-		Save(ctx)
+	err := d.Commit(ctx, func(tx *ent.Tx) error {
+		d.bumpAccountAuthorization(accountID)
+		updated, err := tx.PanAccount.Update().
+			Where(panaccount.AccountID(accountID)).
+			SetDirectoryID(mount.ID).
+			SetDirectoryName(mount.Name).
+			SetDirectoryPath(mount.Path).
+			Save(ctx)
+		if err != nil {
+			return err
+		}
+		if updated == 0 {
+			return pan.ErrUnauthorized
+		}
+		if len(download) > 0 {
+			return database.SaveSetting(ctx, tx.Client(), "pan.download_directory."+accountID, download[0])
+		}
+		return nil
+	})
 	d.invalidateAccountStatus(accountID)
-	if err == nil && updated == 0 {
-		return pan.ErrUnauthorized
-	}
 	return err
 }
 
@@ -185,7 +195,8 @@ func (d *Drive) Mount(ctx context.Context, accountID string) (domain.LibrarySour
 	if record.Directory.ID == "" {
 		return domain.LibrarySource{}, false, nil
 	}
-	return record.Directory.source(), true, nil
+	source, err := d.mountedSource(ctx, record.Directory)
+	return source, err == nil, err
 }
 
 // Mounts returns every stored account's mounted library source, without
@@ -200,7 +211,11 @@ func (d *Drive) Mounts(ctx context.Context) ([]domain.LibrarySource, error) {
 	}
 	result := make([]domain.LibrarySource, 0, len(rows))
 	for _, row := range rows {
-		result = append(result, recordOf(row).Directory.source())
+		source, err := d.mountedSource(ctx, recordOf(row).Directory)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, source)
 	}
 	return result, nil
 }
@@ -239,6 +254,10 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 		if record.Directory.ID != "" && record.Directory.AccountID == account.ID {
 			directory := record.Directory.LibraryDirectory
 			status.Directory = &directory
+			status.DownloadDirectory, err = d.downloadDirectory(ctx, id)
+			if err != nil {
+				return nil, err
+			}
 		}
 		result = append(result, status)
 	}

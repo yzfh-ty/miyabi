@@ -155,13 +155,6 @@ func New(database *ent.Client, d *drive.Drive, tasks *tasks.Service, images *med
 	}
 	if d != nil && tasks != nil {
 		d.SetMountListener(func(ctx context.Context, event drive.MountEvent) error {
-			only, err := d.DownloadOnly(ctx, event.Source.AccountID)
-			if err != nil {
-				return err
-			}
-			if only {
-				return nil
-			}
 			if event.Source.Directory.ID != "" {
 				if _, err := svc.EnqueueFreshScan(ctx, event.Source); err != nil {
 					return err
@@ -297,15 +290,6 @@ func (s *Service) Scan(ctx context.Context, job tasks.Job) error {
 	payload, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
 	if err != nil {
 		return err
-	}
-	if payload.Source.AccountID != domain.LocalAccountID && s.drive != nil {
-		only, err := s.drive.DownloadOnly(ctx, payload.Source.AccountID)
-		if err != nil {
-			return err
-		}
-		if only {
-			return nil
-		}
 	}
 	if payload.Source.AccountID == domain.LocalAccountID {
 		// Emby imports must not observe partially rewritten STRM or exported sidecars;

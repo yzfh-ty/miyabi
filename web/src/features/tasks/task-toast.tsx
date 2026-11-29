@@ -112,9 +112,11 @@ export function notifyOfflineTask(
           label={
             task.phase === 'downloading'
               ? downloadStatus(task)
-              : scan
-                ? scanStatus(scan)
-                : undefined
+              : task.phase === 'organizing'
+                ? '整理中'
+                : scan
+                  ? scanStatus(scan)
+                  : undefined
           }
           current={
             task.phase === 'downloading'

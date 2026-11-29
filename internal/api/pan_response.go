@@ -26,19 +26,21 @@ type panSpaceAmountResponse struct {
 }
 
 type panAccountStatusResponse struct {
-	AccountID string                   `json:"account_id,omitempty"`
-	Provider  string                   `json:"provider,omitempty"`
-	Connected bool                     `json:"connected"`
-	Account   *panAccountResponse      `json:"account,omitempty"`
-	Directory *domain.LibraryDirectory `json:"directory,omitempty"`
+	AccountID         string                   `json:"account_id,omitempty"`
+	Provider          string                   `json:"provider,omitempty"`
+	Connected         bool                     `json:"connected"`
+	Account           *panAccountResponse      `json:"account,omitempty"`
+	Directory         *domain.LibraryDirectory `json:"directory,omitempty"`
+	DownloadDirectory *domain.LibraryDirectory `json:"download_directory,omitempty"`
 }
 
 func accountResponse(status drive.AccountStatus) panAccountStatusResponse {
 	response := panAccountStatusResponse{
-		AccountID: status.AccountID,
-		Provider:  status.Provider,
-		Connected: status.Connected,
-		Directory: status.Directory,
+		AccountID:         status.AccountID,
+		Provider:          status.Provider,
+		Connected:         status.Connected,
+		Directory:         status.Directory,
+		DownloadDirectory: status.DownloadDirectory,
 	}
 	if account := status.Account; account != nil {
 		response.Account = &panAccountResponse{

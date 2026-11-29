@@ -59,7 +59,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 		offlinedownload.AccountIDEQ(source.AccountID),
 		offlinedownload.Or(offlinedownload.StatusEQ(offlinedownload.StatusRunning),
 			offlinedownload.And(offlinedownload.StatusEQ(offlinedownload.StatusDone),
-				offlinedownload.DirectoryIDEQ(source.Directory.ID), offlinedownload.ScanTaskIDEQ(0),
+				offlinedownload.DirectoryIDIn(source.Directory.ID, source.OfflineDirectory().ID), offlinedownload.ScanTaskIDEQ(0),
 				offlinedownload.Or(offlinedownload.FileIDNEQ(""), offlinedownload.AwaitingLocationEQ(true))))).
 		Order(ent.Desc(offlinedownload.FieldID)).All(ctx)
 	if err != nil {
@@ -138,8 +138,8 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 			syncErrors = append(syncErrors, err)
 		}
 	}
-	if len(syncErrors) == 0 {
-		return service.recoverSource(ctx, source, cfg, prefs, cache)
+	if err := service.recoverSource(ctx, source, cfg, prefs, cache); err != nil {
+		syncErrors = append(syncErrors, err)
 	}
 	return errors.Join(syncErrors...)
 }
@@ -191,6 +191,7 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 	}
 	// Save the completion and any stable output ID before the remote move. Restart
 	// recovery can verify its location after 115 removes the completed offline task.
+	var organizedFiles []pan.File
 	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" && remote.Status == pan.OfflineStatusDone {
 		changed := record.Status != offlinedownload.StatusRunning || record.Progress != 100 || record.FileID != remote.FileID
 		record.Recovery = recovery(record, prefs)
@@ -206,10 +207,24 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		if remote.FileID == "" {
 			return service.database.OfflineDownload.UpdateOneID(record.ID).SetError("115 尚未提供下载位置，等待下次检查").Exec(ctx)
 		}
-		if err := service.drive.OrganizeOffline(ctx, sess.Source(), remote.FileID, record.Recovery.OrganizeTargetID); err != nil {
-			service.database.OfflineDownload.UpdateOneID(record.ID).SetError(domain.PublicMessage(err)).Exec(ctx)
-			service.tasks.NotifyOfflineChanged()
-			return err
+		if record.DirectoryID != sess.Source().OfflineDirectory().ID {
+			return drive.ErrSourceChanged
+		}
+		if len(record.Recovery.OrganizeFiles) == 0 {
+			plan, err := service.drive.PlanOrganizeOffline(ctx, sess.Source(), remote.FileID, record.Recovery.OrganizeTargetID, record.Code)
+			if err != nil {
+				return service.organizeFailure(ctx, record, err)
+			}
+			record.Recovery.OrganizeFiles = plan
+			if err := sess.CommitAccount(ctx, func(tx *ent.Tx) error {
+				return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(record.Recovery).Exec(ctx)
+			}); err != nil {
+				return err
+			}
+		}
+		organizedFiles, err = service.drive.OrganizeOffline(ctx, sess.Source(), record.Recovery.OrganizeTargetID, record.Code, record.Recovery.OrganizeFiles)
+		if err != nil {
+			return service.organizeFailure(ctx, record, err)
 		}
 		record.Recovery.Organized = true
 	}
@@ -242,7 +257,10 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 			}
 			notify = true
 			if record.Recovery != nil && record.Recovery.Organized {
-				current.Recovery.Organized = true
+				current.Recovery = record.Recovery
+				if err := service.indexOrganizedFiles(ctx, tx, current, sess.Source(), organizedFiles); err != nil {
+					return err
+				}
 			}
 			return service.completeTask(ctx, tx, current, remote.FileID, scanSource)
 		case pan.OfflineStatusFailed:
@@ -277,6 +295,9 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 	}
 	if notify {
 		service.tasks.NotifyOfflineChanged()
+		if len(organizedFiles) > 0 {
+			service.tasks.NotifyLibraryChanged()
+		}
 	}
 	return nil
 }
@@ -329,8 +350,13 @@ func (service *Service) completeTask(ctx context.Context, tx *ent.Tx, record *en
 		fileID = record.FileID
 	}
 	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" && !record.Recovery.Organized {
+		state := recovery(record, record.Recovery.Preferences)
+		state.Action, state.NextHash, state.Reason = "", "", ""
+		state.SubmissionStarted, state.RemovalStarted, state.Stalled, state.Exhausted = false, false, false, false
+		state.RetryAt, state.Failures = time.Time{}, 0
+		state.RemoteStatus, state.Progress = pan.OfflineStatusDone, 100
 		return tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusRunning).
-			SetProgress(100).SetFileID(fileID).SetAwaitingLocation(fileID == "").SetRecovery(record.Recovery).Exec(ctx)
+			SetProgress(100).SetFileID(fileID).SetAwaitingLocation(fileID == "").SetRecovery(state).ClearError().Exec(ctx)
 	}
 	scanID := record.ScanTaskID
 	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" {
@@ -345,7 +371,7 @@ func (service *Service) completeTask(ctx context.Context, tx *ent.Tx, record *en
 		}
 	}
 	update := tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusDone).
-		SetProgress(100).ClearError().SetFileID(fileID).SetAwaitingLocation(fileID == "").SetScanTaskID(scanID)
+		SetProgress(100).ClearError().SetFileID(fileID).SetFileIds(record.FileIds).SetAwaitingLocation(fileID == "").SetScanTaskID(scanID)
 	if record.Recovery != nil {
 		state := recovery(record, record.Recovery.Preferences)
 		state.Action, state.NextHash, state.Reason = "", "", ""

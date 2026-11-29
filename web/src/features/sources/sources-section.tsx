@@ -343,10 +343,22 @@ function PanSourceCard({
             <PanSpaceBlocks space={profile.space} />
 
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-xs text-muted-foreground">
-                {status.data?.directory?.path ?? '未绑定目录'}
-              </span>
-              <PanDirectoryDialog accountID={profile.id} directory={status.data?.directory}>
+              <div className="min-w-0 space-y-1 text-xs text-muted-foreground">
+                {provider === '115' ? (
+                  <p className="truncate" title={status.data?.download_directory?.path}>
+                    临时：{status.data?.download_directory?.path ?? '未选择'}
+                  </p>
+                ) : null}
+                <p className="truncate" title={status.data?.directory?.path}>
+                  {provider === '115' ? '整理后：' : ''}{status.data?.directory?.path ?? '未绑定目录'}
+                </p>
+              </div>
+              <PanDirectoryDialog
+                accountID={profile.id}
+                provider={provider}
+                directory={status.data?.directory}
+                downloadDirectory={status.data?.download_directory}
+              >
                 <Button variant="ghost" size="icon" aria-label="修改目录">
                   <FolderOpenIcon />
                 </Button>
@@ -507,7 +519,11 @@ function SourceDialog({
               </Field>
             </>
           ) : (
-            <FieldDescription>保存后请在卡片中登录账号，登录后再选择媒体目录。</FieldDescription>
+            <FieldDescription>
+              {kind === '115'
+                ? '保存后请在卡片中登录账号，再选择临时目录和整理后目录。'
+                : '保存后请在卡片中登录账号，登录后再选择媒体目录。'}
+            </FieldDescription>
           )}
 
           <Field orientation="horizontal">

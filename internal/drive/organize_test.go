@@ -3,6 +3,9 @@ package drive
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ppxb/miyabi/internal/database"
@@ -11,117 +14,209 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
-type moveClient struct {
+type organizeTestClient struct {
 	*stubClient
+	files    map[string]pan.File
+	next     int
 	moves    int
-	parent   string
-	conflict bool
+	failMove bool
 }
 
-func (c *moveClient) Move(_ context.Context, token, id, target string) error {
+func (c *organizeTestClient) directories(id string) []pan.Directory {
+	if id == "0" || id == "" {
+		return []pan.Directory{{ID: "0", Name: "根目录"}}
+	}
+	entry := c.files[id]
+	return append(c.directories(entry.ParentID), pan.Directory{ID: id, Name: entry.Name})
+}
+
+func (c *organizeTestClient) Move(_ context.Context, _, id, target string) error {
+	entry := c.files[id]
+	entry.ParentID = target
+	c.files[id] = entry
 	c.moves++
-	c.parent = target
+	if c.failMove {
+		c.failMove = false
+		return errors.New("lost move response")
+	}
 	return nil
 }
-func TestCloudOrganizeMoveAndRetry(t *testing.T) {
-	store, err := database.Open(t.Context(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	client := &moveClient{stubClient: &stubClient{}, parent: "10"}
-	client.list = func(_ context.Context, _ string, id string, offset, limit int) (pan.FilePage, error) {
-		page := pan.FilePage{Path: []pan.Directory{{ID: "0"}, {ID: id}}}
-		if id == "20" && client.conflict {
-			page.Files = []pan.File{{ID: "other", Name: "Task"}}
+
+func (c *organizeTestClient) Rename(_ context.Context, _, id, name string) error {
+	entry := c.files[id]
+	for otherID, other := range c.files {
+		if otherID != id && other.ParentID == entry.ParentID && strings.EqualFold(other.Name, name) {
+			return errors.New("duplicate cloud name")
 		}
-		return page, nil
 	}
-	client.info = func(_ context.Context, _ string, id string) (pan.FileInfo, error) {
-		return pan.FileInfo{File: pan.File{ID: id, Name: "Task", IsDirectory: true, ParentID: client.parent}, Path: []pan.Directory{{ID: "0"}, {ID: client.parent}}}, nil
-	}
-	d, err := NewWithClient(t.Context(), store.Client, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := d.saveAccountTokens(t.Context(), "100", testTokens("test")); err != nil {
-		t.Fatal(err)
-	}
-	source := domain.LibrarySource{AccountID: "100", Directory: domain.LibraryDirectory{ID: "10"}}
-	// Set mount through the public method; file listing supplies its path.
-	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "10"); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.SetDownloadOnly(t.Context(), "100", true); err != nil {
-		t.Fatal(err)
-	}
-	client.conflict = true
-	if err := d.OrganizeOffline(t.Context(), source, "task", "20"); err == nil || client.moves != 0 {
-		t.Fatal("conflict moved files")
-	}
-	client.conflict = false
-	if err := d.OrganizeOffline(t.Context(), source, "task", "20"); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.OrganizeOffline(t.Context(), source, "task", "20"); err != nil {
-		t.Fatal(err)
-	}
-	if client.moves != 1 {
-		t.Fatalf("retry duplicated move: %d", client.moves)
-	}
+	entry.Name = name
+	c.files[id] = entry
+	return nil
 }
 
-func TestDownloadOnlyInvalidatesSourceSessions(t *testing.T) {
+func (c *organizeTestClient) CreateDirectory(_ context.Context, _, parent, name string) (pan.Directory, error) {
+	c.next++
+	id := fmt.Sprint(c.next)
+	c.files[id] = pan.File{ID: id, ParentID: parent, Name: name, IsDirectory: true}
+	return pan.Directory{ID: id, Name: name}, nil
+}
+
+func organizeDriveFixture(t *testing.T) (*Drive, *organizeTestClient, domain.LibrarySource) {
+	t.Helper()
 	store, err := database.Open(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
-	client := &stubClient{}
-	client.list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
-		return pan.FilePage{Path: []pan.Directory{{ID: "0"}, {ID: "10", Name: "Staging"}}}, nil
+	t.Cleanup(func() { _ = store.Close() })
+	c := &organizeTestClient{stubClient: &stubClient{}, next: 1000, files: map[string]pan.File{
+		"10": {ID: "10", ParentID: "0", Name: "Staging", IsDirectory: true},
+		"20": {ID: "20", ParentID: "0", Name: "Media", IsDirectory: true},
+		"30": {ID: "30", ParentID: "10", Name: "Downloaded torrent", IsDirectory: true},
+		"41": {ID: "41", ParentID: "30", Name: "part2.mkv", Size: domain.MinVideoSize, PickCode: "video-a"},
+		"42": {ID: "42", ParentID: "30", Name: "part10.mp4", Size: 2 << 30, PickCode: "video-b"},
+		"43": {ID: "43", ParentID: "30", Name: "ad.mp4", Size: domain.MinVideoSize - 1},
+		"44": {ID: "44", ParentID: "30", Name: "part2.ass", Size: 1024},
+	}}
+	c.account = func(context.Context, string) (pan.Account, error) { return pan.Account{ID: "100"}, nil }
+	c.info = func(_ context.Context, _ string, id string) (pan.FileInfo, error) {
+		entry, ok := c.files[id]
+		if !ok {
+			return pan.FileInfo{}, errors.New("file not found")
+		}
+		return pan.FileInfo{File: entry, Path: c.directories(entry.ParentID)}, nil
 	}
-	d, err := NewWithClient(t.Context(), store.Client, client)
+	c.list = func(_ context.Context, _ string, id string, offset, limit int) (pan.FilePage, error) {
+		var files []pan.File
+		for _, entry := range c.files {
+			if entry.ParentID == id {
+				files = append(files, entry)
+			}
+		}
+		slices.SortFunc(files, func(a, b pan.File) int { return strings.Compare(a.Name, b.Name) })
+		end := min(offset+limit, len(files))
+		return pan.FilePage{Path: c.directories(id), Files: files[min(offset, end):end], Total: len(files), HasMore: end < len(files)}, nil
+	}
+	d, err := NewWithClient(t.Context(), store.Client, c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	t.Cleanup(d.Close)
 	if err := d.saveAccountTokens(t.Context(), "100", testTokens("fixture")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "10"); err != nil {
+	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", "10"); err != nil {
 		t.Fatal(err)
 	}
-	source := domain.LibrarySource{AccountID: "100", Directory: domain.LibraryDirectory{ID: "10"}}
+	source, _, err := d.Mount(t.Context(), "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, c, source
+}
+
+func TestCloudOrganizeFiltersNamesAndResumes(t *testing.T) {
+	d, client, source := organizeDriveFixture(t)
+	plan, err := d.PlanOrganizeOffline(t.Context(), source, "30", "20", "ABP-001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 2 || plan[0].ID != "41" || plan[0].Name != "ABP-001-cd1.mkv" || plan[1].Name != "ABP-001-cd2.mp4" {
+		t.Fatalf("unexpected upstream naming/filter result: %+v", plan)
+	}
+	client.failMove = true
+	if _, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan); err == nil {
+		t.Fatal("lost response was ignored")
+	}
+	files, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 || client.moves != 2 {
+		t.Fatalf("retry repeated a move: files=%d moves=%d", len(files), client.moves)
+	}
+	if client.files["43"].ParentID != "30" || client.files["43"].Name != "ad.mp4" || client.files["44"].ParentID != "30" || client.files["44"].Name != "part2.ass" {
+		t.Fatal("auxiliary video or subtitle was touched")
+	}
+	for _, video := range files {
+		path := client.directories(video.ParentID)
+		if len(path) != 4 || path[1].ID != "20" || path[2].Name != "ABP" || path[3].Name != "ABP-001" {
+			t.Fatalf("unexpected cloud directory: %+v", path)
+		}
+	}
+	if _, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan); err != nil || client.moves != 2 {
+		t.Fatalf("completed retry: moves=%d err=%v", client.moves, err)
+	}
+}
+
+func TestCloudDirectoriesPersistWithoutAutomaticScan(t *testing.T) {
+	d, client, source := organizeDriveFixture(t)
+	published := false
+	d.SetMountListener(func(context.Context, MountEvent) error { published = true; return nil })
+	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", "10"); err != nil {
+		t.Fatal(err)
+	}
+	if published {
+		t.Fatal("paired mount automatically scheduled a media scan")
+	}
+	status, err := d.AccountStatusFor(t.Context(), "100")
+	if err != nil || status.Directory.ID != "20" || status.DownloadDirectory.ID != "10" {
+		t.Fatalf("directories were not read back: %+v %v", status, err)
+	}
 	old, err := d.OpenSource(t.Context(), source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetDownloadOnly(t.Context(), "100", true); err != nil {
+	client.files["50"] = pan.File{ID: "50", ParentID: "0", Name: "New staging", IsDirectory: true}
+	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", "50"); err != nil {
 		t.Fatal(err)
 	}
-	committed := false
-	if err := old.Commit(t.Context(), func(*ent.Tx) error { committed = true; return nil }); !errors.Is(err, ErrSourceChanged) || committed {
-		t.Fatal("a pre-mode-change source session could still publish media")
+	if err := old.Commit(t.Context(), func(*ent.Tx) error { t.Error("stale session committed"); return nil }); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("stale staging source: %v", err)
 	}
-	fresh, err := d.OpenSource(t.Context(), source)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", "20"); err == nil {
+		t.Fatal("equal directories were accepted")
 	}
-	if err := fresh.CommitAccount(t.Context(), func(*ent.Tx) error { return nil }); err != nil {
-		t.Fatalf("mode change disabled original offline account operations: %v", err)
+	current, _, _ := d.Mount(t.Context(), "100")
+	if current.OfflineDirectory().ID != "50" {
+		t.Fatal("invalid selection changed the saved directories")
 	}
-	if err := d.SetDownloadOnly(t.Context(), "100", true); err != nil {
-		t.Fatal(err)
+	for _, downloadID := range [][]string{nil, {""}} {
+		if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", downloadID...); !domain.IsKind(err, domain.KindInvalid) {
+			t.Fatalf("115 mount accepted a missing download directory: %v", err)
+		}
 	}
-	if err := fresh.Commit(t.Context(), func(*ent.Tx) error { return nil }); err != nil {
-		t.Fatalf("saving the unchanged mode invalidated a session: %v", err)
+	current, _, _ = d.Mount(t.Context(), "100")
+	if current.OfflineDirectory().ID != "50" || published {
+		t.Fatal("missing staging directory changed the mount or scheduled a scan")
 	}
-	if err := d.SetDownloadOnly(t.Context(), "100", false); err != nil {
-		t.Fatal(err)
-	}
-	if err := fresh.Commit(t.Context(), func(*ent.Tx) error { return nil }); !errors.Is(err, ErrSourceChanged) {
-		t.Fatal("switching the processing mode did not invalidate the prior session")
+}
+
+func TestCloudOrganizeDirectSingleVideoAndNestedVideos(t *testing.T) {
+	for _, single := range []bool{true, false} {
+		t.Run(fmt.Sprintf("single_%t", single), func(t *testing.T) {
+			d, client, source := organizeDriveFixture(t)
+			output := "41"
+			if !single {
+				output = "30"
+				client.files["31"] = pan.File{ID: "31", ParentID: "30", Name: "Nested", IsDirectory: true}
+				video := client.files["42"]
+				video.ParentID = "31"
+				client.files["42"] = video
+			}
+			plan, err := d.PlanOrganizeOffline(t.Context(), source, output, "20", "ABP-001")
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if single && (len(files) != 1 || files[0].Name != "ABP-001.mkv" || client.files["42"].ParentID != "30") {
+				t.Fatalf("direct video included another download: %+v", files)
+			}
+			if !single && (len(files) != 2 || files[0].Name != "ABP-001-cd1.mkv" || files[1].Name != "ABP-001-cd2.mp4") {
+				t.Fatalf("nested download changed upstream names: %+v", files)
+			}
+		})
 	}
 }

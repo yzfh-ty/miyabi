@@ -80,7 +80,7 @@ func (s *Service) lockTask(ctx context.Context, id int) (func(), error) {
 
 func (s *Service) recoverSource(ctx context.Context, source domain.LibrarySource, cfg download.Config, prefs magnet.Preferences, cache *remoteTaskCache) error {
 	records, err := s.database.OfflineDownload.Query().Where(
-		offlinedownload.AccountIDEQ(source.AccountID), offlinedownload.DirectoryIDEQ(source.Directory.ID),
+		offlinedownload.AccountIDEQ(source.AccountID), offlinedownload.DirectoryIDIn(source.Directory.ID, source.OfflineDirectory().ID),
 		offlinedownload.StatusIn(offlinedownload.StatusRunning, offlinedownload.StatusFailed)).
 		Order(ent.Asc(offlinedownload.FieldID)).All(ctx)
 	if err != nil {
@@ -91,8 +91,11 @@ func (s *Service) recoverSource(ctx context.Context, source domain.LibrarySource
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
+		if !taskMatchesSource(record, &source) {
+			continue
+		}
 		state := recovery(record, prefs)
-		if state.OrganizeTargetID != "" && state.Action == "" {
+		if state.OrganizeTargetID != "" && state.Action == "" && state.RemoteStatus == pan.OfflineStatusDone {
 			continue
 		}
 		if s.now().Before(state.RetryAt) {

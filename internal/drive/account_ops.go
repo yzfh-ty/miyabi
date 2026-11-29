@@ -25,9 +25,13 @@ func (d *Drive) accountSessionFor(ctx context.Context, accountID string) (*accou
 	if !ok {
 		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 	}
+	source, err := d.mountedSource(ctx, record.Directory)
+	if err != nil {
+		return nil, err
+	}
 	return &accountSession{
 		drive: d, client: client, provider: record.Provider,
-		accountID: accountID, source: record.Directory.source(),
+		accountID: accountID, source: source,
 	}, nil
 }
 
@@ -51,6 +55,7 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 	if record, err := d.accountRecord(ctx, accountID); err == nil && record.Directory.ID != "" && record.Directory.AccountID == account.ID {
 		directory := record.Directory.LibraryDirectory
 		status.Directory = &directory
+		status.DownloadDirectory = session.source.DownloadDirectory
 	}
 	d.storeAccountStatus(accountID, status, generation)
 	return status, nil
@@ -100,10 +105,16 @@ func (d *Drive) FilesFor(ctx context.Context, accountID, directoryID string, pag
 }
 
 // SelectDirectoryForAccount mounts a media directory for a stored account.
-func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, directoryID string) (domain.LibraryDirectory, error) {
+func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, directoryID string, downloadID ...string) (domain.LibraryDirectory, error) {
 	session, err := d.accountSessionFor(ctx, accountID)
 	if err != nil {
 		return domain.LibraryDirectory{}, err
+	}
+	paired := len(downloadID) > 0 && downloadID[0] != ""
+	// API callers always pass downloadID. Omitted arguments remain compatible
+	// with legacy in-process callers, but cannot clear an existing pair.
+	if session.provider == Provider115 && !paired && (len(downloadID) > 0 || session.source.DownloadDirectory != nil) {
+		return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "请选择临时目录和整理后目录", nil)
 	}
 	files, err := accountWithToken(ctx, session, func(token string) (pan.FilePage, error) {
 		return session.client.List(ctx, token, directoryID, 0, 1)
@@ -128,9 +139,28 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 			Path: directoryPath(files.Path),
 		}
 	}
+	var downloadDirectory domain.LibraryDirectory
+	if paired {
+		if session.provider != Provider115 {
+			return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "双目录下载整理仅支持 115", nil)
+		}
+		staging, err := accountWithToken(ctx, session, func(token string) (pan.FilePage, error) {
+			return session.client.List(ctx, token, downloadID[0], 0, 1)
+		})
+		if err != nil {
+			return domain.LibraryDirectory{}, fmt.Errorf("get download directory: %w", err)
+		}
+		if err := validateDirectoryPair(staging, files, downloadID[0], directoryID); err != nil {
+			return domain.LibraryDirectory{}, err
+		}
+		downloadDirectory = domain.LibraryDirectory{ID: downloadID[0], Name: staging.Path[len(staging.Path)-1].Name, Path: directoryPath(staging.Path)}
+	}
 	record := mountRecord{AccountID: accountID, Provider: mountProvider, LibraryDirectory: directory}
-	if err := d.saveAccountMount(ctx, accountID, record); err != nil {
+	if err := d.saveAccountMount(ctx, accountID, record, downloadDirectory); err != nil {
 		return domain.LibraryDirectory{}, err
+	}
+	if paired {
+		return directory, nil
 	}
 	// The library queues its scan from this event; a stored mount alone is silent.
 	// The mount above is already persisted, so a failure here is surfaced to the
@@ -143,7 +173,7 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 
 // ClearDirectoryForAccount unmounts a stored account's media directory.
 func (d *Drive) ClearDirectoryForAccount(ctx context.Context, accountID string) error {
-	return d.saveAccountMount(ctx, accountID, mountRecord{AccountID: accountID})
+	return d.saveAccountMount(ctx, accountID, mountRecord{AccountID: accountID}, domain.LibraryDirectory{})
 }
 
 // DisconnectAccount removes a stored account and its mounted directory.

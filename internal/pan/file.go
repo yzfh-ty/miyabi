@@ -118,3 +118,30 @@ func (client *Client) Move(ctx context.Context, token, fileID, targetID string) 
 	_, err := apiRequest[apiResponse](client, client.http.R().SetContext(ctx).SetAuthToken(token).SetFormData(map[string]string{"file_ids": fileID, "to_cid": targetID}), http.MethodPost, apiURL+"/open/ufile/move", "file move")
 	return err
 }
+
+// CreateDirectory uses the 115 Open API folder creation endpoint.
+func (client *Client) CreateDirectory(ctx context.Context, token, parentID, name string) (Directory, error) {
+	type mkdirWire struct {
+		apiResponse
+		Data struct {
+			ID   string `json:"file_id"`
+			Name string `json:"file_name"`
+		} `json:"data"`
+	}
+	result, err := apiRequest[mkdirWire](client, client.http.R().SetContext(ctx).SetAuthToken(token).
+		SetFormData(map[string]string{"pid": parentID, "file_name": name}), http.MethodPost, apiURL+"/open/folder/add", "create directory")
+	if err != nil {
+		return Directory{}, err
+	}
+	if result.Data.ID == "" {
+		return Directory{}, fmt.Errorf("115 did not return the created directory ID")
+	}
+	return Directory{ID: result.Data.ID, Name: result.Data.Name}, nil
+}
+
+// Rename changes a file name while preserving its cloud ID.
+func (client *Client) Rename(ctx context.Context, token, fileID, name string) error {
+	_, err := apiRequest[apiResponse](client, client.http.R().SetContext(ctx).SetAuthToken(token).
+		SetFormData(map[string]string{"file_id": fileID, "file_name": name}), http.MethodPost, apiURL+"/open/ufile/update", "rename file")
+	return err
+}

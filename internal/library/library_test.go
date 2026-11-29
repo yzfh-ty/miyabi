@@ -114,8 +114,9 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 	// subtitle, uncensored and cracked badges; a single subtitle query covers
 	// sidecar subtitle names. All are batched per page, so the count is constant
 	// regardless of the number of cards. Mounts and scope come from one
-	// PanAccount query per page, never a per-card read.
-	wantQueries := map[string]int{"*ent.PanAccountQuery": 1, "*ent.FileQuery": 2, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 1, "*ent.ActorQuery": 1}
+	// PanAccount query and one download-directory setting read for this account,
+	// never a per-card read.
+	wantQueries := map[string]int{"*ent.PanAccountQuery": 1, "*ent.SettingQuery": 1, "*ent.FileQuery": 2, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 1, "*ent.ActorQuery": 1}
 	if !reflect.DeepEqual(queries, wantQueries) {
 		t.Fatalf("library cards made redundant queries: %#v", queries)
 	}

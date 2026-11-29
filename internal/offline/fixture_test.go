@@ -24,21 +24,23 @@ import (
 
 type panStub struct {
 	drive.Client
-	account        func(context.Context, string) (pan.Account, error)
-	beginLogin     func(context.Context) (*pan.Login, error)
-	loginStatus    func(context.Context, *pan.Login) (pan.LoginState, error)
-	exchangeToken  func(context.Context, *pan.Login) (pan.Tokens, error)
-	refreshToken   func(context.Context, string) (pan.Tokens, error)
-	list           func(context.Context, string, string, int, int) (pan.FilePage, error)
-	info           func(context.Context, string, string) (pan.FileInfo, error)
-	readMetadata   func(context.Context, string, string, int64) ([]byte, error)
-	uploadMetadata func(context.Context, string, string, string, []byte) error
-	addOffline     func(context.Context, string, string, string) (string, error)
-	removeOffline  func(context.Context, string, string) error
-	offlineTasks   func(context.Context, string, int) (pan.OfflinePage, error)
-	move           func(context.Context, string, string, string) error
-	playURL        func(context.Context, string, string) ([]pan.PlaySource, error)
-	openMedia      func(context.Context, string, string, http.Header) (*http.Response, error)
+	account         func(context.Context, string) (pan.Account, error)
+	beginLogin      func(context.Context) (*pan.Login, error)
+	loginStatus     func(context.Context, *pan.Login) (pan.LoginState, error)
+	exchangeToken   func(context.Context, *pan.Login) (pan.Tokens, error)
+	refreshToken    func(context.Context, string) (pan.Tokens, error)
+	list            func(context.Context, string, string, int, int) (pan.FilePage, error)
+	info            func(context.Context, string, string) (pan.FileInfo, error)
+	readMetadata    func(context.Context, string, string, int64) ([]byte, error)
+	uploadMetadata  func(context.Context, string, string, string, []byte) error
+	addOffline      func(context.Context, string, string, string) (string, error)
+	removeOffline   func(context.Context, string, string) error
+	offlineTasks    func(context.Context, string, int) (pan.OfflinePage, error)
+	move            func(context.Context, string, string, string) error
+	rename          func(context.Context, string, string, string) error
+	createDirectory func(context.Context, string, string, string) (pan.Directory, error)
+	playURL         func(context.Context, string, string) ([]pan.PlaySource, error)
+	openMedia       func(context.Context, string, string, http.Header) (*http.Response, error)
 }
 
 func (client *panStub) Close() {
@@ -156,6 +158,20 @@ func (client *panStub) Move(ctx context.Context, token, fileID, targetID string)
 		return fmt.Errorf("unexpected move in offline fixture")
 	}
 	return client.move(ctx, token, fileID, targetID)
+}
+
+func (client *panStub) Rename(ctx context.Context, token, fileID, name string) error {
+	if client.rename == nil {
+		return fmt.Errorf("unexpected rename in offline fixture")
+	}
+	return client.rename(ctx, token, fileID, name)
+}
+
+func (client *panStub) CreateDirectory(ctx context.Context, token, parent, name string) (pan.Directory, error) {
+	if client.createDirectory == nil {
+		return pan.Directory{}, fmt.Errorf("unexpected directory creation in offline fixture")
+	}
+	return client.createDirectory(ctx, token, parent, name)
 }
 
 var fixtureStubs sync.Map
@@ -324,6 +340,12 @@ const (
 func offlineAddFixture(t *testing.T) (*Service, *panStub) {
 	t.Helper()
 	service, driveSvc, _, _ := libraryBaseFixture(t)
+	if err := service.database.PanAccount.Update().SetDirectoryID("20").SetDirectoryName("Media").SetDirectoryPath("/Media").Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SaveSetting(t.Context(), service.database, "pan.download_directory.100", domain.LibraryDirectory{ID: "10", Name: "Staging", Path: "/Staging"}); err != nil {
+		t.Fatal(err)
+	}
 	return service, stubOf(t, driveSvc)
 }
 

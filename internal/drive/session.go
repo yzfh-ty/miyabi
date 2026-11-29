@@ -47,6 +47,14 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if record.Directory.ID != expected.Directory.ID {
 		return nil, ErrSourceChanged
 	}
+	downloadDirectory, err := d.downloadDirectory(ctx, expected.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if expected.DownloadDirectory != nil && (downloadDirectory == nil || expected.DownloadDirectory.ID != downloadDirectory.ID) {
+		return nil, ErrSourceChanged
+	}
+	expected.DownloadDirectory = downloadDirectory
 	client, ok := d.providerClient(record.Provider)
 	if !ok {
 		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
@@ -63,6 +71,27 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 		credVersion: d.accountCredVersion(expected.AccountID),
 		authVersion: d.accountAuthVersion(expected.AccountID),
 	}, nil
+}
+
+// OpenLibrarySource opens the media mount for a separately requested scan or scrape.
+func (d *Drive) OpenLibrarySource(ctx context.Context, source domain.LibrarySource) (Session, error) {
+	return d.OpenSource(ctx, source)
+}
+
+// OpenOfflineSource keeps pre-existing single-directory downloads bound to
+// their original directory after the account is configured with two directories.
+func (d *Drive) OpenOfflineSource(ctx context.Context, source domain.LibrarySource, directoryID string) (Session, error) {
+	if directoryID != source.Directory.ID && directoryID != source.OfflineDirectory().ID {
+		return nil, ErrSourceChanged
+	}
+	sess, err := d.OpenSource(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	if directoryID == source.Directory.ID {
+		sess.(*accountSession).source.DownloadDirectory = nil
+	}
+	return sess, nil
 }
 
 // SourceInfo fetches file info and validates that it resides within the session's library source.

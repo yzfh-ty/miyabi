@@ -41,7 +41,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
-	if !ok || sourceValue.Directory.ID != record.DirectoryID {
+	if !ok || !taskMatchesSource(record, &sourceValue) {
 		return domain.OfflineSubmission{}, drive.ErrSourceChanged
 	}
 	source := &sourceValue
@@ -59,8 +59,8 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	if requested == actionCancel {
 		state.Action, state.NextHash = actionCancel, ""
 	} else if (requested == actionSwitch || requested == "next") && state.Action == "" {
-		if state.OrganizeTargetID != "" {
-			return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "整理任务不自动切换磁力，请取消后重新添加", nil)
+		if state.OrganizeTargetID != "" && state.RemoteStatus == pan.OfflineStatusDone {
+			return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "下载已完成，正在整理视频", nil)
 		}
 		next, err := s.nextCandidate(ctx, record, state)
 		if err != nil {
@@ -85,7 +85,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	if state.Action == "" {
 		return s.submission(ctx, record, source)
 	}
-	sess, err := s.drive.OpenSource(ctx, *source)
+	sess, err := s.drive.OpenOfflineSource(ctx, *source, record.DirectoryID)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
@@ -157,6 +157,14 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 }
 
 func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery, cache *remoteTaskCache) error {
+	if state.OrganizeTargetID != "" && state.Action == actionCancel && state.RemoteStatus == pan.OfflineStatusDone {
+		state.Action = ""
+		state.NextHash = ""
+		state.RetryAt = time.Time{}
+		return sess.CommitAccount(ctx, func(tx *ent.Tx) error {
+			return tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusCancelled).SetRecovery(state).ClearError().Exec(ctx)
+		})
+	}
 	hash := record.InfoHash
 	if hash == "" {
 		hash = currentHash(record)
@@ -164,14 +172,6 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 	remote, found, err := s.lookupRemoteTask(ctx, sess, hash, cache)
 	if err != nil {
 		return err
-	}
-	if state.OrganizeTargetID != "" && state.Action == actionCancel && found && remote.Status == pan.OfflineStatusDone {
-		state.Action = ""
-		state.NextHash = ""
-		state.RetryAt = time.Time{}
-		return sess.CommitAccount(ctx, func(tx *ent.Tx) error {
-			return tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusCancelled).SetRecovery(state).ClearError().Exec(ctx)
-		})
 	}
 	if found && remote.Status == pan.OfflineStatusDone {
 		mount, err := s.currentMountFor(ctx, record)
@@ -199,7 +199,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 			})
 		}
 		present, err := s.database.Movie.Query().Where(movie.CodeEQ(codeid.Normalize(record.Code)), movie.HasFilesWith(
-			file.AccountIDEQ(record.AccountID), file.RootIDEQ(record.DirectoryID))).Exist(ctx)
+			file.AccountIDEQ(record.AccountID), file.RootIDEQ(sess.Source().Directory.ID))).Exist(ctx)
 		if err != nil {
 			return err
 		}

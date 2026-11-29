@@ -99,13 +99,16 @@ func TestOfflineStartedSubmissionKeepsOriginalSourceAfterCancellation(t *testing
 	for _, action := range []string{"disconnect", "directory"} {
 		t.Run(action, func(t *testing.T) {
 			service, client := offlineAddFixture(t)
-			source := *service.drive.Source()
+			source, _, err := service.drive.Mount(t.Context(), "100")
+			if err != nil {
+				t.Fatal(err)
+			}
 			started := make(chan context.Context, 1)
 			hold, release := panTestGate(t)
 			client.addOffline = func(ctx context.Context, _, _, directory string) (string, error) {
 				started <- ctx
 				<-hold
-				if directory != source.Directory.ID {
+				if directory != source.OfflineDirectory().ID {
 					return "", fmt.Errorf("submission changed its target directory")
 				}
 				return offlineHashA, ctx.Err()
@@ -132,7 +135,7 @@ func TestOfflineStartedSubmissionKeepsOriginalSourceAfterCancellation(t *testing
 			}
 			record := service.database.OfflineDownload.GetX(t.Context(), result.submission.TaskID)
 			input := *record
-			if input.AccountID != source.AccountID || input.DirectoryID != source.Directory.ID ||
+			if input.AccountID != source.AccountID || input.DirectoryID != source.OfflineDirectory().ID ||
 				input.InfoHash != offlineHashA || record.Status != offlinedownload.StatusRunning || input.ScanTaskID != 0 {
 				t.Fatalf("started submission was lost or moved: %+v %+v", record, input)
 			}
@@ -266,7 +269,7 @@ func TestOfflineDuplicateHistoryPreservesRedownloadBehavior(t *testing.T) {
 				t.Fatal(err)
 			}
 			if present {
-				if adds != 1 || removes != 0 || result.Status != string(offlinedownload.StatusDone) || result.ScanTaskID == 0 {
+				if adds != 1 || removes != 0 || result.Status != string(offlinedownload.StatusRunning) || result.Phase != "organizing" || result.ScanTaskID != 0 {
 					t.Fatalf("existing video was resubmitted: adds=%d removes=%d result=%+v", adds, removes, result)
 				}
 			} else if adds != 2 || removes != 1 || result.Status != string(offlinedownload.StatusRunning) || result.ScanTaskID != 0 {

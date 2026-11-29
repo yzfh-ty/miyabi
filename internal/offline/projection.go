@@ -21,6 +21,16 @@ type Activity struct {
 	Tasks  []domain.OfflineSubmission `json:"tasks"`
 }
 
+func taskMatchesSource(record *ent.OfflineDownload, source *domain.LibrarySource) bool {
+	if source == nil || source.AccountID != record.AccountID {
+		return false
+	}
+	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" {
+		return record.DirectoryID == source.OfflineDirectory().ID && record.Recovery.OrganizeTargetID == source.Directory.ID
+	}
+	return record.DirectoryID == source.Directory.ID
+}
+
 // Activity only reads local tasks and the mounted file index. Keeping each
 // magnet's latest workflow also retains long downloads until their final state.
 // Activity summarizes offline tasks. With a single mounted account it reports
@@ -66,7 +76,7 @@ func (service *Service) ActivityForAccount(ctx context.Context, accountID string
 func (service *Service) activityFor(ctx context.Context, source domain.LibrarySource) (Activity, error) {
 	result := Activity{Source: &source, Tasks: []domain.OfflineSubmission{}}
 	records, err := latestOfflineTasks(ctx, service.database.OfflineDownload.Query().Where(
-		offlinedownload.AccountIDEQ(source.AccountID), offlinedownload.DirectoryIDEQ(source.Directory.ID)))
+		offlinedownload.AccountIDEQ(source.AccountID), offlinedownload.DirectoryIDIn(source.Directory.ID, source.OfflineDirectory().ID)))
 	if err != nil {
 		return result, fmt.Errorf("load offline activity: %w", err)
 	}
@@ -88,7 +98,7 @@ func (service *Service) submissions(ctx context.Context, records []*ent.OfflineD
 	var scanIDs []int
 	var fileIDs []string
 	for _, record := range records {
-		if source == nil || source.AccountID != record.AccountID || source.Directory.ID != record.DirectoryID ||
+		if !taskMatchesSource(record, source) ||
 			record.Status == offlinedownload.StatusRunning {
 			continue
 		}
@@ -143,35 +153,25 @@ func (service *Service) submissions(ctx context.Context, records []*ent.OfflineD
 			Error:       record.Error,
 			Phase:       "available",
 		}
-		if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" {
-			item.OrganizeTargetID = record.Recovery.OrganizeTargetID
-			item.Phase = "organizing"
-			item.Processing = record.Status == offlinedownload.StatusRunning
-			item.CanSwitch = false
-			switch record.Status {
-			case offlinedownload.StatusCancelled:
-				item.Phase = "cancelled"
-			case offlinedownload.StatusFailed:
-				item.Phase = "failed"
-			default:
-				if record.Recovery.Organized {
-					item.Phase = "organized"
-					item.Processing = false
-				} else if record.Progress < 100 {
-					item.Phase = "downloading"
-				}
-			}
-			item.CanCancel = item.Processing
+		if !taskMatchesSource(record, source) {
 			continue
 		}
-		if source == nil || source.AccountID != record.AccountID || source.Directory.ID != record.DirectoryID {
-			continue
+		if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" {
+			item.OrganizeTargetID = record.Recovery.OrganizeTargetID
+			if !record.Recovery.Organized && record.Status == offlinedownload.StatusRunning &&
+				record.Recovery.RemoteStatus == pan.OfflineStatusDone {
+				item.Phase, item.Processing, item.CanCancel = "organizing", true, true
+				continue
+			}
 		}
 		item.CanCancel = record.Status == offlinedownload.StatusRunning || record.Status == offlinedownload.StatusFailed
 		item.CanSwitch = item.CanCancel
 		if state := record.Recovery; state != nil {
 			item.AttemptCount, item.SwitchReason = len(state.Attempts), state.Reason
 			item.CanSwitch = item.CanSwitch && state.Action == ""
+			if state.OrganizeTargetID != "" && state.RemoteStatus == pan.OfflineStatusDone {
+				item.CanSwitch = false
+			}
 			if state.RetryAt.After(service.now()) && item.CanCancel {
 				item.RetryAt = &state.RetryAt
 			}
@@ -208,13 +208,19 @@ func (service *Service) submissions(ctx context.Context, records []*ent.OfflineD
 			if scan.Status == string(task.StatusQueued) || scan.Status == string(task.StatusRunning) {
 				item.Processing = true
 			}
-		} else if record.Status == offlinedownload.StatusDone && (record.FileID != "" || record.AwaitingLocation) {
+		} else if record.Status == offlinedownload.StatusDone && (record.Recovery == nil || !record.Recovery.Organized) && (record.FileID != "" || record.AwaitingLocation) {
 			// Remote completion may arrive before its file location. Keep the
 			// indexing workflow active without presenting it as a download.
 			item.Processing = true
 		}
 		if item.Processing {
 			item.Phase = "processing"
+		}
+		if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" {
+			switch record.Status {
+			case offlinedownload.StatusDone:
+				item.Phase = "downloaded"
+			}
 		}
 		for _, id := range record.FileIds {
 			matched, present := indexed[id]

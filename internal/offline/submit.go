@@ -65,7 +65,7 @@ func (service *Service) submit(ctx context.Context, sess drive.Session, hash str
 	}
 	source := sess.Source()
 	if remote.Status == pan.OfflineStatusWaiting || remote.Status == pan.OfflineStatusRunning {
-		if remote.DirectoryID != source.Directory.ID {
+		if remote.DirectoryID != source.OfflineDirectory().ID {
 			return pan.OfflineTask{}, domain.E(domain.KindConflict, "网盘已有该磁力的下载任务，目标目录与当前媒体目录不一致", nil)
 		}
 		return remote, nil
@@ -155,7 +155,7 @@ func (service *Service) remoteHasVideo(ctx context.Context, sess drive.Session, 
 	if err != nil {
 		return false, fmt.Errorf("check existing 115 resource: %w", err)
 	}
-	source := sess.Source()
+	source := sess.Source().DownloadSource()
 	if !drive.WithinSource(info, source) {
 		return false, domain.E(domain.KindConflict, "该磁力的资源已在媒体目录之外，请先在网盘中移动资源", nil)
 	}

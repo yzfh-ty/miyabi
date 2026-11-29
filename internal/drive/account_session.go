@@ -193,7 +193,7 @@ func (s *accountSession) AddOffline(ctx context.Context, magnet string) (string,
 		return "", err
 	}
 	return accountWithToken(ctx, s, func(token string) (string, error) {
-		return s.client.AddOffline(ctx, token, magnet, s.source.Directory.ID)
+		return s.client.AddOffline(ctx, token, magnet, s.source.OfflineDirectory().ID)
 	})
 }
 

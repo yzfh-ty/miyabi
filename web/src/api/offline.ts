@@ -4,7 +4,6 @@ import { apiGet, apiPost } from '@/api/client'
 import { movieStateKeys } from '@/api/movie-states'
 import { refreshQueries, updateIfCurrent } from '@/api/query-refresh'
 import type { LibrarySource } from '@/api/tasks'
-import { sameSource } from '@/lib/source'
 
 export function isOfflineTaskActive(task: OfflineSubmission) {
   return task.phase === 'downloading' || task.processing
@@ -19,7 +18,7 @@ export type OfflineSubmission = {
   scan_task_id?: number
   hash: string
   status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
-  phase: 'available' | 'downloading' | 'processing' | 'in_library' | 'downloaded'
+  phase: 'available' | 'downloading' | 'organizing' | 'processing' | 'in_library' | 'downloaded'
   processing: boolean
   progress: number
   error?: string
@@ -110,7 +109,7 @@ export function useOfflineControl(action: 'cancel' | 'next') {
     onMutate: () => queryClient.getQueryData<OfflineActivity>(offlineKeys.activity),
     onSuccess: (submission, _taskID, previous) => {
       updateIfCurrent(queryClient, offlineKeys.activity, previous, activity =>
-        activity && sameSource(activity.source, submission)
+        activity && activity.tasks.some(task => task.task_id === submission.task_id)
           ? {
               ...activity,
               tasks: activity.tasks.map(task =>

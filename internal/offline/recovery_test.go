@@ -13,7 +13,6 @@ import (
 	"github.com/ppxb/miyabi/internal/domain/download"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
-	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/magnet"
 	"github.com/ppxb/miyabi/internal/pan"
 )
@@ -270,25 +269,38 @@ func TestCancelOnlyAffectsSelectedTaskAndIsIdempotent(t *testing.T) {
 func TestCompletionWinsOverCancelAndSwitch(t *testing.T) {
 	for _, cancel := range []bool{true, false} {
 		t.Run(map[bool]string{true: "cancel", false: "switch"}[cancel], func(t *testing.T) {
-			r := newRecoveryRig(t)
-			record := r.add(offlineHashA)
-			remote := r.remote[offlineHashA]
-			remote.Status = 2
-			remote.FileID = "download-folder"
-			r.remote[offlineHashA] = remote
+			s, client, _, moves := cloudOfflineFixture(t)
+			baseline := s.database.Task.Query().CountX(t.Context())
+			record, err := s.AddForAccount(t.Context(), "100", "ABP-001", offlineHashA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+				return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{{Hash: offlineHashA, Status: pan.OfflineStatusDone, FileID: "30"}}}, nil
+			}
+			client.removeOffline = func(context.Context, string, string) error {
+				t.Error("completed task was removed")
+				return nil
+			}
+			client.addOffline = func(context.Context, string, string, string) (string, error) {
+				t.Error("completed task submitted a replacement")
+				return offlineHashB, nil
+			}
 			var result domain.OfflineSubmission
-			var err error
 			if cancel {
-				result, err = r.s.Cancel(t.Context(), record.ID)
+				result, err = s.Cancel(t.Context(), record.TaskID)
 			} else {
-				result, err = r.s.TryNext(t.Context(), record.ID)
+				result, err = s.TryNext(t.Context(), record.TaskID)
 			}
-			if err != nil || result.Status != "done" || result.ScanTaskID == 0 || len(r.events) != 1 {
-				t.Fatalf("completion lost: %+v, %v, %v", result, err, r.events)
+			if err != nil || result.Phase != "organizing" || result.Progress != 100 || result.ScanTaskID != 0 || result.CanSwitch {
+				t.Fatalf("completion lost: %+v, %v", result, err)
 			}
-			r.poll(30 * time.Second)
-			if n := r.s.database.Task.Query().Where(task.TypeEQ("scan")).CountX(t.Context()); n != 2 {
-				t.Fatalf("duplicate scans: %d", n)
+			if err := s.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			current := s.database.OfflineDownload.GetX(t.Context(), record.TaskID)
+			if current.Status != offlinedownload.StatusDone || *moves != 2 || s.database.Task.Query().CountX(t.Context()) != baseline {
+				t.Fatalf("completion did not organize independently: %+v moves=%d", current, *moves)
 			}
 		})
 	}
@@ -449,8 +461,12 @@ func TestRecoveryStopsSwitchingWhenMovieWasIndexed(t *testing.T) {
 	r := newRecoveryRig(t)
 	record := r.add(offlineHashA)
 	film := r.s.database.Movie.Create().SetCode(record.Code).SaveX(t.Context())
+	source, _, err := r.s.drive.Mount(t.Context(), record.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r.s.database.File.Create().SetFileID("existing-video").SetName("existing.mp4").SetSize(1).
-		SetAccountID(record.AccountID).SetRootID(record.DirectoryID).SetMovie(film).SaveX(t.Context())
+		SetAccountID(record.AccountID).SetRootID(source.Directory.ID).SetMovie(film).SaveX(t.Context())
 	r.poll(30 * time.Second)
 	r.poll(30 * time.Second)
 	if got := r.s.database.OfflineDownload.GetX(t.Context(), record.ID); !got.Recovery.Exhausted || len(r.events) != 1 {

@@ -69,6 +69,7 @@ const sourceLabels: Record<string, string> = {
 const phaseLabels: Record<OfflineSubmission['phase'], string> = {
   available: '加入网盘',
   downloading: '下载中',
+  organizing: '整理中',
   processing: '入库处理中',
   in_library: '已入库',
   downloaded: '已下载'
@@ -93,7 +94,10 @@ export function MovieMagnets({
   const accounts: OfflineAccount[] = unauthorized
     ? []
     : (panAccounts.data ?? [])
-        .filter(status => status.connected && status.account && status.directory)
+        .filter(status =>
+          status.connected && status.account && status.directory &&
+          (status.provider === 'guangya' || status.download_directory)
+        )
         .map(status => ({
           id: status.account!.id,
           name: status.account!.name || status.account!.id,
@@ -126,7 +130,7 @@ export function MovieMagnets({
           <Link to="/settings/sources" className="text-foreground underline underline-offset-4">
             设置 → 源管理
           </Link>{' '}
-          为网盘账号挂载媒体目录，再一键加入网盘。
+          为 115 账号选择临时目录和整理后目录，再一键加入网盘。
         </p>
       ) : null}
       {offline.isError ? (
