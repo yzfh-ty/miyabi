@@ -36,6 +36,7 @@ type panStub struct {
 	addOffline     func(context.Context, string, string, string) (string, error)
 	removeOffline  func(context.Context, string, string) error
 	offlineTasks   func(context.Context, string, int) (pan.OfflinePage, error)
+	move           func(context.Context, string, string, string) error
 	playURL        func(context.Context, string, string) ([]pan.PlaySource, error)
 	openMedia      func(context.Context, string, string, http.Header) (*http.Response, error)
 }
@@ -148,6 +149,13 @@ func (client *panStub) OfflineTasks(ctx context.Context, token string, page int)
 
 func panTestTokens(prefix string) pan.Tokens {
 	return pan.Tokens{AccessToken: prefix + "-access", RefreshToken: prefix + "-refresh", ExpiresAt: time.Now().Add(time.Hour)}
+}
+
+func (client *panStub) Move(ctx context.Context, token, fileID, targetID string) error {
+	if client.move == nil {
+		return fmt.Errorf("unexpected move in offline fixture")
+	}
+	return client.move(ctx, token, fileID, targetID)
 }
 
 var fixtureStubs sync.Map

@@ -14,8 +14,8 @@ func (d *Drive) DownloadOnly(ctx context.Context, id string) (bool, error) {
 	return value, err
 }
 
-// SetDownloadOnly must precede selecting a staging mount. Queued scans also
-// check this persisted mode before they can read or scrape the account.
+// SetDownloadOnly persists the mode and invalidates prior media sessions while
+// holding the same lock that protects their publication transactions.
 func (d *Drive) SetDownloadOnly(ctx context.Context, id string, enabled bool) error {
 	if id == "" {
 		return domain.E(domain.KindInvalid, "请选择 115 账号", nil)
@@ -27,7 +27,39 @@ func (d *Drive) SetDownloadOnly(ctx context.Context, id string, enabled bool) er
 	if session.provider != Provider115 {
 		return fmt.Errorf("download-only mode requires a 115 account")
 	}
-	return d.Commit(ctx, func(tx *ent.Tx) error {
+	if err := d.commit.Lock(ctx); err != nil {
+		return err
+	}
+	defer d.commit.Unlock()
+	current, err := d.DownloadOnly(ctx, id)
+	if err != nil {
+		return err
+	}
+	if current == enabled {
+		return nil
+	}
+	if err := ent.WithTx(ctx, d.database, func(tx *ent.Tx) error {
 		return database.SaveSetting(ctx, tx.Client(), "pan.download_only."+id, enabled)
-	})
+	}); err != nil {
+		return err
+	}
+	d.bumpAccountAuthorization(id)
+	return nil
+}
+
+// OpenLibrarySource atomically checks the account's processing mode and captures
+// its authorization version. Original offline operations keep using OpenSource.
+func (d *Drive) OpenLibrarySource(ctx context.Context, source domain.LibrarySource) (Session, error) {
+	if err := d.commit.Lock(ctx); err != nil {
+		return nil, err
+	}
+	defer d.commit.Unlock()
+	only, err := d.DownloadOnly(ctx, source.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if only {
+		return nil, ErrSourceChanged
+	}
+	return d.OpenSource(ctx, source)
 }

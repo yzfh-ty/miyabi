@@ -78,7 +78,7 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	if payload.Scan.Stage == "done" {
 		return nil
 	}
-	sess, err := s.driveSvc.OpenSource(ctx, payload.Source)
+	sess, err := s.driveSvc.OpenLibrarySource(ctx, payload.Source)
 	if err != nil {
 		return err
 	}

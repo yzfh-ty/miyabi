@@ -12,7 +12,7 @@ import (
 // Session represents controlled access to one 115 account during an operation.
 type Session interface {
 	Source() domain.LibrarySource
-	// AuthorizationVersion changes on login or mount changes for this account.
+	// AuthorizationVersion changes on login, mount, or processing mode changes.
 	AuthorizationVersion() uint64
 	List(ctx context.Context, dirID string, offset int) (pan.FilePage, error)
 	Info(ctx context.Context, fileID string) (pan.FileInfo, error)

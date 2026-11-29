@@ -20,6 +20,7 @@ type OrganizeTask = {
 const phases: Record<string, string> = {
   downloading: '下载中',
   organizing: '待整理',
+  failed: '失败',
   cancelled: '已取消',
   organized: '已整理',
   available: '待处理'
@@ -230,7 +231,7 @@ export function CloudOrganizeSection() {
           .filter(t => !!t.organize_target_id)
           .map(t => (
             <div key={t.task_id} className="rounded border p-2 text-sm">
-              {t.code} · {phases[t.phase] || t.status} · {t.progress}%
+              {t.code} · {phases[t.status] || phases[t.phase] || t.status} · {t.progress}%
               {t.error ? <p className="text-destructive">{t.error}</p> : null}
             </div>
           ))}

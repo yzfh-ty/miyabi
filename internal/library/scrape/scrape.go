@@ -2,6 +2,7 @@ package scrape
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -145,7 +146,7 @@ func (service *Service) begin(ctx context.Context, input MetadataPayload) (drive
 	if service.drive == nil {
 		return nil, domain.E(domain.KindInvalid, "网盘服务未初始化", nil)
 	}
-	return service.drive.OpenSource(ctx, input.Source)
+	return service.drive.OpenLibrarySource(ctx, input.Source)
 }
 
 // Scrape runs one recoverable movie workflow: metadata, artwork, then export.
@@ -279,15 +280,24 @@ func (service *Service) prepareMetadata(ctx context.Context, commit func(func(*e
 }
 
 // Finished marks the movie scrape as failed inside the completion transaction
-// when a scrape job fails. Failures change the library view; successes
-// only advance the download workflow projection.
+// when a scrape job fails. Source changes and download-only accounts leave the
+// movie untouched and only advance the download workflow projection.
 func (service *Service) Finished(ctx context.Context, tx *ent.Tx, job tasks.Job, result error) (tasks.Change, error) {
-	if result == nil {
+	if result == nil || errors.Is(result, drive.ErrSourceChanged) {
 		return tasks.ChangeOffline, nil
 	}
 	input, err := tasks.DecodePayload[MetadataPayload](job.Payload)
 	if err != nil {
 		return 0, err
+	}
+	if input.Source.AccountID != "" && input.Source.AccountID != domain.LocalAccountID {
+		only, _, err := database.LoadSetting[bool](ctx, tx.Client(), "pan.download_only."+input.Source.AccountID)
+		if err != nil {
+			return 0, err
+		}
+		if only {
+			return tasks.ChangeOffline, nil
+		}
 	}
 	update := tx.Movie.Update().Where(
 		movie.IDEQ(input.MovieID),

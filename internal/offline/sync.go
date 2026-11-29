@@ -84,7 +84,8 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 			continue
 		}
 		seen[hash] = true
-		if record.Status == offlinedownload.StatusDone && record.FileID != "" {
+		if record.FileID != "" && (record.Status == offlinedownload.StatusDone ||
+			record.Recovery != nil && record.Recovery.OrganizeTargetID != "" && record.Progress >= 100) {
 			if err := service.updateTask(ctx, sess, record, pan.OfflineTask{Status: pan.OfflineStatusDone, FileID: record.FileID, Hash: record.InfoHash}, prefs); err != nil {
 				syncErrors = append(syncErrors, err)
 			}
@@ -180,9 +181,28 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 	if record.Recovery != nil && (record.Recovery.Action != "" || record.Recovery.Organized) {
 		return nil
 	}
-	// Moving is outside the SQLite transaction. A crash after the remote move
-	// is recovered by verifying the same stable file ID under the target.
+	// A saved remote completion is authoritative while its location is pending.
+	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" && record.Progress >= 100 &&
+		(record.FileID != "" || record.Recovery.RemoteStatus == pan.OfflineStatusDone) {
+		if record.FileID != "" || remote.Status != pan.OfflineStatusDone {
+			remote.FileID = record.FileID
+		}
+		remote.Status = pan.OfflineStatusDone
+	}
+	// Save the completion and any stable output ID before the remote move. Restart
+	// recovery can verify its location after 115 removes the completed offline task.
 	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" && remote.Status == pan.OfflineStatusDone {
+		changed := record.Status != offlinedownload.StatusRunning || record.Progress != 100 || record.FileID != remote.FileID
+		record.Recovery = recovery(record, prefs)
+		record.Recovery.RemoteStatus, record.Recovery.Progress = pan.OfflineStatusDone, 100
+		if err := sess.CommitAccount(ctx, func(tx *ent.Tx) error {
+			return service.completeTask(ctx, tx, record, remote.FileID, nil)
+		}); err != nil {
+			return fmt.Errorf("save completed organize location: %w", err)
+		}
+		if changed {
+			service.tasks.NotifyOfflineChanged()
+		}
 		if remote.FileID == "" {
 			return service.database.OfflineDownload.UpdateOneID(record.ID).SetError("115 尚未提供下载位置，等待下次检查").Exec(ctx)
 		}
@@ -277,6 +297,10 @@ func (service *Service) markMissing(ctx context.Context, sess drive.Session, rec
 		if current.Hash != record.Hash || current.InfoHash != record.InfoHash || current.Recovery != nil && current.Recovery.Action != "" {
 			return nil
 		}
+		if current.Recovery != nil && current.Recovery.OrganizeTargetID != "" && current.Progress >= 100 &&
+			(current.FileID != "" || current.Recovery.RemoteStatus == pan.OfflineStatusDone) {
+			return nil
+		}
 		update := tx.OfflineDownload.UpdateOneID(current.ID)
 		switch current.Status {
 		case offlinedownload.StatusRunning:
@@ -305,7 +329,8 @@ func (service *Service) completeTask(ctx context.Context, tx *ent.Tx, record *en
 		fileID = record.FileID
 	}
 	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" && !record.Recovery.Organized {
-		return tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusRunning).SetProgress(100).SetFileID(fileID).SetRecovery(record.Recovery).Exec(ctx)
+		return tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusRunning).
+			SetProgress(100).SetFileID(fileID).SetAwaitingLocation(fileID == "").SetRecovery(record.Recovery).Exec(ctx)
 	}
 	scanID := record.ScanTaskID
 	if record.Recovery != nil && record.Recovery.OrganizeTargetID != "" {

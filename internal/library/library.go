@@ -290,20 +290,6 @@ func (s *Service) SetMediaNotifier(notifier export.MediaNotifier) {
 }
 
 func (s *Service) Scan(ctx context.Context, job tasks.Job) error {
-	guard, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
-	if err != nil {
-		return err
-	}
-	if guard.Source.AccountID != domain.LocalAccountID && s.drive != nil {
-		only, err := s.drive.DownloadOnly(ctx, guard.Source.AccountID)
-		if err != nil {
-			return err
-		}
-		if only {
-			return nil
-		}
-	}
-
 	if err := s.scanLock.Lock(ctx); err != nil {
 		return err
 	}
@@ -311,6 +297,15 @@ func (s *Service) Scan(ctx context.Context, job tasks.Job) error {
 	payload, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
 	if err != nil {
 		return err
+	}
+	if payload.Source.AccountID != domain.LocalAccountID && s.drive != nil {
+		only, err := s.drive.DownloadOnly(ctx, payload.Source.AccountID)
+		if err != nil {
+			return err
+		}
+		if only {
+			return nil
+		}
 	}
 	if payload.Source.AccountID == domain.LocalAccountID {
 		// Emby imports must not observe partially rewritten STRM or exported sidecars;
