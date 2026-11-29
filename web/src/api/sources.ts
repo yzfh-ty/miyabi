@@ -29,8 +29,8 @@ export function useSaveSources() {
     onSuccess: async next => {
       queryClient.setQueryData(sourcesKey, next)
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['library', 'pending'] }),
-        queryClient.invalidateQueries({ queryKey: ['library', 'scrape-failed'] })
+        queryClient.invalidateQueries({ queryKey: ['library', 'pending'], refetchType: 'all' }),
+        queryClient.invalidateQueries({ queryKey: ['library', 'scrape-failed'], refetchType: 'all' })
       ])
     },
     onError: () => queryClient.invalidateQueries({ queryKey: sourcesKey })
