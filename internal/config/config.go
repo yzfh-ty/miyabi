@@ -23,12 +23,6 @@ type Config struct {
 	STRMToken      string
 	LogLevel       slog.Level
 	AccessPassword string
-	JWTSecret      string
-	EmbyEnabled    bool
-	EmbyServerURL  string
-	EmbyAPIKey     string
-	EmbyMediaPath  string
-	EmbySyncActors bool
 	TrustedProxies []string
 }
 
@@ -43,24 +37,11 @@ func Load() (Config, error) {
 	if embyDir == "" {
 		embyDir = filepath.Join(dataDir, "emby")
 	}
-	publicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MIYABI_PUBLIC_URL")), "/")
-	if publicURL == "" {
-		port := "8080"
-		if _, p, err := net.SplitHostPort(listen); err == nil && p != "" {
-			port = p
-		}
-		publicURL = fmt.Sprintf("http://%s:%s", netx.OutboundIP(), port)
+	port := "8080"
+	if _, p, err := net.SplitHostPort(listen); err == nil && p != "" {
+		port = p
 	}
-	embyServerURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MIYABI_EMBY_SERVER_URL")), "/")
-	embyAPIKey := strings.TrimSpace(os.Getenv("MIYABI_EMBY_API_KEY"))
-	embyMediaPath := strings.TrimSpace(os.Getenv("MIYABI_EMBY_MEDIA_PATH"))
-	embyEnabledStr := strings.ToLower(strings.TrimSpace(os.Getenv("MIYABI_EMBY_ENABLED")))
-	embyEnabled := embyEnabledStr == "true" || embyEnabledStr == "1"
-	if embyEnabledStr == "" && (embyServerURL != "" || embyAPIKey != "") {
-		embyEnabled = true
-	}
-	embySyncActorsStr := strings.ToLower(strings.TrimSpace(os.Getenv("MIYABI_EMBY_SYNC_ACTORS")))
-	embySyncActors := embySyncActorsStr != "false" && embySyncActorsStr != "0"
+	publicURL := fmt.Sprintf("http://%s:%s", netx.OutboundIP(), port)
 
 	var trustedProxies []string
 	if rawProxies := strings.TrimSpace(os.Getenv("MIYABI_TRUSTED_PROXIES")); rawProxies != "" {
@@ -72,8 +53,8 @@ func Load() (Config, error) {
 	}
 
 	accessPassword := os.Getenv("MIYABI_ACCESS_PASSWORD")
-	strmToken := strings.TrimSpace(os.Getenv("MIYABI_STRM_TOKEN"))
-	if strmToken == "" && accessPassword != "" {
+	strmToken := ""
+	if accessPassword != "" {
 		strmToken = deriveSTRMToken(accessPassword)
 	}
 
@@ -85,12 +66,6 @@ func Load() (Config, error) {
 		STRMToken:      strmToken,
 		LogLevel:       logLevel,
 		AccessPassword: accessPassword,
-		JWTSecret:      strings.TrimSpace(os.Getenv("MIYABI_JWT_SECRET")),
-		EmbyEnabled:    embyEnabled,
-		EmbyServerURL:  embyServerURL,
-		EmbyAPIKey:     embyAPIKey,
-		EmbyMediaPath:  embyMediaPath,
-		EmbySyncActors: embySyncActors,
 		TrustedProxies: trustedProxies,
 	}
 	if err := cfg.validate(); err != nil {

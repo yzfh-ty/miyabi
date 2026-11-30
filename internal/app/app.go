@@ -154,6 +154,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		providers.NewPacopacomama(proxy),
 		providers.NewJavDB(catalogueSvc),
 		providers.NewJavBus(javbusClient, proxy),
+		providers.NewJavBooks(proxy),
 		providers.NewR18(proxy),
 		providers.NewOnePondo(proxy),
 		providers.NewCodeAV(proxy),
@@ -206,15 +207,9 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		logger.Info("merged duplicate actor profiles", "count", merged)
 	}
 	monitorSvc := monitor.New(store.Client, catalogueSvc, fanza, followedActor(actorsSvc), taskSvc)
-	syncActors := cfg.EmbySyncActors
 	embySvc, err := emby.NewService(ctx, store.Client, emby.Config{
-		Enabled:    cfg.EmbyEnabled,
-		ServerURL:  cfg.EmbyServerURL,
-		APIKey:     cfg.EmbyAPIKey,
-		MediaPath:  cfg.EmbyMediaPath,
-		LocalDir:   cfg.EmbyDir,
-		SyncActors: &syncActors,
-		PublicURL:  cfg.PublicURL,
+		LocalDir:  cfg.EmbyDir,
+		PublicURL: cfg.PublicURL,
 	}, emby.Dependencies{
 		GFriends:          gfriendsClient,
 		Media:             metadataSvc,
@@ -248,7 +243,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 
 	router := api.NewRouter(api.Dependencies{
 		Logger:         logger,
-		Access:         api.NewAccessGateService(cfg.AccessPassword, cfg.JWTSecret),
+		Access:         api.NewAccessGateService(cfg.AccessPassword, ""),
 		Catalogue:      catalogueSvc,
 		Metadata:       metadataSvc,
 		Drive:          driveSvc,
