@@ -430,9 +430,9 @@
   - 问题：`runWorker` 返回 error 会取消 errgroup。只要 DB 里有一条历史遗留或未知类型的任务，扫描池或刮削池就会整池退出，重启后复现。
   - 依据：`return fmt.Errorf("no handler registered for task type %s", job.Type)` ✔已复核
   - 建议：把该任务标记为永久失败，然后继续循环。
-  - 已处理（2026-12-01）：`runWorker` 查不到 handler 时不再返回错误。记录 Error 日志后调用 `Queue.Finish`，以 "no handler registered for task type ..." 作为任务错误，把任务置为 `failed`：`Queue.Finish` 对未注册类型不走重试策略，写入 `failed` 并清除 `retry_at`，资源键随之释放；随后 `continue` 继续领取同池其他任务。Finish 的瞬时错误重试循环提取为 `pool.finish`，未知类型与正常任务共用，shutdown 时仍优雅退出（`pool.go`）。
-  - 测试：新增 `TestPoolKeepsRunningWhenATaskTypeHasNoHandler`（同池中未知 scan 任务被标记失败后，scrape 任务照常执行，取消时 `Pool.Run` 返回 nil；旧代码会直接返回错误，测试超时失败）；`go test ./internal/tasks/ -count=1`、`go test ./internal/app/ -count=1`、`go vet`、`gofmt -l` 通过；只读子代理 review 未发现中高危问题。
-  - 遗留风险：该路径只在"池声明了某 kind 但 Registry 缺 handler"时触发；当前 Pool 与 Queue 共用同一 Registry，app 为两个池都注册了 handler，正常不会命中。DB 中不属于任何池 kind 的历史遗留任务不会被认领，也不会触发本路径，仅留在 queued（保留策略不清理它们），本次未做孤儿类型清扫。未注册 handler 的错误文案为英文原始诊断，会在任务视图中直接展示。Finish 遇到永久性数据库错误时 worker 会按既有逻辑持续重试，本次未改。
+  - 已处理（2026-12-01）：`runWorker` 查不到 handler 时不再返回错误：记录 Error 日志后调用 `Queue.Finish`，以 "no handler registered for task type ..." 作为任务错误置为 `failed`（未注册类型不走重试策略，清除 `retry_at`，资源键释放），随后 `continue` 服务同池其他任务。Finish 的瞬时错误重试循环提取为 `pool.finish` 并有界化：最多 3 次；仍失败则调用新增的 `Queue.Fail` 直接置 `failed`（跳过已失败的完成回调，清除 `retry_at` 并唤醒池），避免任务行被删除、payload 解码失败等永久错误无限钉住 worker；`ErrPaused` 特判为不降级失败，保留 running 等重启 `Recover` 重新入队（`pool.go`、`queue.go`）。
+  - 测试：`TestPoolKeepsRunningWhenATaskTypeHasNoHandler`（未知 scan 任务失败后 scrape 照常执行，取消返回 nil）、`TestPoolMarksTaskFailedWhenFinishKeepsFailing`（Finish 永久失败时恰好 3 次尝试后 Fail 一次，保留 handler 错误，worker 继续；旧代码会无限重试、测试超时）；`go test ./internal/tasks/ -count=1`、`go test ./internal/app/ -count=1`、`go build ./internal/...`、`go vet`、`gofmt -l` 通过；两轮只读子代理 review 复核，按第二轮意见修正了 ErrPaused 语义与兜底通知。
+  - 遗留风险：兜底 `Fail` 本身也因数据库持续不可用而失败时，任务保持 `running`，worker 继续服务其他任务，但该任务及其 resource key 要等下次启动 `Recover` 才能恢复（没有周期性 running 回收；maintenance 只清理 done/failed）。兜底跳过 Finished hook，失败 scrape 的 `movie.scrape_status` 可能停在 pending（仍可重新刮削）。未注册 handler 路径只在"池声明了某 kind 但 Registry 缺 handler"时触发；当前 Pool 与 Queue 共用同一 Registry，app 为两个池都注册了 handler，正常不会命中。DB 中不属于任何池 kind 的历史遗留任务不会被认领，仅留在 queued（保留策略不清理），未做孤儿类型清扫。错误文案为英文原始诊断，会在任务视图直接展示。
 
 - [ ] **BE-L-06｜中｜静默降级** 挂载或来源查询出错时返回 nil，云端影片在前端"消失"
   - 位置：`internal/library/library.go:398-407`（mountList）、`:428-433`（mergeSources）
@@ -1131,21 +1131,30 @@ go mod tidy
 
 结论：该目录是 registry 10.7.0 的原样拷贝，加了少量合理的定制（移除 Cast、AirPlay、PiP，增加清晰度和字幕偏移菜单、MPV 回退、字幕背景，标题去掉 blur）。从 `video/skin.tsx` 出发，42 个文件全部可达，没有死文件。
 
-- [ ] **FE-V-01｜中｜可维护性** 拷贝来的 registry 代码被格式化工具重排
+- [x] **FE-V-01｜中｜可维护性** 拷贝来的 registry 代码被格式化工具重排
   - 位置：`web/src/components/videojs/**`（约 30 个 tsx）、`web/src/lib/resolve-class-name.ts`、`web/.oxfmtrc.json`
   - 问题：与上游的差异大多只是 oxfmt 的 `sortTailwindcss` 重排类名、引号和分号，以及去掉了 `@jsxImportSource`。以后跟进上游时，diff 全是噪音。
   - 依据：`.oxfmtrc.json` 中 `ignorePatterns` 只有 `node_modules` 和 `routeTree.gen.ts` ✔已复核
   - 建议：在 `.oxfmtrc.json` 的 `ignorePatterns` 中加入 `src/components/videojs/**` 和 `src/lib/resolve-class-name.ts`；下次重新拉取时只保留有语义的改动。
+  - 已处理（2026-12-01）：在 `web/.oxfmtrc.json` 的 `ignorePatterns` 中加入 `src/components/videojs/**` 与 `src/lib/resolve-class-name.ts`。该字段为相对配置文件所在目录的 gitignore 风格匹配（已查本地 `oxfmt/configuration_schema.json` 确认），`npm run fmt` / `fmt:check` 不再重排拷贝代码。
+  - 测试：`npm run fmt:check` 通过（222 files）；`npx oxfmt "src/components/videojs/**" src/lib/resolve-class-name.ts --check` 返回 "All matched files may have been excluded by ignore rules"，确认两条规则均生效。纯格式化配置变更，未跑构建/类型检查。
+  - 遗留风险：videojs 代码不再受项目格式化约束，重新拉取上游后仍需人工只保留语义改动；清单中提到的 `@jsxImportSource` 差异仍存在，本次未处理（忽略规则不会消除已有差异，只是防止未来 `fmt` 再改写）。
 
-- [ ] **FE-V-02｜低｜可访问性回退** 播放器容器的焦点环被去掉
+- [x] **FE-V-02｜低｜可访问性回退** 播放器容器的焦点环被去掉
   - 位置：`web/src/components/videojs/ui/container.tsx:21`、`web/src/lib/resolve-class-name.ts:27`、`web/src/components/videojs/video/layout/controls.tsx:145-149`
   - 问题：为了解决"拖动后归还焦点时出现焦点环"，直接改成了 `outline-none`，键盘用户看不到焦点位置。
   - 建议：保留 `focus-visible` 焦点环，在 `controls.tsx:148` 改为 `focus({ focusVisible: false })`。
+  - 已处理（2026-12-01）：按产品要求不恢复容器焦点环——播放器获得焦点（打开即聚焦、点击/拖动后归还焦点）时出现整块 outline 对观影干扰大。改为把播放器容器移出 Tab 顺序：`Container` 默认 `tabIndex=-1`（上游默认 0），仍保留脚本聚焦能力，打开播放器与拖动进度条后的 `focus()` 照常工作、热键不受影响；Tab 不再停在不可见的容器焦点上，而是直接进入带 `focus-ring-media` 的控件，键盘用户可通过控件自身的 `focus-visible` 焦点环定位。`outline-none` 继续保留。
+  - 测试：`npm run typecheck` 通过；`npm test -- --run` 通过（33 个测试文件、194 项）。videojs 目录已被 FE-V-01 的 `ignorePatterns` 排除，`fmt:check` 不受影响。
+  - 遗留风险：容器不再参与 Tab 顺序，打开播放器时焦点落在容器上但无视觉提示（按 Tab 后才进入可见控件）；这是"观影时不出现焦点环"的产品取舍，清单原建议的 focus-visible 方案未采用。`controls.tsx` 的 `focus()` 未加 `focusVisible: false`，目前依赖 `outline-none` 抑制；若未来移除该 class，需要在归还焦点处显式关闭 focus-visible。
 
-- [ ] **FE-V-03｜低｜命名 / 文案** `CustomQualityMenu` 被当作通用子菜单使用
+- [x] **FE-V-03｜低｜命名 / 文案** `CustomQualityMenu` 被当作通用子菜单使用
   - 位置：`web/src/components/videojs/ui/custom-quality-menu.tsx:22`、`:26`、`:30`
   - 问题：字幕偏移菜单也在用它，名字有误导；找不到当前值时固定显示 `'原画'`，在字幕偏移菜单里是错误的。
   - 建议：改名为 `ChoiceSubmenu` / `Choice`，回退文案由调用方传入。
+  - 已处理（2026-12-01）：`CustomQualityMenu` → `ChoiceSubmenu`，`QualityChoice` → `Choice`，文件重命名为 `web/src/components/videojs/ui/choice-submenu.tsx`；去掉 `title = '清晰度'` 与 `icon = QualityIcon` 的默认值，由 `settings-menu.tsx` 的调用方显式传入；新增必填 `fallbackLabel`，当前值匹配不到选项时显示调用方文案——清晰度传 `'原画'`，字幕偏移传 `'不偏移'`。同步更新 `settings-menu.tsx` 与 `controls.tsx` 的类型引用。
+  - 测试：`npm run typecheck` 通过；`npm test -- --run` 通过（33 个测试文件、194 项）。videojs 目录在 FE-V-01 的 `ignorePatterns` 内，`fmt:check` 不受影响。
+  - 遗留风险：无（纯重命名 + 文案参数化）。`controls.tsx:17` 仍是行内 `import('...')` 类型写法，留给 FE-V-05。
 
 - [ ] **FE-V-04｜低｜重复** error-dialog 中有重复分支和重复 class
   - 位置：`web/src/components/videojs/ui/error-dialog.tsx:60-75`、`:83-85`、`:92-94`
