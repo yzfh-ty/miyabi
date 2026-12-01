@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -89,6 +89,13 @@ func (c *client) get(ctx context.Context, target string) ([]byte, error) {
 // postJSON sends a JSON request body and reads a JSON response. The shared
 // limiter, cooldown, status handling and body cap apply as for get.
 func (c *client) postJSON(ctx context.Context, target string, payload any) ([]byte, error) {
+	return c.postJSONWith(ctx, target, payload, nil, "metadata", 16<<20, metadataStatus)
+}
+
+// postJSONWith is postJSON with per-call overrides: header entries replace the
+// defaults, maxBody caps the response body, source labels generated errors and
+// status maps non-200 responses (nil keeps netx.PoliteClient's default).
+func (c *client) postJSONWith(ctx context.Context, target string, payload any, header http.Header, source string, maxBody int64, status func(*http.Response) error) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
@@ -107,27 +114,42 @@ func (c *client) postJSON(ctx context.Context, target string, payload any) ([]by
 	if strings.HasPrefix(target, c.base) {
 		req.Header.Set("Cookie", c.cookie)
 	}
-	return c.do(req)
+	for key, values := range header {
+		req.Header.Del(key)
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+	return c.doWith(req, source, maxBody, status)
+}
+
+// metadataStatus maps provider statuses the way they have always been mapped:
+// 404 is a miss, any other non-200 is a retryable HTTP error.
+func metadataStatus(response *http.Response) error {
+	if response.StatusCode == http.StatusNotFound {
+		return metadata.ErrNotFound
+	}
+	return &domain.HTTPError{Source: "metadata", StatusCode: response.StatusCode, RetryAfter: domain.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now())}
 }
 
 func (c *client) do(req *http.Request) ([]byte, error) {
-	response, err := c.http.Do(req)
+	return c.doWith(req, "metadata", 16<<20, metadataStatus)
+}
+
+// doWith runs req through the shared polite client. source labels HTTP and
+// oversized-response errors, maxBody caps the response body and status maps
+// non-200 responses (nil keeps netx.PoliteClient's default).
+func (c *client) doWith(req *http.Request, source string, maxBody int64, status func(*http.Response) error) ([]byte, error) {
+	polite := netx.PoliteClient{HTTP: c.http, MaxBody: maxBody, Source: source, Status: status}
+	body, err := polite.Do(req.Context(), req)
 	if err != nil {
+		if errors.Is(err, metadata.ErrNotFound) {
+			return nil, err
+		}
+		if errors.Is(err, netx.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("%s response exceeds %d MiB", source, maxBody>>20)
+		}
 		return nil, c.failed(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode == http.StatusNotFound {
-		return nil, metadata.ErrNotFound
-	}
-	if response.StatusCode != http.StatusOK {
-		return nil, c.failed(&domain.HTTPError{Source: "metadata", StatusCode: response.StatusCode, RetryAfter: domain.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now())})
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 16<<20+1))
-	if err != nil {
-		return nil, c.failed(err)
-	}
-	if len(body) > 16<<20 {
-		return nil, fmt.Errorf("response exceeds 16 MiB")
 	}
 	return body, nil
 }

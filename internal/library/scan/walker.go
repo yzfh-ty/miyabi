@@ -80,10 +80,11 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	if payload.OfflineTaskID != 0 && (payload.TargetID == "" || payload.Code == "") {
 		return domain.E(domain.KindInvalid, "离线扫描缺少下载位置或 JavDB 影片信息", nil)
 	}
-	// Index reconciliation and the next jobs commit together. A restart after
-	// that commit only needs to finish this task, not enqueue the jobs again.
+	// The completion commit is durable once Stage is done; a restart only
+	// retries Emby removals whose cleanup failed after that commit.
+	run := scanRun{scanner: s, taskID: job.ID, payload: &payload}
 	if payload.Scan.Stage == "done" {
-		return nil
+		return run.drainRemovedExports(ctx)
 	}
 	sess, err := s.driveSvc.OpenLibrarySource(ctx, payload.Source)
 	if err != nil {
@@ -91,7 +92,7 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	}
 	source := sess.Source()
 	payload.Source = source
-	run := scanRun{scanner: s, session: sess, taskID: job.ID, payload: &payload}
+	run.session = sess
 	if payload.Scan.Stage == "reconciling" {
 		return run.reconcile(ctx)
 	}
@@ -152,42 +153,91 @@ func (r *scanRun) reconcile(ctx context.Context) error {
 		defer r.scanner.images.UnlockArtwork()
 	}
 	return r.scanner.exportMgr.WithConfig(func(expCfg export.Config) error {
-		finish := func() error {
-			// Enqueue decisions must observe a consistent queue; every enqueue
-			// path takes this lock before opening its transaction.
-			if r.scanner.tasksSvc != nil {
-				if err := r.scanner.tasksSvc.Queue().Lock(ctx); err != nil {
-					return err
-				}
-				defer r.scanner.tasksSvc.Queue().Unlock()
+		var reusable map[int]time.Time
+		if err := policy.WithScrapePolicy(ctx, func() error {
+			allowed, err := source.CanScrape(ctx, r.scanner.db, r.payload.Source)
+			if err != nil {
+				return err
 			}
-			return policy.WithScrapePolicy(ctx, func() error {
-				allowed, err := source.CanScrape(ctx, r.scanner.db, r.payload.Source)
-				if err != nil {
-					return err
-				}
-				r.scrapeEnabled = allowed
-				cfg := expCfg
-				if !allowed {
-					cfg = export.Config{}
-				}
-				if err := r.cleanupReassignedExports(ctx, cfg); err != nil {
-					return err
-				}
-				reusable, err := r.prepareReconcile(ctx, cfg)
-				if err != nil {
-					return err
-				}
-				return ent.WithTx(ctx, r.scanner.db, func(tx *ent.Tx) error {
-					return r.reconcileTx(ctx, tx, cfg, reusable)
-				})
-			})
+			r.scrapeEnabled = allowed
+			if !allowed {
+				expCfg = export.Config{}
+			}
+			// Export repair, artwork checks and directory cleanup are long I/O.
+			// Keep them outside the drive commit lock so other accounts' writes and
+			// task claims do not wait behind this scan.
+			if err := r.cleanupReassignedExports(ctx, expCfg); err != nil {
+				return err
+			}
+			reusable, err = r.prepareReconcile(ctx, expCfg)
+			return err
+		}); err != nil {
+			return err
 		}
-		if r.session != nil {
-			return r.session.WithSource(ctx, finish)
+		if err := r.withCommit(ctx, func(tx *ent.Tx) error {
+			return r.reconcileCleanupTx(ctx, tx)
+		}); err != nil {
+			return err
 		}
-		return finish()
+		// Each page commits on its own, so a restart replans the remaining pages
+		// and reuses the jobs already created by earlier ones.
+		r.payload.ReusedTasks = nil
+		for after := 0; ; {
+			next := 0
+			if err := r.withCommit(ctx, func(tx *ent.Tx) error {
+				var err error
+				next, _, err = r.reconcileEnqueueTx(ctx, tx, reusable, after)
+				return err
+			}); err != nil {
+				return err
+			}
+			if next == 0 {
+				break
+			}
+			after = next
+		}
+		if err := r.withCommit(ctx, func(tx *ent.Tx) error {
+			cfg := expCfg
+			if !r.scrapeEnabled {
+				cfg = export.Config{}
+			}
+			return r.reconcileFinishTx(ctx, tx, cfg)
+		}); err != nil {
+			return err
+		}
+		// Emby removals are durable in the payload until this succeeds.
+		return r.cleanupPendingExports(ctx, expCfg)
 	})
+}
+
+// withCommit bounds one database transaction. The source lock verifies the
+// mount and the queue lock keeps enqueue decisions consistent with other
+// writers; neither is held during export or cleanup I/O.
+func (r *scanRun) withCommit(ctx context.Context, fn func(*ent.Tx) error) error {
+	commit := func() error {
+		if r.scanner.tasksSvc != nil {
+			if err := r.scanner.tasksSvc.Queue().Lock(ctx); err != nil {
+				return err
+			}
+			defer r.scanner.tasksSvc.Queue().Unlock()
+		}
+		policy := r.scanner.scrapePolicy
+		if policy == nil {
+			policy = source.New(r.scanner.db, r.scanner.driveSvc)
+		}
+		return policy.WithScrapePolicy(ctx, func() error {
+			allowed, err := source.CanScrape(ctx, r.scanner.db, r.payload.Source)
+			if err != nil {
+				return err
+			}
+			r.scrapeEnabled = allowed
+			return ent.WithTx(ctx, r.scanner.db, fn)
+		})
+	}
+	if r.session != nil {
+		return r.session.WithSource(ctx, commit)
+	}
+	return commit()
 }
 
 func (r *scanRun) runTarget(ctx context.Context, isResume bool) error {

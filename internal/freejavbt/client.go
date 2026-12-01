@@ -4,17 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/netx"
+	"github.com/ppxb/miyabi/internal/ttlcache"
 	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 )
@@ -38,23 +37,15 @@ type Options struct {
 	CacheSize int
 }
 
-type cacheEntry struct {
-	detail  detail
-	expires time.Time
-}
-
 // Client implements both metadata.Source and magnet.Source for freejavbt.com.
 // It caches parsed detail pages so metadata and magnet lookups for the same code
 // share one HTTP request.
 type Client struct {
-	http      *http.Client
-	limiter   *rate.Limiter
-	base      string
-	cacheTTL  time.Duration
-	cacheSize int
+	http    *http.Client
+	limiter *rate.Limiter
+	base    string
 
-	mu    sync.Mutex
-	cache map[string]cacheEntry
+	cache *ttlcache.Cache[string, detail]
 	group singleflight.Group
 }
 
@@ -81,17 +72,23 @@ func New(options Options) (*Client, error) {
 		httpClient = netx.NewSafeDownloadClient(options.Proxy, timeout)
 	}
 	return &Client{
-		http:      httpClient,
-		limiter:   rate.NewLimiter(2, 2),
-		base:      base,
-		cacheTTL:  cacheTTL,
-		cacheSize: cacheSize,
-		cache:     make(map[string]cacheEntry),
+		http:    httpClient,
+		limiter: rate.NewLimiter(2, 2),
+		base:    base,
+		cache:   ttlcache.New[string, detail](cacheTTL, cacheSize),
 	}, nil
 }
 
 // ID identifies the metadata source.
 func (*Client) ID() string { return "freejavbt" }
+
+// Policy reports how the metadata service treats this source: a supplemental
+// aggregator consulted after the official ones.
+func (*Client) Policy() metadata.SourcePolicy {
+	p := metadata.DefaultSourcePolicy()
+	p.Order = 1
+	return p
+}
 
 // Name identifies the magnet source.
 func (*Client) Name() string { return domain.MagnetSourceFreeJavBT }
@@ -101,6 +98,17 @@ func (*Client) Supports(code string) bool { return codeid.Normalize(code) != "" 
 
 // Close releases idle connections.
 func (c *Client) Close() { c.http.CloseIdleConnections() }
+
+func freejavbtStatus(response *http.Response) error {
+	switch response.StatusCode {
+	case http.StatusNotFound:
+		return metadata.ErrNotFound
+	case http.StatusForbidden, http.StatusServiceUnavailable:
+		return domain.Blocked(fmt.Sprintf("freejavbt 返回状态 %d", response.StatusCode))
+	default:
+		return domain.E(domain.KindUpstream, fmt.Sprintf("freejavbt 返回状态 %d", response.StatusCode), nil)
+	}
+}
 
 func (c *Client) get(ctx context.Context, target string) ([]byte, error) {
 	if err := c.limiter.Wait(ctx); err != nil {
@@ -113,26 +121,20 @@ func (c *Client) get(ctx context.Context, target string) ([]byte, error) {
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("Accept", "text/html,application/xhtml+xml")
 	request.Header.Set("Referer", c.base+"/")
-	response, err := c.http.Do(request)
+	polite := netx.PoliteClient{HTTP: c.http, MaxBody: maxBodyBytes, Source: "freejavbt", Status: freejavbtStatus}
+	body, err := polite.Do(ctx, request)
 	if err != nil {
+		if errors.Is(err, metadata.ErrNotFound) {
+			return nil, err
+		}
+		if errors.Is(err, netx.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("freejavbt 响应超过 %d 字节", maxBodyBytes)
+		}
+		var kind domain.HasKind
+		if errors.As(err, &kind) {
+			return nil, err
+		}
 		return nil, domain.E(domain.KindUpstream, "freejavbt 请求失败", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode == http.StatusNotFound {
-		return nil, metadata.ErrNotFound
-	}
-	if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusServiceUnavailable {
-		return nil, domain.Blocked(fmt.Sprintf("freejavbt 返回状态 %d", response.StatusCode))
-	}
-	if response.StatusCode != http.StatusOK {
-		return nil, domain.E(domain.KindUpstream, fmt.Sprintf("freejavbt 返回状态 %d", response.StatusCode), nil)
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
-	if err != nil {
-		return nil, domain.E(domain.KindUpstream, "读取 freejavbt 响应失败", err)
-	}
-	if len(body) > maxBodyBytes {
-		return nil, fmt.Errorf("freejavbt 响应超过 %d 字节", maxBodyBytes)
 	}
 	if netx.IsCloudflareInterstitial(body) {
 		return nil, domain.Blocked("freejavbt 遇到 Cloudflare 挑战")
@@ -141,11 +143,11 @@ func (c *Client) get(ctx context.Context, target string) ([]byte, error) {
 }
 
 func (c *Client) detail(ctx context.Context, code string) (detail, error) {
-	if cached, ok := c.cached(code); ok {
+	if cached, ok := c.cache.Get(code); ok {
 		return cached, nil
 	}
 	value, err, _ := c.group.Do(code, func() (any, error) {
-		if cached, ok := c.cached(code); ok {
+		if cached, ok := c.cache.Get(code); ok {
 			return cached, nil
 		}
 		// The flight is shared by every caller for this code, so it must not be
@@ -159,38 +161,13 @@ func (c *Client) detail(ctx context.Context, code string) (detail, error) {
 		if parsed.Title == "" || (parsed.Code != "" && !codeid.IsFormatEquivalent(parsed.Code, code)) {
 			return detail{}, metadata.ErrNotFound
 		}
-		c.store(code, parsed)
+		c.cache.Set(code, parsed)
 		return parsed, nil
 	})
 	if err != nil {
 		return detail{}, err
 	}
 	return value.(detail), nil
-}
-
-func (c *Client) cached(code string) (detail, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.cache[code]
-	if !ok || time.Now().After(entry.expires) {
-		return detail{}, false
-	}
-	return entry.detail, true
-}
-
-func (c *Client) store(code string, parsed detail) {
-	if c.cacheTTL <= 0 {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cacheSize > 0 && len(c.cache) >= c.cacheSize {
-		for key := range c.cache {
-			delete(c.cache, key)
-			break
-		}
-	}
-	c.cache[code] = cacheEntry{detail: parsed, expires: time.Now().Add(c.cacheTTL)}
 }
 
 // Fetch resolves one movie's metadata.

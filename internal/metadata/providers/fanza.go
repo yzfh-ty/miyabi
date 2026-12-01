@@ -1,11 +1,9 @@
 package providers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -210,36 +208,13 @@ func matchFANZA(identities []fanzaIdentity, code string) (string, error) {
 	return "", nil
 }
 
+// The GraphQL API expects its device header and no User-Agent at all.
+var fanzaGraphQLHeaders = http.Header{"Fanza-Device": {"BROWSER"}, "User-Agent": {""}}
+
 func (s *FANZA) graphQL(ctx context.Context, query string, variables map[string]any, result any) error {
-	if err := s.admit(ctx); err != nil {
-		return err
-	}
-	body, err := json.Marshal(map[string]any{"query": query, "variables": variables})
+	body, err := s.postJSONWith(ctx, s.endpoint, map[string]any{"query": query, "variables": variables}, fanzaGraphQLHeaders, "FANZA", 4<<20, nil)
 	if err != nil {
 		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Referer", s.base)
-	req.Header.Set("Fanza-Device", "BROWSER")
-	req.Header.Set("User-Agent", "")
-	response, err := s.http.Do(req)
-	if err != nil {
-		return s.failed(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return s.failed(&domain.HTTPError{Source: "FANZA", StatusCode: response.StatusCode, RetryAfter: domain.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now())})
-	}
-	body, err = io.ReadAll(io.LimitReader(response.Body, 4<<20+1))
-	if err != nil {
-		return s.failed(err)
-	}
-	if len(body) > 4<<20 {
-		return fmt.Errorf("FANZA response exceeds 4 MiB")
 	}
 	var envelope struct {
 		Data   json.RawMessage
@@ -305,10 +280,8 @@ func fanzaMetadata(source fanzaMovie, rating float64) domain.MovieMetadata {
 		m.Tags = append(m.Tags, domain.Tag{Provider: "fanza", ID: genre.ID, Name: genre.Name})
 	}
 	result := domain.MovieMetadata{Detail: m}
-	for _, url := range []string{m.Cover, source.PackageImage.MediumURL} {
-		if url != "" && (len(result.Images) == 0 || result.Images[0].URL != url) {
-			result.Images = append(result.Images, domain.ImageCandidate{Provider: "fanza", URL: url, Role: "cover"})
-		}
+	if m.Cover != "" {
+		result.Images = append(result.Images, domain.ImageCandidate{Provider: "fanza", URL: m.Cover, Role: "cover"})
 	}
 	for _, image := range source.SampleImages {
 		url := image.LargeImageURL
@@ -317,9 +290,7 @@ func fanzaMetadata(source fanzaMovie, rating float64) domain.MovieMetadata {
 		}
 		if url != "" {
 			result.Images = append(result.Images, domain.ImageCandidate{Provider: "fanza", URL: url, Thumbnail: image.ImageURL, Role: "preview"})
-			result.Detail.PreviewImages = append(result.Detail.PreviewImages, domain.PreviewImage{Original: url, Thumbnail: image.ImageURL})
 		}
 	}
-	result.Detail.HasPreview = len(result.Detail.PreviewImages) > 0
 	return result
 }

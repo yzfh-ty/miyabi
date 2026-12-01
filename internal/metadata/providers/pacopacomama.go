@@ -65,7 +65,7 @@ func (s *Pacopacomama) Fetch(ctx context.Context, ref domain.MovieRef) (domain.M
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
 	id := strings.ReplaceAll(ref.Code, "-", "_")
-	body, err := s.get(ctx, s.base+"dyn/phpauto/movie_details/movie_id/"+id+".json")
+	body, err := fetchPondoBody(ctx, &s.client, id)
 	if err != nil {
 		return domain.MovieMetadata{}, err
 	}
@@ -197,8 +197,6 @@ func addPacopacomamaGallery(result *domain.MovieMetadata, body []byte, filenames
 		seen[name] = true
 		u := prefix + name
 		result.Images = append(result.Images, domain.ImageCandidate{Provider: "pacopacomama", URL: u, Role: "preview"})
-		result.Detail.PreviewImages = append(result.Detail.PreviewImages, domain.PreviewImage{Original: u, Thumbnail: u})
 	}
-	result.Detail.HasPreview = len(result.Detail.PreviewImages) > 0
 	return nil
 }

@@ -104,7 +104,7 @@ func TestAvmooFetchMapsMetadataAndActors(t *testing.T) {
 			t.Fatal("a Chinese-only star became an actor")
 		}
 	}
-	if len(m.Tags) != 1 || m.Tags[0].ID != "genre-1" || m.Tags[0].Name != "Fixture Genre" || m.Tags[0].NameZHT != "分類" {
+	if len(m.Tags) != 1 || m.Tags[0].ID != "genre-1" || m.Tags[0].Name != "Fixture Genre" {
 		t.Fatalf("tags=%+v", m.Tags)
 	}
 	if m.Maker == nil || m.Maker.ID != "studio-1" || m.Maker.Name != "Fixture Studio" {
@@ -119,10 +119,7 @@ func TestAvmooFetchMapsMetadataAndActors(t *testing.T) {
 	if m.Cover != "https://jp.netcdn.space/cover-large.jpg" || m.Thumbnail != "https://jp.netcdn.space/cover-small.jpg" {
 		t.Fatalf("cover=%q thumbnail=%q", m.Cover, m.Thumbnail)
 	}
-	if len(m.PreviewImages) != 2 || m.PreviewImages[0].Thumbnail != "https://file.netcdn.space/sample-1.jpg" || !m.HasPreview {
-		t.Fatalf("previews=%+v", m.PreviewImages)
-	}
-	if len(result.Images) != 4 || result.Images[0].Role != "cover" || result.Images[2].Role != "preview" ||
+	if len(result.Images) != 4 || result.Images[0].Role != "cover" || result.Images[2].Role != "preview" || result.Images[3].Role != "preview" ||
 		result.Images[2].URL != "https://jp.netcdn.space/sample-1.jpg" ||
 		result.Images[2].Thumbnail != "https://file.netcdn.space/sample-1.jpg" {
 		t.Fatalf("images=%+v", result.Images)

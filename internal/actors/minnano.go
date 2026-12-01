@@ -15,6 +15,8 @@ import (
 	cloudscraper "github.com/Advik-B/cloudscraper/lib"
 	"github.com/Advik-B/cloudscraper/lib/proxy"
 	useragent "github.com/Advik-B/cloudscraper/lib/user_agent"
+	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/htmlx"
 	"github.com/ppxb/miyabi/internal/netx"
 	"golang.org/x/net/html"
 )
@@ -120,19 +122,40 @@ func (m *MinNano) scraperFor() (*cloudscraper.Scraper, error) {
 
 func (m *MinNano) get(ctx context.Context, scraper *cloudscraper.Scraper, target string) ([]byte, error) {
 	m.getMu.Lock()
-	defer m.getMu.Unlock()
 	if err := ctx.Err(); err != nil {
+		m.getMu.Unlock()
 		return nil, err
 	}
-	resp, err := scraper.Get(target)
-	if err != nil {
-		return nil, err
+	type result struct {
+		body []byte
+		err  error
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("minnano-av status %d", resp.StatusCode)
+	// cloudscraper cannot bind a request to a context, so the request itself
+	// keeps running after ctx ends. getMu is released only when the request
+	// actually finishes: the library swaps Transport.Proxy per request without
+	// synchronization, so overlapping Gets on one scraper race.
+	done := make(chan result, 1)
+	go func() {
+		defer m.getMu.Unlock()
+		resp, err := scraper.Get(target)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			done <- result{err: fmt.Errorf("minnano-av status %d", resp.StatusCode)}
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		done <- result{body: body, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-done:
+		return res.body, res.err
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 }
 
 var minnanoActressURL = regexp.MustCompile(`actress(\d+)\.html`)
@@ -167,9 +190,9 @@ func minnanoIsList(doc *html.Node) bool {
 }
 
 // minnanoListMatch finds the result-list entry whose name equals the search
-// name, tolerating the spacing variants normalizeName drops.
+// name, tolerating the spacing variants NormalizeActorName drops.
 func minnanoListMatch(doc *html.Node, name string) string {
-	want := normalizeName(name)
+	want := domain.NormalizeActorName(name)
 	for _, link := range nodes(doc, func(n *html.Node) bool {
 		return n.Data == "a" && minnanoActressURL.MatchString(attr(n, "href"))
 	}) {
@@ -179,7 +202,7 @@ func minnanoListMatch(doc *html.Node, name string) string {
 				label = attr(img, "alt")
 			}
 		}
-		if normalizeName(label) != want {
+		if domain.NormalizeActorName(label) != want {
 			continue
 		}
 		if m := minnanoActressURL.FindStringSubmatch(attr(link, "href")); m != nil {
@@ -228,7 +251,9 @@ func minnanoProfile(doc *html.Node, pageURL, id string) (*Profile, error) {
 			p.DebutDate = minnanoDate(value)
 		}
 	}
-	p.Images = minnanoImages(doc, p.Name, pageURL)
+	if images := minnanoImages(doc, p.Name, pageURL); len(images) > 0 {
+		p.Avatar = images[0]
+	}
 	return p, nil
 }
 
@@ -296,7 +321,7 @@ func minnanoImages(doc *html.Node, name, base string) []string {
 		if !strings.Contains(src, "p_actress_125_125/") {
 			continue
 		}
-		u := absoluteURL(base, src)
+		u := htmlx.Absolute(base, src)
 		if u == "" {
 			continue
 		}

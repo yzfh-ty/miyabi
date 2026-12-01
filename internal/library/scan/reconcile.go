@@ -49,7 +49,7 @@ func (r *scanRun) staleFiles() predicate.File {
 
 // Reassociation deletes old records during indexing. Keep their export cleanup
 // in the scan checkpoint so a failed removal or notification can be retried.
-// The caller holds the export configuration and source locks.
+// The caller holds the export configuration lock.
 func (r *scanRun) cleanupReassignedExports(ctx context.Context, cfg export.Config) error {
 	for _, code := range r.payload.ObsoleteCodes {
 		if err := ctx.Err(); err != nil {
@@ -158,46 +158,28 @@ func (r *scanRun) prepareReconcile(ctx context.Context, cfg export.Config) (_ ma
 	}
 }
 
-// reconcileTx performs database work only; removed exports are cleaned after commit.
-func (r *scanRun) reconcileTx(ctx context.Context, tx *ent.Tx, cfg export.Config, reusable map[int]time.Time) error {
+// reconcileCleanupTx removes stale file indexes and unreferenced movies, and
+// persists the export removals they require. Database work only.
+func (r *scanRun) reconcileCleanupTx(ctx context.Context, tx *ent.Tx) error {
 	stale := r.staleFiles()
 	movies, err := tx.File.Query().Where(stale).QueryMovie().IDs(ctx)
 	if err != nil {
 		return fmt.Errorf("find removed movie files: %w", err)
 	}
-	r.payload.Scan.RemovedFiles, err = tx.File.Delete().Where(stale).Exec(ctx)
+	removedFiles, err := tx.File.Delete().Where(stale).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("remove missing file indexes: %w", err)
 	}
+	// Keep removals counted by an earlier attempt whose transaction committed.
+	r.payload.Scan.RemovedFiles += removedFiles
 	removed, err := removeUnreferencedMovies(ctx, tx, movies)
 	if err != nil {
 		return err
 	}
 	r.payload.Scan.RemovedMovies += len(removed)
-	if cfg.EmbyDir != "" && len(removed) > 0 {
-		tx.OnCommit(func(next ent.Committer) ent.Committer {
-			return ent.CommitFunc(func(ctx context.Context, tx *ent.Tx) error {
-				if err := next.Commit(ctx, tx); err != nil {
-					return err
-				}
-				var cleanupErrors []error
-				for _, code := range removed {
-					movieDir := export.EmbyMovieDir(cfg.EmbyDir, code)
-					if err := os.RemoveAll(movieDir); err != nil {
-						cleanupErrors = append(cleanupErrors, fmt.Errorf("remove exported movie %s after commit: %w", code, err))
-						continue
-					}
-					_ = os.Remove(filepath.Dir(movieDir)) // Keep non-empty prefix directories.
-					if r.scanner.notifier != nil {
-						cleanupErrors = append(cleanupErrors, r.scanner.notifier.NotifyUpdated(ctx, movieDir))
-					}
-				}
-				return errors.Join(cleanupErrors...)
-			})
-		})
-	}
-	indexed := file.And(database.LibraryFiles(r.payload.Source), file.ScanIDEQ(r.payload.ScanID))
+	r.payload.RemovedCodes = append(r.payload.RemovedCodes, removed...)
 	if r.payload.OfflineTaskID != 0 {
+		indexed := file.And(database.LibraryFiles(r.payload.Source), file.ScanIDEQ(r.payload.ScanID))
 		files, err := tx.File.Query().Where(indexed).Select(file.FieldFileID).All(ctx)
 		if err != nil {
 			return err
@@ -210,61 +192,80 @@ func (r *scanRun) reconcileTx(ctx context.Context, tx *ent.Tx, cfg export.Config
 			return err
 		}
 	}
-	queued := false
-	r.payload.ReusedTasks = nil
-	for after := 0; r.scrapeEnabled; {
-		query := tx.Movie.Query().Where(movie.IDGT(after), movie.HasFilesWith(indexed))
-		if r.payload.Incremental {
-			query = query.Where(movie.ScrapeStatusEQ(movie.ScrapeStatusPending))
-		}
-		records, err := query.
-			Select(movie.FieldID, movie.FieldCode, movie.FieldManualCode, movie.FieldUpdatedAt).
-			Order(movie.ByID()).Limit(reconcileBatchSize).All(ctx)
-		if err != nil {
-			return fmt.Errorf("find scanned metadata jobs: %w", err)
-		}
-		if len(records) == 0 {
-			break
-		}
-		jobs := make([]ScrapeJob, 0, len(records))
-		byID := make(map[int]ScrapeJob, len(records))
-		for _, record := range records {
-			job := ScrapeJob{
-				Rebuild: r.payload.Rebuild, Source: r.payload.Source, ScanTaskID: r.taskID,
-				MovieID: record.ID, Code: record.Code, ManualCode: record.ManualCode,
-			}
-			jobs = append(jobs, job)
-			byID[record.ID] = job
-		}
-		plan, err := PlanScrapes(ctx, tx, jobs, ScanScrapePolicy)
-		if err != nil {
-			return err
-		}
-		builders := make([]*ent.TaskCreate, 0, len(plan.Create))
-		for _, record := range records {
-			if item, reused := plan.Reused[record.ID]; reused {
-				if item.ScanTaskID != r.taskID {
-					r.payload.ReusedTasks = append(r.payload.ReusedTasks, item.TaskID)
-				}
-				continue
-			}
-			if checked, ok := reusable[record.ID]; ok && checked.Equal(record.UpdatedAt) {
-				continue
-			}
-			create, err := NewScrapeTask(tx, byID[record.ID])
-			if err != nil {
-				return err
-			}
-			builders = append(builders, create)
-		}
-		if len(builders) > 0 {
-			if err := tx.Task.CreateBulk(builders...).Exec(ctx); err != nil {
-				return fmt.Errorf("enqueue movie metadata: %w", err)
-			}
-			queued = true
-		}
-		after = records[len(records)-1].ID
+	if err := SaveScanProgress(ctx, tx.Task, r.taskID, *r.payload); err != nil {
+		return err
 	}
+	if removedFiles > 0 || len(removed) > 0 {
+		r.notifyAfterCommit(tx, tasks.ChangeLibrary, false)
+	}
+	return nil
+}
+
+// reconcileEnqueueTx plans and creates scrape tasks for one bounded page.
+// The caller holds the queue lock and commits before requesting the next page,
+// so claims and other writers proceed between pages.
+func (r *scanRun) reconcileEnqueueTx(ctx context.Context, tx *ent.Tx, reusable map[int]time.Time, after int) (int, bool, error) {
+	if !r.scrapeEnabled {
+		return 0, false, nil
+	}
+	indexed := file.And(database.LibraryFiles(r.payload.Source), file.ScanIDEQ(r.payload.ScanID))
+	query := tx.Movie.Query().Where(movie.IDGT(after), movie.HasFilesWith(indexed))
+	if r.payload.Incremental {
+		query = query.Where(movie.ScrapeStatusEQ(movie.ScrapeStatusPending))
+	}
+	records, err := query.
+		Select(movie.FieldID, movie.FieldCode, movie.FieldManualCode, movie.FieldUpdatedAt).
+		Order(movie.ByID()).Limit(reconcileBatchSize).All(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("find scanned metadata jobs: %w", err)
+	}
+	if len(records) == 0 {
+		return 0, false, nil
+	}
+	jobs := make([]ScrapeJob, 0, len(records))
+	byID := make(map[int]ScrapeJob, len(records))
+	for _, record := range records {
+		job := ScrapeJob{
+			Rebuild: r.payload.Rebuild, Source: r.payload.Source, ScanTaskID: r.taskID,
+			MovieID: record.ID, Code: record.Code, ManualCode: record.ManualCode,
+		}
+		jobs = append(jobs, job)
+		byID[record.ID] = job
+	}
+	plan, err := PlanScrapes(ctx, tx, jobs, ScanScrapePolicy)
+	if err != nil {
+		return 0, false, err
+	}
+	builders := make([]*ent.TaskCreate, 0, len(plan.Create))
+	for _, record := range records {
+		if item, reused := plan.Reused[record.ID]; reused {
+			if item.ScanTaskID != r.taskID {
+				r.payload.ReusedTasks = append(r.payload.ReusedTasks, item.TaskID)
+			}
+			continue
+		}
+		if checked, ok := reusable[record.ID]; ok && checked.Equal(record.UpdatedAt) {
+			continue
+		}
+		create, err := NewScrapeTask(tx, byID[record.ID])
+		if err != nil {
+			return 0, false, err
+		}
+		builders = append(builders, create)
+	}
+	queued := len(builders) > 0
+	if queued {
+		if err := tx.Task.CreateBulk(builders...).Exec(ctx); err != nil {
+			return 0, false, fmt.Errorf("enqueue movie metadata: %w", err)
+		}
+		r.notifyAfterCommit(tx, 0, true)
+	}
+	return records[len(records)-1].ID, queued, nil
+}
+
+// reconcileFinishTx records scan completion and the notifications that must
+// commit with it.
+func (r *scanRun) reconcileFinishTx(ctx context.Context, tx *ent.Tx, cfg export.Config) error {
 	// Only rewritten exports need a refresh. The list includes exports a
 	// previous attempt wrote before its database commit failed.
 	if cfg.EmbyDir != "" && r.scanner.notifier != nil {
@@ -279,10 +280,63 @@ func (r *scanRun) reconcileTx(ctx context.Context, tx *ent.Tx, cfg export.Config
 	if err := SaveScanProgress(ctx, tx.Task, r.taskID, *r.payload); err != nil {
 		return err
 	}
-	var change tasks.Change
-	if r.payload.Scan.RemovedFiles > 0 || r.payload.Scan.RemovedMovies > 0 {
-		change = tasks.ChangeLibrary
-	}
-	r.notifyAfterCommit(tx, change, queued)
+	r.notifyAfterCommit(tx, 0, false)
 	return nil
+}
+
+// cleanupRemovedExports deletes Emby directories of movies removed by the
+// reconciliation. It runs after the commit and outside the commit lock.
+func (r *scanRun) cleanupRemovedExports(ctx context.Context, cfg export.Config, codes []string) error {
+	if cfg.EmbyDir == "" {
+		return nil
+	}
+	var cleanupErrors []error
+	for _, code := range codes {
+		exists, err := r.scanner.db.Movie.Query().Where(movie.CodeEQ(code)).Exist(ctx)
+		if err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("check recreated movie %s: %w", code, err))
+			continue
+		}
+		if exists {
+			// A later scan recreated the movie; keep its fresh export.
+			continue
+		}
+		movieDir := export.EmbyMovieDir(cfg.EmbyDir, code)
+		if err := os.RemoveAll(movieDir); err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("remove exported movie %s after commit: %w", code, err))
+			continue
+		}
+		_ = os.Remove(filepath.Dir(movieDir)) // Keep non-empty prefix directories.
+		if r.scanner.notifier != nil {
+			cleanupErrors = append(cleanupErrors, r.scanner.notifier.NotifyUpdated(ctx, movieDir))
+		}
+	}
+	return errors.Join(cleanupErrors...)
+}
+
+// cleanupPendingExports finishes Emby removals persisted in the payload. The
+// codes are cleared only after every directory and notification succeeded, so
+// a failure can be retried without losing the list.
+func (r *scanRun) cleanupPendingExports(ctx context.Context, cfg export.Config) error {
+	if len(r.payload.RemovedCodes) == 0 {
+		return nil
+	}
+	if err := r.cleanupRemovedExports(ctx, cfg, r.payload.RemovedCodes); err != nil {
+		// Keep the codes pending and let the queue retry this completed scan,
+		// which drains them without re-running the reconciliation.
+		return &domain.RetryError{Cause: err}
+	}
+	r.payload.RemovedCodes = nil
+	return SaveScanProgress(ctx, r.scanner.db.Task, r.taskID, *r.payload)
+}
+
+// drainRemovedExports retries persisted export removal without re-running the
+// scan; the completion branch calls it after a cleanup failure.
+func (r *scanRun) drainRemovedExports(ctx context.Context) error {
+	if len(r.payload.RemovedCodes) == 0 {
+		return nil
+	}
+	return r.scanner.exportMgr.WithConfig(func(cfg export.Config) error {
+		return r.cleanupPendingExports(ctx, cfg)
+	})
 }

@@ -33,6 +33,7 @@ type MetadataPayload struct {
 	MovieID    int                  `json:"movie_id"`
 	Code       string               `json:"code"`
 	ManualCode string               `json:"manual_code,omitempty"`
+	FemaleCast []string             `json:"female_cast,omitempty"`
 }
 
 // Payload holds the checkpoints of one movie scraping workflow.
@@ -66,7 +67,7 @@ type SubtitleExporter interface {
 
 // ActorMerger merges same-person actor rows discovered during a movie scrape.
 type ActorMerger interface {
-	MergeMovieCrossLanguage(ctx context.Context, movieID int) (int, error)
+	MergeMovieCrossLanguage(ctx context.Context, movieID int, femaleCast []string) (int, error)
 }
 
 const (
@@ -283,7 +284,7 @@ func (service *Service) prepareMetadata(ctx context.Context, commit func(func(*e
 		service.notifier.NotifyLibraryChanged()
 	}
 	if service.merger != nil {
-		if _, err := service.merger.MergeMovieCrossLanguage(ctx, input.MovieID); err != nil {
+		if _, err := service.merger.MergeMovieCrossLanguage(ctx, input.MovieID, input.FemaleCast); err != nil {
 			slog.WarnContext(ctx, "merge cross-language actors failed", "movie_id", input.MovieID, "error", err)
 		}
 	}
@@ -470,6 +471,7 @@ func (service *Service) resolveMetadata(ctx context.Context, input *Payload) err
 	if err != nil {
 		return err
 	}
+	input.FemaleCast = result.FemaleCast
 	input.Document = DetailNFO(result.Detail)
 	input.Document.Images = result.Images
 	input.Code = codeid.Normalize(input.Document.Code)

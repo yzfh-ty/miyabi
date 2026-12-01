@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/syncx"
 )
 
@@ -60,12 +61,8 @@ func (c *Client) Lookup(name string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	norm := normalizeName(name)
+	norm := domain.NormalizeActorName(name)
 	if rels := c.allImages[norm]; len(rels) > 0 {
-		return rels[0], true
-	}
-	noSpace := strings.ReplaceAll(norm, " ", "")
-	if rels := c.allImages[noSpace]; len(rels) > 0 {
 		return rels[0], true
 	}
 	return "", false
@@ -131,20 +128,7 @@ func (c *Client) FetchAvatar(ctx context.Context, name string) ([]byte, error) {
 		return nil, os.ErrNotExist
 	}
 
-	// Encode path parts safely
-	parts := strings.Split(relPath, "/")
-	escapedParts := make([]string, len(parts))
-	for i, part := range parts {
-		if i == len(parts)-1 && strings.Contains(part, "?") {
-			sub := strings.SplitN(part, "?", 2)
-			escapedParts[i] = url.PathEscape(sub[0]) + "?" + sub[1]
-		} else {
-			escapedParts[i] = url.PathEscape(part)
-		}
-	}
-	escapedPath := strings.Join(escapedParts, "/")
-
-	data, err := c.download(ctx, escapedPath, 10<<20, nil)
+	data, err := c.download(ctx, escapeContentRel(relPath), 10<<20, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fetch avatar failed: %w", err)
 	}
@@ -201,12 +185,6 @@ func readLimited(reader io.Reader, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("gfriends data exceeds %d bytes", limit)
 	}
 	return data, nil
-}
-
-func normalizeName(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.ToLower(s)
-	return s
 }
 
 // ensureAll loads and caches every file per normalized actor name. It is the
@@ -297,18 +275,12 @@ func buildAllIndex(tree fileTree) map[string][]string {
 		for _, alias := range slices.Sorted(maps.Keys(tree.Content[folder])) {
 			target := tree.Content[folder][alias]
 			name := strings.TrimSuffix(strings.TrimSuffix(alias, ".jpg"), ".png")
-			norm := normalizeName(name)
+			norm := domain.NormalizeActorName(name)
 			if norm == "" || strings.TrimSpace(target) == "" {
 				continue
 			}
 			rel := fmt.Sprintf("Content/%s/%s", folder, target)
-			keys := []string{norm}
-			if noSpace := strings.ReplaceAll(norm, " ", ""); noSpace != norm {
-				keys = append(keys, noSpace)
-			}
-			for _, key := range keys {
-				all[key] = append(all[key], rel)
-			}
+			all[norm] = append(all[norm], rel)
 		}
 	}
 	return all
@@ -321,11 +293,8 @@ func (c *Client) Images(ctx context.Context, name string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	norm := normalizeName(name)
+	norm := domain.NormalizeActorName(name)
 	rels := append([]string{}, all[norm]...)
-	if noSpace := strings.ReplaceAll(norm, " ", ""); noSpace != norm {
-		rels = append(rels, all[noSpace]...)
-	}
 	seen := make(map[string]bool, len(rels))
 	out := make([]string, 0, len(rels))
 	for _, rel := range rels {
