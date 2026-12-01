@@ -25,7 +25,14 @@ func (service *Service) Sync(ctx context.Context) error {
 	}
 	var errs []error
 	for _, source := range sources {
-		if err := service.syncSource(ctx, source); err != nil {
+		unlock, err := service.lockStaging(ctx, source.AccountID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		err = service.syncSource(ctx, source)
+		unlock()
+		if err != nil {
 			// An account that is logged out or remounted is skipped until its
 			// next poll instead of failing the whole cycle.
 			if errors.Is(err, drive.ErrMediaDirectoryRequired) || errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {

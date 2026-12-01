@@ -18,6 +18,10 @@ type Attempt struct {
 type OrganizeFile struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// ParentID records the file's original parent directory when the plan was
+	// created, so a staged organization can verify the file is still at the
+	// staging root (or already at its destination) before moving it.
+	ParentID string `json:"parent_id,omitempty"`
 }
 
 // Recovery is a durable checkpoint. A replacement is never submitted until

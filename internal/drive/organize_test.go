@@ -220,3 +220,24 @@ func TestCloudOrganizeDirectSingleVideoAndNestedVideos(t *testing.T) {
 		})
 	}
 }
+
+func TestStagingPlanSelectsOnlyCompleteTopLevelVideos(t *testing.T) {
+	d, client, source := organizeDriveFixture(t)
+	client.files["60"] = pan.File{ID: "60", ParentID: "10", Name: "ABP-001 part2.mp4", Size: domain.MinVideoSize, Complete: true}
+	client.files["61"] = pan.File{ID: "61", ParentID: "10", Name: "ABP-001 part10.mp4", Size: domain.MinVideoSize, Complete: true}
+	client.files["62"] = pan.File{ID: "62", ParentID: "10", Name: "ABP-002.mp4", Size: domain.MinVideoSize, Complete: false}
+	client.files["63"] = pan.File{ID: "63", ParentID: "10", Name: "ABP-003.mp4", Size: domain.MinVideoSize - 1, Complete: true}
+	client.files["64"] = pan.File{ID: "64", ParentID: "10", Name: "ABP-004.srt", Size: domain.MinVideoSize, Complete: true}
+	client.files["65"] = pan.File{ID: "65", ParentID: "30", Name: "ABP-005.mp4", Size: domain.MinVideoSize, Complete: true}
+	plans, err := d.PlanStagingOrganize(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := plans["ABP-001"]
+	if len(plans) != 1 || len(plan) != 2 || plan[0].ID != "60" || plan[0].Name != "ABP-001-cd1.mp4" || plan[1].ID != "61" || plan[1].Name != "ABP-001-cd2.mp4" || plan[0].ParentID != "10" {
+		t.Fatalf("unexpected staging filters or names: %+v", plans)
+	}
+	if client.moves != 0 {
+		t.Fatal("planning changed cloud files")
+	}
+}

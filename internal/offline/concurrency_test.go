@@ -11,12 +11,120 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/library/scan"
+	"github.com/ppxb/miyabi/internal/magnet"
 	"github.com/ppxb/miyabi/internal/pan"
 )
+
+func TestOfflineSubmissionDoesNotHoldHashWhileWaitingForOrganizer(t *testing.T) {
+	r := newRecoveryRig(t)
+	original := r.add(offlineHashA)
+	r.cfg.AutoSwitch = true
+	r.saveConfig(magnet.DefaultPreferences())
+	remote := r.remote[offlineHashA]
+	remote.Status = pan.OfflineStatusFailed
+	r.remote[offlineHashA] = remote
+	started := make(chan struct{}, 1)
+	hold, release := panTestGate(t)
+	list := r.client.offlineTasks
+	var once atomic.Bool
+	r.client.offlineTasks = func(ctx context.Context, token string, page int) (pan.OfflinePage, error) {
+		if once.CompareAndSwap(false, true) {
+			started <- struct{}{}
+			select {
+			case <-hold:
+			case <-ctx.Done():
+				return pan.OfflinePage{}, ctx.Err()
+			}
+		}
+		return list(ctx, token, page)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	synced := make(chan error, 1)
+	go func() { synced <- r.s.Sync(ctx) }()
+	awaitPan(t, started) // Sync owns the account lock before submission starts.
+	added := asyncOfflineAdd(ctx, r.s, offlineHashB)
+	awaitPanCondition(t, func() bool {
+		r.s.operations.mu.Lock()
+		defer r.s.operations.mu.Unlock()
+		return r.s.operations.entries["100:"+offlineHashB] != nil
+	})
+	release()
+	if err := awaitPan(t, synced); err != nil {
+		t.Fatalf("automatic switch blocked by waiting submission: %v", err)
+	}
+	result := awaitPan(t, added)
+	if result.err != nil || result.submission.TaskID != original.ID || r.s.database.OfflineDownload.Query().CountX(t.Context()) != 1 {
+		t.Fatalf("switch and submission did not deduplicate: %+v", result)
+	}
+}
+
+func TestOfflineControlsAndSubmissionWaitForOrganizer(t *testing.T) {
+	for _, action := range []string{"cancel", "next", "add"} {
+		t.Run(action, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			unlock, err := r.s.lockStaging(t.Context(), "100")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			before := len(r.events)
+			switch action {
+			case "cancel":
+				_, err = r.s.Cancel(ctx, record.ID)
+			case "next":
+				_, err = r.s.TryNext(ctx, record.ID)
+			case "add":
+				_, err = r.s.AddForAccount(ctx, "100", "fixture-movie", offlineHashB)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || len(r.events) != before || r.s.database.OfflineDownload.Query().CountX(t.Context()) != 1 {
+				t.Fatalf("%s bypassed account coordination: %v", action, err)
+			}
+			if len(r.s.operations.entries) != 0 {
+				t.Fatal("canceled account waiter retained operation locks")
+			}
+		})
+	}
+}
+
+func TestOfflineWaitingSubmissionRejectsChangedMountBeforeRecording(t *testing.T) {
+	s, client := offlineAddFixture(t)
+	client.addOffline = func(context.Context, string, string, string) (string, error) {
+		t.Error("stale mount submitted a remote download")
+		return "", nil
+	}
+	unlock, err := s.lockStaging(t.Context(), "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	result := asyncOfflineAdd(t.Context(), s, offlineHashA)
+	awaitPanCondition(t, func() bool {
+		s.operations.mu.Lock()
+		defer s.operations.mu.Unlock()
+		return s.operations.entries["100:"+offlineHashA] != nil
+	})
+	if err := s.drive.ClearDirectoryForAccount(t.Context(), "100"); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	unlock = nil
+	if got := awaitPan(t, result); !errors.Is(got.err, drive.ErrSourceChanged) || s.database.OfflineDownload.Query().CountX(t.Context()) != 0 {
+		t.Fatalf("stale mount recorded download intent: %+v", got)
+	}
+}
 
 type offlineAddResult struct {
 	submission domain.OfflineSubmission

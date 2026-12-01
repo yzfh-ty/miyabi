@@ -18,11 +18,26 @@ import (
 )
 
 func (s *Service) Cancel(ctx context.Context, id int) (domain.OfflineSubmission, error) {
-	return s.advance(ctx, id, actionCancel, nil)
+	return s.control(ctx, id, actionCancel)
 }
 
 func (s *Service) TryNext(ctx context.Context, id int) (domain.OfflineSubmission, error) {
-	return s.advance(ctx, id, "next", nil)
+	return s.control(ctx, id, "next")
+}
+
+// Public controls coordinate with the organizer before taking task/hash locks.
+// Sync already owns the account lock and calls advance directly.
+func (s *Service) control(ctx context.Context, id int, requested string) (domain.OfflineSubmission, error) {
+	record, err := s.database.OfflineDownload.Get(ctx, id)
+	if err != nil {
+		return domain.OfflineSubmission{}, err
+	}
+	unlock, err := s.lockStaging(ctx, record.AccountID)
+	if err != nil {
+		return domain.OfflineSubmission{}, err
+	}
+	defer unlock()
+	return s.advance(ctx, id, requested, nil)
 }
 
 // advance serializes controls and observations for one stable task ID. Remote

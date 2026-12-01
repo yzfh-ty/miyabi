@@ -24,6 +24,9 @@ type File struct {
 	Size        int64
 	PickCode    string
 	SHA1        string
+	// Complete reports whether 115 has finished writing the file. 115 returns
+	// fta=1 for a completed upload and 0/2 while it is still being written.
+	Complete bool
 	// GCID is the Guangya content id used by its VOD playback endpoint. It is
 	// empty for 115 files.
 	GCID string
@@ -52,6 +55,7 @@ func (client *Client) List(ctx context.Context, accessToken, directoryID string,
 			PickCode string      `json:"pc"`
 			SHA1     string      `json:"sha1"`
 			Upload   json.Number `json:"upt"`
+			Status   json.Number `json:"fta"`
 		} `json:"data"`
 		Path []struct {
 			ID   json.Number `json:"cid"`
@@ -94,10 +98,14 @@ func (client *Client) List(ctx context.Context, accessToken, directoryID string,
 		if err != nil && file.Upload != "" {
 			return FilePage{}, fmt.Errorf("decode 115 file upload time: %w", err)
 		}
+		status, err := file.Status.Int64()
+		if err != nil && file.Status != "" {
+			return FilePage{}, fmt.Errorf("decode 115 file status: %w", err)
+		}
 		page.Files[index] = File{
 			ID: file.ID, ParentID: file.ParentID, Name: file.Name,
 			IsDirectory: file.Category == "0", Size: fileSize, PickCode: file.PickCode, SHA1: file.SHA1,
-			UploadTime: uploadTime,
+			Complete: status == 1, UploadTime: uploadTime,
 		}
 	}
 	for index, directory := range result.Path {

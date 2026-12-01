@@ -47,6 +47,7 @@ const (
 	offlineSyncInterval  = 30 * time.Second
 	monitorCheckInterval = 5 * time.Minute
 	actorEnrichInterval  = 2 * time.Minute
+	stagingScanInterval  = 5 * time.Minute
 	// Finished tasks older than the retention window are pruned daily.
 	taskRetention     = 30 * 24 * time.Hour
 	taskPruneInterval = 24 * time.Hour
@@ -185,7 +186,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	}
 	cleanup = append(cleanup, metadataSvc.Close)
 
-	offlineSvc := offline.New(store.Client, catalogueSvc, driveSvc, taskSvc, libSvc, metadataSvc, offlineSubmitTimeout)
+	offlineSvc := offline.New(store.Client, catalogueSvc, driveSvc, taskSvc, libSvc, metadataSvc, offlineSubmitTimeout, sourceSvc.LibrarySources)
 	gfriendsClient := gfriends.New(cfg.DataDir, &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: netx.NewTransport(networkSvc.ProxyManager()),
@@ -348,6 +349,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "sync 115 offline tasks", offlineSyncInterval, a.offline.Pending(), a.offline.Sync)
+	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "organize 115 staging directory", stagingScanInterval, nil, a.offline.OrganizeStaging)
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "monitor", monitorCheckInterval, nil, a.monitors.Check)

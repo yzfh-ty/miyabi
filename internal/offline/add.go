@@ -82,11 +82,18 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 		target = source.Directory.ID
 	}
 
-	unlock, err := service.operations.Lock(ctx, source.AccountID, hash)
+	unlockAccount, unlock, err := service.lockSubmission(ctx, source.AccountID, hash)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
 	defer unlock()
+	// Release the account as soon as the running intent is durable. The hash
+	// remains locked until remote submission and recording have finished.
+	defer func() {
+		if unlockAccount != nil {
+			unlockAccount()
+		}
+	}()
 
 	existing, err := service.database.OfflineDownload.Query().Where(
 		offlinedownload.AccountIDEQ(source.AccountID), candidateHash(hash),
@@ -136,14 +143,17 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 	state := &download.Recovery{OrganizeTargetID: target, Preferences: prefs, CurrentHash: hash, Action: actionSubmit, SubmissionStarted: true,
 		Attempts: []download.Attempt{{Hash: hash, StartedAt: service.now()}}}
 	var created *ent.OfflineDownload
-	if err := service.drive.Commit(submitContext, func(tx *ent.Tx) error {
-		var err error
-		created, err = tx.OfflineDownload.Create().
+	err = sess.Commit(submitContext, func(tx *ent.Tx) error {
+		var commitErr error
+		created, commitErr = tx.OfflineDownload.Create().
 			SetCode(code).SetHash(hash).SetInfoHash(hash).SetRecovery(state).
 			SetAccountID(source.AccountID).SetDirectoryID(directory.ID).
 			Save(submitContext)
-		return err
-	}); err != nil {
+		return commitErr
+	})
+	unlockAccount()
+	unlockAccount = nil
+	if err != nil {
 		return domain.OfflineSubmission{}, fmt.Errorf("record 115 offline download: %w", err)
 	}
 	remote, err := service.submit(submitContext, sess, hash, nil)

@@ -12,9 +12,214 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/domain/download"
 	"github.com/ppxb/miyabi/internal/drive"
+	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/pan"
 )
+
+func stagingFixture(t *testing.T) (*Service, *panStub, map[string]pan.File, domain.LibrarySource, map[string][]download.OrganizeFile) {
+	t.Helper()
+	s, client, files, _ := cloudOfflineFixture(t)
+	for i, id := range []string{"41", "42"} {
+		entry := files[id]
+		entry.ParentID, entry.Name, entry.Complete = "10", fmt.Sprintf("ABP-001 part%d.mp4", i+1), true
+		files[id] = entry
+	}
+	source, _, err := s.drive.Mount(t.Context(), "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := s.drive.PlanStagingOrganize(t.Context(), source)
+	if err != nil || len(plans["ABP-001"]) != 2 {
+		t.Fatalf("staging plans = %+v, %v", plans, err)
+	}
+	if err := database.SaveSetting(t.Context(), s.database, stagingCheckpointKey("100"), stagingCheckpoint{Source: source, Plans: plans}); err != nil {
+		t.Fatal(err)
+	}
+	return s, client, files, source, plans
+}
+
+func TestStagingPartialConflictIndexesSuccessfulPartAndContinuesDiscovery(t *testing.T) {
+	s, _, files, source, plans := stagingFixture(t)
+	entry := files["42"]
+	entry.ParentID = "30" // The user moved this part out of the staging root.
+	files["42"] = entry
+	remaining, err := s.resumeStagingPlans(t.Context(), stagingCheckpoint{Source: source, Plans: plans})
+	if !domain.IsKind(err, domain.KindConflict) || len(remaining.Plans) != 0 {
+		t.Fatalf("partial conflict = %+v, %v", remaining, err)
+	}
+	indexed := s.database.File.Query().AllX(t.Context())
+	if len(indexed) != 1 || indexed[0].FileID != "41" || indexed[0].Name != "ABP-001-cd1.mp4" || files["42"].ParentID != "30" {
+		t.Fatalf("partial success lost or renumbered: %+v", indexed)
+	}
+	if checkpoint, found, err := database.LoadSetting[stagingCheckpoint](t.Context(), s.database, stagingCheckpointKey("100")); err != nil || !found || len(checkpoint.Plans) != 0 || len(checkpoint.Rejected["ABP-001"]) != 1 {
+		t.Fatalf("conflict checkpoint = %+v found=%t err=%v", checkpoint, found, err)
+	}
+	// Restore the old conflicting checkpoint to exercise recovery and discovery
+	// in the same scheduler pass.
+	if err := database.SaveSetting(t.Context(), s.database, stagingCheckpointKey("100"), stagingCheckpoint{Source: source, Plans: plans}); err != nil {
+		t.Fatal(err)
+	}
+	files["60"] = pan.File{ID: "60", ParentID: "10", Name: "ABP-002.mp4", Size: domain.MinVideoSize, Complete: true}
+	if err := s.OrganizeStaging(t.Context()); !domain.IsKind(err, domain.KindConflict) {
+		t.Fatalf("permanent error was swallowed: %v", err)
+	}
+	if s.database.File.Query().CountX(t.Context()) != 2 || files["60"].Name != "ABP-002.mp4" || files["60"].ParentID == "10" {
+		t.Fatal("permanent conflict blocked another movie")
+	}
+	if s.database.Task.Query().CountX(t.Context()) != 1 { // Only the fixture's original scan exists.
+		t.Fatal("organizing scheduled library work")
+	}
+}
+
+func TestStagingPermanentNameConflictIsNotRenumberedOnNextPass(t *testing.T) {
+	s, _, files, _, _ := stagingFixture(t)
+	files["50"] = pan.File{ID: "50", ParentID: "20", Name: "ABP", IsDirectory: true}
+	files["51"] = pan.File{ID: "51", ParentID: "50", Name: "ABP-001", IsDirectory: true}
+	files["52"] = pan.File{ID: "52", ParentID: "51", Name: "ABP-001-cd2.mp4", Size: domain.MinVideoSize}
+	if err := s.OrganizeStaging(t.Context()); !domain.IsKind(err, domain.KindConflict) {
+		t.Fatalf("name conflict = %v", err)
+	}
+	files["60"] = pan.File{ID: "60", ParentID: "10", Name: "ABP-002.mp4", Size: domain.MinVideoSize, Complete: true}
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if files["42"].ParentID != "10" || files["42"].Name != "ABP-001 part2.mp4" || files["41"].Name != "ABP-001-cd1.mp4" || files["52"].Name != "ABP-001-cd2.mp4" {
+		t.Fatal("conflicting part was overwritten or rediscovered with a new name")
+	}
+	if s.database.File.Query().CountX(t.Context()) != 2 || files["60"].ParentID == "10" {
+		t.Fatal("rejected part blocked unrelated arrivals")
+	}
+}
+
+func TestStagingDeletedPartDoesNotLoseConfirmedPart(t *testing.T) {
+	s, client, _, source, plans := stagingFixture(t)
+	info := client.info
+	client.info = func(ctx context.Context, token, id string) (pan.FileInfo, error) {
+		if id == "42" {
+			return pan.FileInfo{}, pan.ErrNotFound
+		}
+		return info(ctx, token, id)
+	}
+	checkpoint, err := s.resumeStagingPlans(t.Context(), stagingCheckpoint{Source: source, Plans: plans})
+	if !errors.Is(err, pan.ErrNotFound) || len(checkpoint.Plans) != 0 || len(checkpoint.Rejected["ABP-001"]) != 1 {
+		t.Fatalf("deleted part = %+v, %v", checkpoint, err)
+	}
+	indexed := s.database.File.Query().AllX(t.Context())
+	if len(indexed) != 1 || indexed[0].FileID != "41" || indexed[0].Name != "ABP-001-cd1.mp4" {
+		t.Fatalf("deleted part discarded success: %+v", indexed)
+	}
+}
+
+func TestStagingRetryAndRestartKeepOriginalPartNames(t *testing.T) {
+	for _, failure := range []string{"move_response", "final_rename", "index"} {
+		t.Run(failure, func(t *testing.T) {
+			s, client, files, source, plans := stagingFixture(t)
+			injected := errors.New("injected staging failure")
+			fail := true
+			switch failure {
+			case "move_response":
+				move := client.move
+				client.move = func(ctx context.Context, token, id, target string) error {
+					if err := move(ctx, token, id, target); err != nil {
+						return err
+					}
+					if id == "42" && fail {
+						fail = false
+						return injected
+					}
+					return nil
+				}
+			case "final_rename":
+				rename := client.rename
+				client.rename = func(ctx context.Context, token, id, name string) error {
+					if id == "42" && name == "ABP-001-cd2.mp4" && fail {
+						fail = false
+						return injected
+					}
+					return rename(ctx, token, id, name)
+				}
+			case "index":
+				s.database.Movie.Use(func(next ent.Mutator) ent.Mutator {
+					return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+						if fail {
+							return nil, injected
+						}
+						return next.Mutate(ctx, mutation)
+					})
+				})
+			}
+			if _, err := s.resumeStagingPlans(t.Context(), stagingCheckpoint{Source: source, Plans: plans}); !errors.Is(err, injected) {
+				t.Fatalf("injected failure = %v", err)
+			}
+			checkpoint, found, err := database.LoadSetting[stagingCheckpoint](t.Context(), s.database, stagingCheckpointKey("100"))
+			if err != nil || !found {
+				t.Fatalf("retry checkpoint = %+v, %t, %v", checkpoint, found, err)
+			}
+			if failure != "index" && (len(checkpoint.Plans["ABP-001"]) != 1 || checkpoint.Plans["ABP-001"][0].Name != "ABP-001-cd2.mp4") {
+				t.Fatalf("retry renamed or retained a completed part: %+v", checkpoint.Plans)
+			}
+			fail = false
+			s = New(s.database, s.catalogue, s.drive, s.tasks, s.library, nil, s.submitTimeout)
+			if err := s.OrganizeStaging(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if s.database.File.Query().CountX(t.Context()) != 2 || files["41"].Name != "ABP-001-cd1.mp4" || files["42"].Name != "ABP-001-cd2.mp4" {
+				t.Fatal("restart lost or renumbered parts")
+			}
+		})
+	}
+}
+
+func TestStagingRemountBeforeIndexPreservesCheckpoint(t *testing.T) {
+	s, client, files, source, plans := stagingFixture(t)
+	files["70"] = pan.File{ID: "70", ParentID: "0", Name: "New media", IsDirectory: true}
+	info := client.info
+	remounted := false
+	client.info = func(ctx context.Context, token, id string) (pan.FileInfo, error) {
+		result, err := info(ctx, token, id)
+		if err == nil && id == "42" && result.Name == "ABP-001-cd2.mp4" && !remounted {
+			remounted = true
+			if _, err := s.drive.SelectDirectoryForAccount(ctx, "100", "70", "10"); err != nil {
+				return pan.FileInfo{}, err
+			}
+		}
+		return result, err
+	}
+	if _, err := s.resumeStagingPlans(t.Context(), stagingCheckpoint{Source: source, Plans: plans}); !errors.Is(err, drive.ErrSourceChanged) {
+		t.Fatalf("stale index = %v", err)
+	}
+	if !remounted || s.database.File.Query().CountX(t.Context()) != 0 || s.database.Movie.Query().CountX(t.Context()) != 0 {
+		t.Fatal("stale source published files")
+	}
+	if _, found, err := database.LoadSetting[stagingCheckpoint](t.Context(), s.database, stagingCheckpointKey("100")); err != nil || !found {
+		t.Fatalf("stale source lost checkpoint: %t %v", found, err)
+	}
+	if _, err := s.drive.SelectDirectoryForAccount(t.Context(), "100", "20", "10"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.database.File.Query().CountX(t.Context()) != 2 {
+		t.Fatal("restored mount did not recover index")
+	}
+}
+
+func TestStagingActiveDownloadSkipsBothRecoveryAndDiscovery(t *testing.T) {
+	s, client, _, _, _ := stagingFixture(t)
+	s.database.OfflineDownload.Create().SetAccountID("100").SetDirectoryID("10").SetCode("ABP-009").SetHash(offlineHashA).SetInfoHash(offlineHashA).SaveX(t.Context())
+	client.list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		t.Error("active download allowed a staging cloud read")
+		return pan.FilePage{}, nil
+	}
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.database.File.Query().CountX(t.Context()) != 0 {
+		t.Fatal("active download allowed checkpoint recovery")
+	}
+}
 
 func cloudOfflineFixture(t *testing.T) (*Service, *panStub, map[string]pan.File, *int) {
 	t.Helper()
@@ -400,5 +605,41 @@ func TestCloudDownloadWithNoQualifyingVideoDoesNotEnterLibrary(t *testing.T) {
 	}
 	if s.database.OfflineDownload.GetX(t.Context(), item.TaskID).Status != offlinedownload.StatusFailed || s.database.Movie.Query().CountX(t.Context()) != 0 {
 		t.Fatal("an empty selection was admitted")
+	}
+}
+
+func TestOrganizeStagingSkipsWhileDownloadRunning(t *testing.T) {
+	service, _, db, source := libraryBaseFixture(t)
+	source.DownloadDirectory = &domain.LibraryDirectory{ID: "50", Name: "Staging", Path: "/Staging"}
+	if _, err := createDownload(db, ent.OfflineDownload{
+		AccountID:   source.AccountID,
+		DirectoryID: source.OfflineDirectory().ID,
+		Code:        "ABP-001",
+		Hash:        offlineHashA,
+		InfoHash:    offlineHashA,
+	}).SetStatus(offlinedownload.StatusRunning).Save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	active, err := service.hasActiveDownloads(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !active {
+		t.Fatal("expected active download to be detected")
+	}
+}
+
+func TestStagingSourcesUsesInjectedEnabledSources(t *testing.T) {
+	service, _, _, _ := libraryBaseFixture(t)
+	enabled := []domain.LibrarySource{{AccountID: "enabled-only", Directory: domain.LibraryDirectory{ID: "1", Name: "Media", Path: "/Media"}}}
+	service.enabled = func(context.Context) ([]domain.LibrarySource, error) { return enabled, nil }
+
+	got, err := service.stagingSources(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].AccountID != "enabled-only" {
+		t.Fatalf("staging sources = %+v, want injected enabled source", got)
 	}
 }

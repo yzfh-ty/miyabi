@@ -21,6 +21,15 @@ type offlineOperations struct {
 }
 
 func (operations *offlineOperations) Lock(ctx context.Context, accountID, hash string) (func(), error) {
+	entry, release := operations.reserve(accountID, hash)
+	if err := entry.lock.Lock(ctx); err != nil {
+		release()
+		return nil, err
+	}
+	return func() { entry.lock.Unlock(); release() }, nil
+}
+
+func (operations *offlineOperations) reserve(accountID, hash string) (*offlineOperation, func()) {
 	key := accountID + ":" + hash
 	operations.mu.Lock()
 	if operations.entries == nil {
@@ -41,9 +50,27 @@ func (operations *offlineOperations) Lock(ctx context.Context, accountID, hash s
 			delete(operations.entries, key)
 		}
 	}
-	if err := entry.lock.Lock(ctx); err != nil {
-		release()
-		return nil, err
+	return entry, release
+}
+
+// lockSubmission acquires the account before the magnet. A duplicate waits for
+// the magnet without holding the account, so other magnets can still submit.
+func (s *Service) lockSubmission(ctx context.Context, accountID, hash string) (func(), func(), error) {
+	entry, release := s.operations.reserve(accountID, hash)
+	for {
+		unlockAccount, err := s.lockStaging(ctx, accountID)
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		if entry.lock.TryLock() {
+			return unlockAccount, func() { entry.lock.Unlock(); release() }, nil
+		}
+		unlockAccount()
+		if err := entry.lock.Lock(ctx); err != nil {
+			release()
+			return nil, nil, err
+		}
+		entry.lock.Unlock()
 	}
-	return func() { entry.lock.Unlock(); release() }, nil
 }

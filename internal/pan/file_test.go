@@ -112,6 +112,42 @@ func TestFileListDecodesNumericAndStringCountsAndSizes(t *testing.T) {
 	}
 }
 
+func TestFileListDecodesCompletionStatus(t *testing.T) {
+	body := `{"state":true,"code":0,"cid":"123","count":5,"data":[` +
+		`{"fid":"done","pid":"123","fn":"done.mp4","fc":"1","fs":1048576,"pc":"p1","sha1":"a","upt":1794900979,"fta":1},` +
+		`{"fid":"writing","pid":"123","fn":"writing.mp4","fc":"1","fs":1048576,"pc":"p2","sha1":"b","upt":1794900980,"fta":0},` +
+		`{"fid":"pending","pid":"123","fn":"pending.mp4","fc":"1","fs":1048576,"pc":"p3","sha1":"c","upt":1794900980,"fta":2},` +
+		`{"fid":"missing","pid":"123","fn":"missing.mp4","fc":"1","fs":1048576,"pc":"p4","sha1":"d","upt":1794900980},` +
+		`{"fid":"null","pid":"123","fn":"null.mp4","fc":"1","fs":1048576,"pc":"p5","sha1":"e","upt":1794900980,"fta":null}` +
+		`],"path":[{"cid":"123","name":"media"}]}`
+	client := New()
+	defer client.Close()
+	client.http.SetTransport(offlineRoundTrip(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    request,
+		}, nil
+	}))
+
+	page, err := client.List(t.Context(), "token", "123", 0, 10)
+	if err != nil {
+		t.Fatalf("List error = %v", err)
+	}
+	if len(page.Files) != 5 {
+		t.Fatalf("files = %d, want 5", len(page.Files))
+	}
+	if !page.Files[0].Complete {
+		t.Errorf("fta=1 file should be complete")
+	}
+	for _, entry := range page.Files[1:] {
+		if entry.Complete {
+			t.Errorf("%s file should be incomplete", entry.ID)
+		}
+	}
+}
+
 func TestClientRetryPolicy(t *testing.T) {
 	t.Run("POST does not retry on network error", func(t *testing.T) {
 		client := New()

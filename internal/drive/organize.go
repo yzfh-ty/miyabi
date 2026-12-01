@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/domain/download"
 	"github.com/ppxb/miyabi/internal/export"
@@ -20,6 +21,74 @@ type organizeClient interface {
 	Move(context.Context, string, string, string) error
 	Rename(context.Context, string, string, string) error
 	CreateDirectory(context.Context, string, string, string) (pan.Directory, error)
+}
+
+// PlanStagingOrganize groups every qualifying top-level video currently inside
+// the staging directory by its catalogue number and returns a move plan per
+// code without changing the cloud. Callers persist the plan before applying it
+// so a partially completed organization can be resumed.
+func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySource) (map[string][]download.OrganizeFile, error) {
+	if source.DownloadDirectory == nil || source.DownloadDirectory.ID == source.Directory.ID {
+		return nil, ErrSourceChanged
+	}
+	if err := d.ValidateOrganizeTarget(ctx, source.AccountID, source.Directory.ID); err != nil {
+		return nil, err
+	}
+	sess, _, err := d.organizeSession(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+
+	staging := source.DownloadSource()
+	grouped, err := d.collectStagingVideos(ctx, sess, source, staging.Directory.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	plans := make(map[string][]download.OrganizeFile, len(grouped))
+	for code, videos := range grouped {
+		plan := make([]download.OrganizeFile, len(videos))
+		for i, video := range export.NamedVideos(code, videos) {
+			plan[i] = download.OrganizeFile{ID: video.ID, Name: video.Name, ParentID: staging.Directory.ID}
+		}
+		plans[code] = plan
+	}
+	return plans, nil
+}
+
+// collectStagingVideos returns qualifying video files directly inside the
+// staging directory grouped by parsed catalogue number. Subdirectories are not
+// recursed so an in-progress 115 offline download folder is never touched by
+// the periodic organizer; those folders are handled by the download's own
+// completion path.
+func (d *Drive) collectStagingVideos(ctx context.Context, sess *accountSession, source domain.LibrarySource, stagingID string) (map[string][]pan.File, error) {
+	staging := source.DownloadSource()
+	groups := make(map[string][]pan.File)
+	err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+		return sess.List(ctx, stagingID, offset)
+	}, func(page pan.FilePage) (bool, error) {
+		if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
+			return false, ErrSourceChanged
+		}
+		for _, entry := range page.Files {
+			if entry.IsDirectory {
+				continue
+			}
+			if !domain.IsVideo(entry.Name) || entry.Size < domain.MinVideoSize || !entry.Complete {
+				continue
+			}
+			code, ok := codeid.Parse(entry.Name)
+			if !ok {
+				continue
+			}
+			groups[codeid.Normalize(code)] = append(groups[codeid.Normalize(code)], entry)
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
 
 func validateDirectoryPair(staging, target pan.FilePage, stagingID, targetID string) error {
@@ -180,6 +249,9 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 			if info.ParentID == destination && info.Name == selected.Name {
 				result = append(result, info.File)
 				continue
+			}
+			if selected.ParentID != "" && info.ParentID != selected.ParentID && info.ParentID != destination {
+				return nil, domain.E(domain.KindConflict, "待整理视频已被移出临时目录顶层，保留原文件", nil)
 			}
 			if info.IsDirectory || (!WithinSource(info, source.DownloadSource()) && info.ParentID != destination) {
 				return nil, domain.E(domain.KindConflict, "待整理视频已移出任务目录，保留原文件", nil)
