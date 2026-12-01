@@ -24,6 +24,19 @@ config.local.*
 /.pnpm-store/
 
 /.tmp/
+/tmp/
+
+# Local development notes and deployment helpers.
+/AGENTS.md
+/LOCAL-CHANGES.md
+/Dockerfile.local
+
+# Logs and temporary editor/merge files.
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
 
 .idea/
 .vscode/

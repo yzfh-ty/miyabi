@@ -4,7 +4,10 @@
 .codex
 .vscode
 .idea
+.openidea
 .tmp
+tmp
+backups
 
 bin
 miyabi
@@ -36,6 +39,7 @@ web/tests
 Dockerfile*
 README.md
 AGENTS.md
+LOCAL-CHANGES.md
 
 !build
 !build/miyabi
