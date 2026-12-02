@@ -45,12 +45,20 @@ type STRMRelay interface {
 	StreamURL(ctx context.Context, fileID, userAgent string) (string, error)
 }
 
+// Behavior controls optional response-rewriting features of the Emby proxy.
+type Behavior struct {
+	ForceDirect bool
+	DisableCORS bool
+}
+
 // Options configures an Emby reverse proxy instance.
 type Options struct {
 	Config     ConfigProvider
 	LocalRoots LocalRootsProvider
 	Relay      STRMRelay
 	Logger     *slog.Logger
+	// Behavior optionally provides dynamic toggles; when nil both default to true.
+	Behavior func() Behavior
 	// Transport optionally overrides the HTTP transport used to talk to Emby (primarily for tests).
 	Transport http.RoundTripper
 }
@@ -61,6 +69,7 @@ type Proxy struct {
 	localRoots LocalRootsProvider
 	relay      STRMRelay
 	logger     *slog.Logger
+	behavior   func() Behavior
 	transport  http.RoundTripper
 	httpClient *http.Client
 	items      *itemCache
@@ -99,11 +108,19 @@ func New(opts Options) *Proxy {
 		localRoots: opts.LocalRoots,
 		relay:      opts.Relay,
 		logger:     logger,
+		behavior:   opts.Behavior,
 		transport:  transport,
 		httpClient: &http.Client{Transport: transport, Timeout: embyQueryTimeout},
 		items:      newItemCache(),
 		now:        time.Now,
 	}
+}
+
+func (p *Proxy) currentBehavior() Behavior {
+	if p.behavior != nil {
+		return p.behavior()
+	}
+	return Behavior{ForceDirect: true, DisableCORS: true}
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -145,14 +162,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	beh := p.currentBehavior()
+
 	// Rewrite PlaybackInfo for .strm items to force DirectPlay and disable transcoding.
-	if match := playbackInfoPattern.FindStringSubmatch(path); len(match) == 2 {
-		p.handlePlaybackInfo(w, r, cfg, targetURL, match[1])
-		return
+	if beh.ForceDirect {
+		if match := playbackInfoPattern.FindStringSubmatch(path); len(match) == 2 {
+			p.handlePlaybackInfo(w, r, cfg, targetURL, match[1])
+			return
+		}
 	}
 
 	// Patch Emby Web HTML5 player so <video> does not send crossorigin="anonymous" to 115 CDN.
-	if baseHTMLPlayerPattern.MatchString(path) {
+	if beh.DisableCORS && baseHTMLPlayerPattern.MatchString(path) {
 		p.handleBaseHTMLPlayer(w, r, targetURL)
 		return
 	}

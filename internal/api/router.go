@@ -34,6 +34,7 @@ type Dependencies struct {
 	Logs           LogReader
 	Network        NetworkManager
 	Emby           EmbyManager
+	EmbyProxy      EmbyProxyManager
 	Sources        SourceManager
 	Actors         ActorManager
 	Subtitles      SubtitleManager
@@ -115,6 +116,10 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	settingsAPI.GET("/emby", embyConfigHandler(deps.Emby))
 	settingsAPI.PUT("/emby", embyUpdateHandler(deps.Emby))
 	settingsAPI.POST("/emby/test", embyTestHandler(deps.Emby))
+	if deps.EmbyProxy != nil {
+		settingsAPI.GET("/emby-proxy", embyProxyStatusHandler(deps.EmbyProxy))
+		settingsAPI.PUT("/emby-proxy", embyProxyUpdateHandler(deps.EmbyProxy))
+	}
 	settingsAPI.GET("/subscription", subscriptionSettingsGetHandler(deps.Monitor))
 	settingsAPI.PUT("/subscription", subscriptionSettingsUpdateHandler(deps.Monitor))
 	settingsAPI.GET("/sources", sourceListHandler(deps.Sources))

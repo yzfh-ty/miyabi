@@ -62,10 +62,10 @@ type App struct {
 	localSchedule *library.LocalScanScheduler
 	cfg           *config.Config
 	logger        *slog.Logger
-	store           *database.Store
-	server          *http.Server
-	embyProxyServer *http.Server
-	pools           []*tasks.Pool
+	store         *database.Store
+	server        *http.Server
+	embyProxy     *embyproxy.Manager
+	pools         []*tasks.Pool
 	offline       *offline.Service
 	monitors      *monitor.Service
 	driveSvc      *drive.Drive
@@ -252,6 +252,19 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 
 	pools := newTaskPools(taskSvc, logger)
 	strmRelay := strm.New(store.Client, driveSvc)
+	embyProxyMgr, err := embyproxy.NewManager(ctx, embyproxy.ManagerOptions{
+		DB:         store.Client,
+		MainListen: cfg.Listen,
+		EnvListen:  cfg.EmbyProxyListen,
+		EmbyConfig: embySvc.Config,
+		LocalRoots: sourceSvc.LocalRoots,
+		Relay:      strmRelay,
+		Logger:     logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize emby proxy: %w", err)
+	}
+	cleanup = append(cleanup, embyProxyMgr.Close)
 
 	router := api.NewRouter(api.Dependencies{
 		Logger:         logger,
@@ -271,6 +284,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		Logs:           maintenanceSvc,
 		Network:        networkSvc,
 		Emby:           embySvc,
+		EmbyProxy:      embyProxyMgr,
 		Sources:        sourceSvc,
 		Actors:         actorsSvc,
 		Subtitles:      subtitleSvc,
@@ -287,31 +301,15 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	var embyProxyServer *http.Server
-	if cfg.EmbyProxyListen != "" {
-		proxyHandler := embyproxy.New(embyproxy.Options{
-			Config:     embySvc.Config,
-			LocalRoots: sourceSvc.LocalRoots,
-			Relay:      strmRelay,
-			Logger:     logger,
-		})
-		embyProxyServer = &http.Server{
-			Addr:              cfg.EmbyProxyListen,
-			Handler:           proxyHandler,
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       60 * time.Second,
-		}
-	}
-
 	return &App{
-		subtitles:       subtitleSvc,
-		localSchedule:   localSchedule,
-		cfg:             cfg,
-		logger:          logger,
-		store:           store,
-		server:          server,
-		embyProxyServer: embyProxyServer,
-		pools:           pools,
+		subtitles:     subtitleSvc,
+		localSchedule: localSchedule,
+		cfg:           cfg,
+		logger:        logger,
+		store:         store,
+		server:        server,
+		embyProxy:     embyProxyMgr,
+		pools:         pools,
 		offline:       offlineSvc,
 		monitors:      monitorSvc,
 		driveSvc:      driveSvc,
@@ -397,17 +395,13 @@ func (a *App) Run(ctx context.Context) error {
 		})
 	})
 
-	serverError := make(chan error, 2)
+	serverError := make(chan error, 1)
 	go func() {
 		a.logger.Info("HTTP server started", "address", a.cfg.Listen)
 		serverError <- a.server.ListenAndServe()
 	}()
-	if a.embyProxyServer != nil {
-		a.embyProxyServer.BaseContext = func(net.Listener) context.Context { return ctx }
-		go func() {
-			a.logger.Info("Emby 302 reverse proxy started", "address", a.cfg.EmbyProxyListen)
-			serverError <- a.embyProxyServer.ListenAndServe()
-		}()
+	if a.embyProxy != nil {
+		a.embyProxy.Start(ctx)
 	}
 
 	var runError error
@@ -429,10 +423,8 @@ func (a *App) Run(ctx context.Context) error {
 	if err := a.server.Shutdown(shutdownContext); err != nil {
 		runError = errors.Join(runError, fmt.Errorf("shutdown HTTP server: %w", err))
 	}
-	if a.embyProxyServer != nil {
-		if err := a.embyProxyServer.Shutdown(shutdownContext); err != nil {
-			runError = errors.Join(runError, fmt.Errorf("shutdown Emby proxy server: %w", err))
-		}
+	if a.embyProxy != nil {
+		a.embyProxy.Close()
 	}
 	workers.Wait()
 	a.logger.Info("HTTP server stopped")
@@ -441,6 +433,9 @@ func (a *App) Run(ctx context.Context) error {
 
 // Close releases resources held by the application.
 func (a *App) Close() error {
+	if a.embyProxy != nil {
+		a.embyProxy.Close()
+	}
 	a.offline.Close()
 	a.embySvc.Close()
 	a.metadata.Close()
