@@ -237,10 +237,6 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		record.Recovery.Organized = true
 	}
 	notify := false
-	scanSource, err := service.currentMountFor(ctx, record)
-	if err != nil {
-		return err
-	}
 	err = sess.CommitAccount(ctx, func(tx *ent.Tx) error {
 		current, err := tx.OfflineDownload.Get(ctx, record.ID)
 		if err != nil {
@@ -264,9 +260,18 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 				return nil
 			}
 			notify = true
+			var scanSource *domain.LibrarySource
 			if record.Recovery != nil && record.Recovery.Organized {
 				current.Recovery = record.Recovery
 				if err := service.indexOrganizedFiles(ctx, tx, current, sess.Source(), organizedFiles); err != nil {
+					return err
+				}
+			} else {
+				// Resolved lazily for completions instead of once per synced
+				// record: the directory may have been replaced since the poll
+				// began, so the current mount must be confirmed at completion.
+				scanSource, err = service.currentMountFor(ctx, record)
+				if err != nil {
 					return err
 				}
 			}
@@ -281,7 +286,9 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		if remote.ProgressUnknown {
 			progress, remote.Progress = state.Progress, current.Progress
 		}
-		if remote.ProgressUnknown || state.ObservedAt.IsZero() || now.Sub(state.ObservedAt) > observationGap || progress != state.Progress || remote.Status != state.RemoteStatus {
+		reset := remote.ProgressUnknown || state.ObservedAt.IsZero() || now.Sub(state.ObservedAt) > observationGap ||
+			progress != state.Progress || remote.Status != state.RemoteStatus
+		if reset {
 			state.ProgressAt, state.Stalled = now, false
 		}
 		state.ObservedAt, state.Progress, state.RemoteStatus = now, progress, remote.Status
@@ -296,6 +303,14 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		notify = current.Status != status || current.Progress != remote.Progress || current.Recovery != nil &&
 			(current.Recovery.Stalled != state.Stalled || current.Recovery.RemoteStatus != state.RemoteStatus ||
 				current.Error != nil && progress > current.Recovery.Progress)
+		// Nothing but the observation time changed and the persisted one is
+		// still fresh: skip the write instead of rewriting every running task
+		// on each sync tick. Observation is refreshed at observationRefresh so
+		// recoverSource keeps trusting ProgressAt.
+		if !reset && status == current.Status && remote.Progress == current.Progress &&
+			current.Recovery != nil && now.Sub(current.Recovery.ObservedAt) < observationRefresh {
+			return nil
+		}
 		return update.Exec(ctx)
 	})
 	if err != nil {

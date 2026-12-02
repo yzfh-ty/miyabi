@@ -513,59 +513,126 @@
   - 测试：新增 `TestScanThrottlesCheckpointWrites`（30 个目录恰好写 2 次）、`TestScanCheckpointCountersMatchResumePoint`（第 3 个 chunk 提交后中断，断言落库计数属于 checkpoint 边界、恢复后 `DirectoriesScanned=30`/`FilesScanned=3` 无重复；已验证旧实现会失败）、`TestServiceCheckpointUsesCachedPauseState`（旁路写库不触发重读、`SetLibraryPaused` 后立即生效）。`go test ./internal/tasks/ ./internal/library/ ./internal/library/scan/ ./internal/app/ -count=1`、`go build ./internal/...`、`go vet`、`gofmt -l` 全部通过；子代理两轮只读 review，第一轮发现的计数问题已修复，第二轮确认无遗留问题。
   - 遗留风险：崩溃/取消最多重扫 25 个目录（幂等，但多耗网盘请求）；两次 checkpoint 之间 chunk 提交写的是 checkpoint 时刻的计数，扫描期间的 UI 进度会落后于实际，下一次 checkpoint 或结束时追平；暂停缓存为进程内状态，绕过 `SetLibraryPaused` 直接改库不会被运行中的扫描感知（与 queue 既有假设一致）。
 
-- [ ] **BE-L-14｜中｜CPU / 画质** 本地重扫没有变更检测，图片每次都重新编码
-  - 位置：`internal/library/scan/local_ingest.go:380-418`、`:519-538`、`:542-547`、`internal/image/cache.go:82-130`
+- [x] **BE-L-14｜中｜CPU / 画质** 本地重扫没有变更检测，图片每次都重新编码
+  - 位置：`internal/library/scan/local_ingest.go`（`sidecarSignature` / `importDecisions` / `ingestBatch`）、`internal/image/cache.go`（`Restore` / `saveSource` / `saveBytes`）、`internal/ent/schema/file.go`
   - 问题：每次重扫都会重新解析 NFO，图片以 JPEG q90 重新编码（有损），并重复写元数据、状态和 artwork。
   - 建议：在 file 行记录 NFO 和图片的 mtime/size，没变就跳过；源图已是合规的 JPEG 时直接复制字节。
+  - 已处理（2026-12-02）：
+    - `files` 新增 `sidecar_signature`，记录 NFO / poster / fanart 的绝对路径、size 与 mtime（UnixNano）。重扫时 `importDecisions` 每批只查一次 file 行（`WithMovie`），签名一致且电影缓存 artwork 完整（或无需导入 artwork）时跳过 `prepareMedia`，事务内跳过元数据、状态、artwork 写入与 Emby 通知，仅继续索引字幕。
+    - 手工修正的电影无条件跳过 sidecar 预处理（事务原本就会忽略其 sidecar）；Miyabi 导出仍走既有 `settled` 分支；缓存中的 artwork 被清理时会强制重新导入。
+    - 签名只在 sidecar 全部成功读取/处理后写入；NFO 解析失败、fanart 读取失败、图片恢复失败或 `SaveMovieMetadata` 失败都会保持空签名，下次扫描重试。文件事实（name/size/path）变化的本地行不会命中跳过。
+    - 无 sidecar 的普通本地视频也参与 unchanged 判定，重扫不再重复发送 Emby 通知。
+    - JPEG 直拷：`Restore` 对已是合法 JPEG 的 poster/fanart 直接按源字节 sha256 落缓存（`saveSource` → `saveBytes`），不再有损重编码；缩略图仍需解码缩放。
+  - 测试：新增 `TestLocalRescanSkipsUnchangedSidecars`（首次导入→未变重扫不覆盖后续 rescrape→NFO 变化重新应用）、`TestLocalRescanRestoresMissingCachedArtwork`（删除缓存项后强制恢复，恢复后再次跳过）、`TestLocalRescanRetriesBrokenNFO`（损坏 NFO 不写签名）、`TestLocalRescanRetriesFailedMetadataWrite`（非法 premiered 触发保存失败，两次扫描均重试且签名为空）、`TestLocalRescanReimportsChangedPoster`（poster 变化重新导入）、`TestLocalRescanReimportsWhenMediaFileChanges`（媒体文件 size 变化不命中跳过）、`TestLocalRescanSkipsSidecarlessVideos`（无 sidecar 视频重扫不重复通知）、`TestRestoreKeepsJPEGSourceBytes`（缓存键等于源字节 sha256）。`go test ./internal/tasks/ ./internal/library/ ./internal/library/scan/ ./internal/image/ ./internal/app/ -count=1`、`go vet`、`gofmt -l` 全部通过；两轮只读 review 通过。
+  - 遗留风险：变更检测是 size+mtime 启发式——内容不变但 mtime 变化会多导一次（幂等）；内容变化但 size/mtime 被保留（如 `cp -p` / rsync `-t` 覆盖）则不会察觉，需等下次变化或缓存清理。`ScrapeStatusFailed` 的电影会记录签名但不应用 NFO，后续批量重刮成功后本地重扫也不会再用旧 NFO 覆盖，只有 sidecar 变化才重新触发。直拷保留源 JPEG 的 EXIF 方向/CMYK 等信息（刮削 poster 同样受影响），识别 EXIF 的客户端显示一致，缩略图仍按解码后的方向生成。
 
-- [ ] **BE-L-15｜中｜N+1 / 写放大** 离线任务同步时逐条查挂载，并无条件写 ObservedAt
-  - 位置：`internal/offline/sync.go:290-360`
+- [x] **BE-L-15｜中｜N+1 / 写放大** 离线任务同步时逐条查挂载，并无条件写 ObservedAt
+  - 位置：`internal/offline/sync.go:159-232`、`internal/offline/recovery.go:24-33`
   - 问题：每条记录调用一次 `currentMountFor`，而调用方已经持有 source；每个 30 秒周期，所有 running 任务都写一次 `ObservedAt=now`。
   - 建议：把 source 和 mount 作为参数传入；状态没变时不写库，或限频（例如超过 5 分钟才写一次）。
+  - 已处理（2026-12-02）：
+    - 挂载查询改为惰性：`updateTask` 只在远端任务完成、且确实需要排队 targeted scan 时才调用 `currentMountFor`，running/failed 记录的常规同步不再查询。未采用“轮询开始时把 mount 传参”的方案：`TestOfflineSyncRespectsSourceChangesDuringRemotePolling` 要求远程轮询中途切换/清空挂载后不得在旧挂载上排队扫描，完成时必须实时确认当前挂载。
+    - 写放大：状态与进度（status / progress / RemoteStatus / ProgressAt / Stalled / RetryAt / Failures / 错误文案）无变化，且持久化的 `ObservedAt` 距 now 小于新增的 `observationRefresh`（45s = `observationGap`/2）时跳过 UPDATE；达到刷新间隔只刷新观察时间。30 秒轮询下进度不变的任务最多每 60 秒写一次，状态变化仍立即落库。
+  - 测试：新增 `TestOfflineSyncThrottlesUnchangedObservationWrites`（窗口内未变化不重写 ObservedAt；到达 45 秒只刷新观察时间、`ProgressAt` 保持不变；进度变化与 Waiting→Running 状态变化均立即持久化）。`go test ./internal/offline/ -count=1`、`go build ./internal/...`、`go vet ./internal/offline/`、`gofmt -l internal/offline/` 全部通过；子代理只读 review 确认无漏写/漏通知、ObservedAt 陈旧上界小于 `observationGap`、惰性挂载保持换挂载语义，已按其建议补充测试断言与注释。
+  - 遗留风险：未按条目建议限频到 5 分钟——`recoverSource`/`markStalled` 依赖 `ObservedAt` 距 now ≤ `observationGap`（90s）判定观察新鲜，超过会阻断 stall 检测，因此刷新间隔取 45s；进度不变的任务仍至少每 45 秒写一次，无法完全零写；`ProgressUnknown` 的任务仍每轮写（既有语义：每轮重置 ProgressAt）。完成路径仍会查询一次挂载（数量与完成事件同级，且是语义必需）；该查询现在位于写事务内，当前连接池未限流且为 WAL、无阻塞，若将来限制为单连接需移回事务外。
 
-- [ ] **BE-L-16｜中｜全量加载** 离线活动页没有 limit
-  - 位置：`internal/offline/projection.go:184-231`、`:243-373`、`:375-381`
-  - 问题：`latestOfflineTasks` 不设上限，随后的 `library.Workflows` 又触发 N 次查询（见 BE-L-17）。
+- [x] **BE-L-16｜中｜全量加载** 离线活动页没有 limit
+  - 位置：`internal/offline/projection.go:71-134`、`:276-285`、`internal/api/offline.go:38-49`
+  - 问题：`latestOfflineTasks` 不设上限，随后的 `library.Workflows` 又触发 N 次查询（见 BE-L-17）。“离线活动页”实际是 `GET /api/offline/tasks` 接口，由全局任务通知组件轮询消费，并非独立页面。
   - 建议：分页或限定时间窗口；Workflows 改为批量查询。
+  - 已处理（2026-12-02）：
+    - 通知流有界：`activityFor` 分两次查询，所有 running 与等待文件位置的 done 任务不限量，其余终态记录按 hash 取最新后按 `updated_at DESC, id DESC` 取前 50（`activityHistoryLimit`）；合并后按 ID 降序并按 hash 只保留最新一条，避免同 hash 跨状态重复。窗口按最后变更时间而非提交 ID，慢下载刚完成时不会被新提交挤出通知流。
+    - 电影详情页不再复用通知流：新增 `ActivityForCode` 与 `GET /api/offline/tasks?code=...`，跨挂载返回该影片每个 hash 的最新记录，不受通知窗口限制；前端 `useMovieOfflineTasks` 改用独立 query（key `['offline','code',code]`），SSE 与添加/控制操作经 `offlineKeys.all` 前缀失效刷新。
+    - 乐观更新覆盖两个 query：`useAddOffline` 与 `useOfflineControl`（新增可选 `movieID` 参数）在 `onMutate` 快照并通过 `updateIfCurrent` 同时更新通知流与对应 code query，避免电影页按钮在刷新完成前回退为可再次提交；`magnets.tsx` 改用 `useTaskStreamConnected()`（无 Provider 时安全返回 false）决定是否轮询。
+    - 通知组件仍请求不带 code 的列表；接口字段不变。
+  - 测试：新增 `TestOfflineActivityForCodeIsIndependentOfHistoryLimit`（55 条同 code 终态 + 1 running：code 查询返回 56、通知流只返回 51）、`TestOfflineActivityLimitsFinishedHistory`（55 done + 旧 running + 旧 done-awaiting → 52）、`TestOfflineActivityWindowFollowsLastUpdate`（最低 ID 的 running 任务最后完成并更新 updated_at 后仍在 50 条窗口内）、`TestOfflineActivityKeepsNewestRecordPerHash`、`TestOfflineActivityLimitAppliesAfterGrouping`（300 条终态/50 个 hash 返回 50，验证 limit 作用于分组后）。`go test ./internal/offline/ ./internal/library/ ./internal/api/ ./internal/app/ ./internal/tasks/ -count=1`、`go build ./internal/...`、`go vet ./internal/offline/ ./internal/api/`、`gofmt -l`、`npm run typecheck`、`npm run lint`、`npm test`（194 tests）全部通过；子代理只读 review 发现“同 hash 跨状态重复返回”“done-awaiting 可能被截断”“code query 缺乐观更新”“完成窗口按提交 ID 可能丢通知”，均已修复并补测试。
+  - 遗留风险：通知流只保留最近变更的 50 条终态，更早任务的 toast 会 dismiss 且不再通知（历史可通过电影页 code 查询看到）；failed 等待重试、done 但扫描仍 queued/running 的长尾任务若持续无变更且超出窗口会从通知流消失（后台流程不受影响）；`latestOfflineTasks` 的按 hash 去重子查询仍扫描该挂载全部历史行（返回量受限，扫描量未变）；code 查询不设上限，单影片不同 hash 的历史数量理论上无界（实际远小于全库历史）。
 
-- [ ] **BE-L-17｜中｜N+1** `metadataGroups` 对每个父任务单独查询 ReusedTasks
-  - 位置：`internal/library/workflow.go:29-71`、`:159-172`
+- [x] **BE-L-17｜中｜N+1** `metadataGroups` 对每个父任务单独查询 ReusedTasks
+  - 位置：`internal/library/workflow.go:149-278`
   - 建议：收集所有 id 后用一次 `IDIn(...)` 查询，在内存中分组。
+  - 已处理（2026-12-02）：
+    - 先在 Go 中汇总并去重所有父任务 `ReusedTasks` 的引用（同一父任务内重复引用只计一次），`loadReusedTaskEntries` 用一次 SQL 加载全部被引用的 scrape 任务（id/status/error/updated_at/retry_at，`metadata_ready` 在 SQLite 内提取；ID 数组经 `json_each(?)` 展开，规避绑定参数上限）。
+    - `groupReusedTasks` 在内存中按 parent/type/status 复现原窗口函数分组：count、retrying（queued 且 retry_at 非空）、metadata_ready 取或、Error/UpdatedAt 取最新（平局 id 最大）；同一子任务被多个父任务引用时分别计入。
+  - 测试：现有 `TestReusedTasksContributeProgressAndCanBeRetried`（复用任务进度与重试）、`TestLargeSharedWorkflowAvoidsSQLiteParameterLimit`（40,000 个重复引用，验证去重与参数上限）通过；`go test ./internal/library/ -count=1`、`go build ./internal/...`、`go vet`、`gofmt` 全部通过。
+  - 遗留风险：一次查询会把所有被引用子任务的轻量列加载到内存（不解码完整 payload），父任务/引用数极大时内存占用随引用总量增长；分组结果顺序不再由 SQL 决定，但调用方按 parent 桶累加，不受影响。
 
-- [ ] **BE-L-18｜中｜重复往返** 网盘的每次 List/Info 都至少查 2 次 DB
-  - 位置：`internal/drive/account_session.go:239-260`
+- [x] **BE-L-18｜中｜重复往返** 网盘的每次 List/Info 都至少查 2 次 DB
+  - 位置：`internal/drive/account_session.go:31-41`、`:129-151`、`internal/drive/accounts.go:146-167`、`internal/drive/session.go:40-70`
   - 问题：`accountRecord` → 请求 → `checkSource→Mount`，扫描大目录时开销会被放大。
   - 建议：在扫描会话内缓存账号和挂载快照，只在 commit 时校验一次版本。
+  - 已处理（2026-12-02）：
+    - `checkSource` 不再调用 `Mount`（即不再执行第二次 `accountRecord`），只比较内存中的授权版本；挂载变更的唯一写路径 `saveAccountMount` 与 `removeAccount` 都会 bump 该版本。`List`/`Info`/`Read`/`PlayURL`/`DownloadURL` 每次从 2 次 PanAccount 查询降为 1 次，`WithSource`（commit 前校验）从 1 次降为 0 次，`AddOffline`/`RemoveOffline` 同样少一次。
+    - 消除“版本与快照错配”窗口：`saveAccountMount` 改为 DB 写入成功后 bump（写入失败或账号不存在时不失效旧会话）；`OpenSource` 先读授权版本、再读账号行快照。若挂载正在变化，会话创建要么读到新目录被校验拒绝，要么随后被版本提升失效，不会把新版本和旧目录配在一起。
+    - 挂载快照仍由会话的 `s.source` 持有；请求开始时的 `accountRecord` 继续承担 token 读取与目录初检。未缓存 token：保留这次查询以避免会话缓存与后台刷新/重新授权产生陈旧 token、并发写和额外的 401 重试，同时它仍是挂载的 DB 兜底。
+  - 测试：新增 `TestReadUsesSingleAccountQuery`（用 ent 拦截器断言 `sess.Info` 只触发 1 次 PanAccount 查询）、`TestCommitRejectsChangedMount`（清空挂载后 `WithSource` 返回 `ErrSourceChanged`，锁定 commit 校验不依赖 DB 查询）；现有 `TestReadRejectsMountChangedDuringRequest`（请求过程中清空挂载）、`TestOpenSourceRejectsChangedMount`（打开后清空挂载）继续通过。`go test ./internal/drive/ ./internal/offline/ ./internal/library/ ./internal/library/scan/ ./internal/playback/ ./internal/strm/ ./internal/api/ ./internal/app/ -count=1`、`go build ./internal/...`、`go vet ./internal/drive/`、`gofmt` 全部通过；子代理只读 review 确认读取路径无漏检。
+  - 遗留风险：授权版本是进程内状态，默认单实例直连 SQLite；若其他进程绕过 Drive 直接修改 `pan_accounts.directory_id`，读取不会察觉，直到该账号下一次经本进程变更挂载或账号。DB 写入失败时不再 bump，旧会话继续有效（挂载实际未变，语义正确）。`saveAccountMount` 写完到 bump 之间、`removeAccount` 删除到 bump 之间各存在一个微秒级窗口，旧会话的 `AddOffline`/`Commit` 可能在此期间通过（读取路径会读账号行并拒绝）；彻底消除需要把写入与版本失效原子化，未在本轮引入额外锁。
 
-- [ ] **BE-L-19｜中｜重复往返** HLS 每个分片请求都要 `OpenSource` 查一次 DB
-  - 位置：`internal/playback/session.go:468-483`
+- [x] **BE-L-19｜中｜重复往返** HLS 每个分片请求都要 `OpenSource` 查一次 DB
+  - 位置：`internal/playback/session.go:27-48`、`:100-112`、`internal/playback/proxy.go:27-49`、`internal/drive/drive.go:189-213`
   - 建议：会话创建时解析 source 并缓存在 session 上（session 本身有 TTL）。
+  - 已处理（2026-12-02）：
+    - `playSession` 创建时缓存 `authVersion`（来自创建播放源时已打开的 drive.Session）；播放列表/分片请求的 `resource` 不再调用 `OpenSource`，只比较 `Drive.AuthorizationVersion` 的内存值。挂载或账号变更时仍释放会话并返回“登录账号或媒体目录已变更，请重新播放”，行为语义不变。
+    - 会话的 `source` 已含解析后的 provider；proxy 改用新增的 `Drive.OpenMediaByProvider` 直接选择客户端，不再经 `OpenMediaFor` 按 accountID 查账号行。HLS 分片路径上的 PanAccount 查询从每请求 2 次降为 0 次（会话创建时的一次 `OpenSource` 保留）。
+    - `OpenMediaFor` 保留（BE-L-36 建议使用）并复用 `OpenMediaByProvider`；`accountAuthVersion` 导出为 `AuthorizationVersion` 供 playback 比较。
+  - 测试：新增 `TestResourceUsesSessionAuthorizationVersion`（数据库/客户端为 nil 的 Drive + 版本一致的会话可通过，锁定 `resource` 不再访问 `OpenSource`）与 `TestResourceRejectsChangedAuthorizationVersion`（版本不一致返回 NotFound 并释放会话）；更新 `createSession`/`resource` 的调用与测试。`go test ./internal/drive/ ./internal/playback/ ./internal/strm/ ./internal/api/ ./internal/app/ -count=1`、`go build ./internal/...`、`go vet ./internal/drive/ ./internal/playback/`、`gofmt` 全部通过；子代理只读 review 未发现高/中风险。
+  - 遗留风险：播放会话在 TTL 内使用创建时的 provider 与授权版本快照。版本比较比旧的“目录 ID + token 是否为空”更严格：挂载/账号变更、重新登录（登录会 bump 授权版本）都会立即打断正在播放的会话并提示重新播放，即使目录实际未变（幂等重挂载/重新登录属误杀，重试即可恢复）；token 自动刷新不 bump，不影响播放。极窄的 Close 与分片并发窗口不再检查 `closedState`，最坏向已关闭的 client 发一次请求。授权版本是进程内状态，与 BE-L-18 相同的单实例假设。
 
-- [ ] **BE-L-20｜中｜重复查询** 同一个详情请求加载了两次挂载
-  - 位置：`internal/library/library.go:531-532`、`:785-786`、`internal/library/detail.go:331`、`:356`
+- [x] **BE-L-20｜中｜重复查询** 同一个详情请求加载了两次挂载
+  - 位置：`internal/library/detail.go:24-105`、`internal/library/library.go:415-440`、`internal/drive/accounts.go:117-150`
   - 建议：每个请求只算一次 scope 并往下传；挂载列表按 drive 的 revision 做进程内缓存。
+  - 已处理（2026-12-02）：
+    - `Movie` 详情请求先加载一次合并后的 sources，用 `detailRecordInScope` 复用 `fileScope(sources)` 查询影片；随后的 source badge/flags 直接复用同一份 sources，不再第二次调用 `mountList`/`mergeSources`。`Preview` 仍走 `detailRecord`（内部只算一次 scope）。
+    - 挂载缓存下沉到 `Drive.Mounts`：按内部挂载版本缓存查询结果，缓存命中返回副本；`saveAccountMount` 写库成功与 `removeAccount` 删除成功后递增版本。生产装配下 `Options.Sources`（`source.LibrarySources`）内部还会再调用一次 `Drive.Mounts`，下沉后命中同一缓存——详情请求的挂载 DB 查询从冷启动 2 次/热缓存 1 次降为冷启动 1 次/热缓存 0 次，其他列表请求同样受益。`mergeSources` 每次仍执行以合并可能变化的配置来源。
+    - 未做单飞：并发首次请求可能各自查询一次，结果一致；查询期间版本变化时本次仍返回查询到的快照，下次重新加载，与无缓存时的语义一致。
+  - 测试：新增 `TestMountsCacheFollowsMountVersion`（Drive：连续两次 `Mounts` 只查 1 次 PanAccount；换挂载、断开账号后版本递增并重新查询）、`TestMovieComputesScopeOnce`（模拟生产 `Sources` 回调也读挂载，详情请求只解析一次 sources）。`go test ./internal/... -count=1`、`go build ./internal/...`、`go vet ./internal/drive/ ./internal/library/`、`gofmt` 全部通过；子代理只读 review 发现“生产 Sources 回调仍会二次查询挂载”，已通过缓存下沉修复。
+  - 遗留风险：挂载版本是进程内状态，与 BE-L-18 相同的单实例假设；其他进程绕过 Drive 直接修改 `pan_accounts` 不会使缓存失效。写入成功到版本递增之间的微秒窗口内缓存可能短暂返回旧挂载。缓存没有主动清除入口，挂载变更前一直持有最近一次挂载快照（数据量很小）。
 
-- [ ] **BE-L-21｜中｜重复解析** 同一页的 file 行查了两次
-  - 位置：`internal/library/scan/walker.go:310-319`、`internal/library/scan/persist.go:37-42`
+- [x] **BE-L-21｜中｜重复解析** 同一页的 file 行查了两次
+  - 位置：`internal/library/scan/walker.go:398-403`（`indexDirectory` 的 `applyKnownCodes`）、`internal/library/scan/persist.go:37-45`（`processPageTx` 的 previous 查询）
   - 建议：把第一次查到的结果随 page 传给 persist。
+  - 已评估（2026-12-02）：**不实施**。两次查询之间隔着 `ResolveNFOCodes`，它会读取 sidecar NFO；读取期间可能发生并发身份确认（测试中的 `readMetadata` 会把影片从 Failed 改为 Done）。persist 的 `directoryPartConflict` 与 unchanged 判断必须读取自己事务内的最新 file/movie 行，复用 `applyKnownCodes` 在 NFO 解析前加载的快照会漏检并发确认。该查询本身也不是 persist 所需数据的超集：`preserveUnchanged` 为真时只取 `HasMovie` 行（为假时只取手工码行），且字段缺少 unchanged 判断所需的 `ParentID/PickCode/UploadTime/RootID/Path`。实际尝试（`applyKnownCodes` 返回 map，`savePage`/`processPageTx` 增加 `previousFiles` 参数）后，`TestScanRetriesWholePartGroupWhenAnIdentityIsConfirmedConcurrently` 立即失败（`expected an identity retry, got <nil>`），说明复用会把已确认身份的分段错误并入目录级影片。只对 `video.DirectoryCode != ""` 的行重读也不可取：unchanged 判断同样使用该快照，其余行仍可能覆盖并发更新。
+  - 未改动代码。若后续要减少这次查询，需要把 `applyKnownCodes`/`ResolveNFOCodes` 一并重构进页级事务，并重新设计目录级 shared/firstCode 判定，属于较大改动，不在本轮范围。
+  - 测试：回退后 `go test ./internal/library/scan/ ./internal/library/ -count=1`（含上述并发重试测试）与 `go test ./internal/... -count=1` 全量通过。
+  - 遗留风险：存在 sidecar 的目录每页保留两次 file 读取（目录级一次 + 每页事务内一次）；这是当前并发安全语义的边界，查询按 `file_id` IN 索引，单页最多 100 行，开销可控。
 
-- [ ] **BE-L-22｜低｜全量加载** `rescrapeMounts` 取回全部 file 行后在 Go 里去重
-  - 位置：`internal/library/movie_actions.go:216-237`
+- [x] **BE-L-22｜低｜全量加载** `rescrapeMounts` 取回全部 file 行后在 Go 里去重
+  - 位置：`internal/library/movie_actions.go:233-257`
   - 建议：改用 `.Unique(true).Select(file.FieldAccountID).Strings(ctx)`（或 `GroupBy`）。
+  - 已处理（2026-12-02）：
+    - `rescrapeMounts` 改为 `Unique(true).Select(file.FieldAccountID).Strings(ctx)`，由 SQLite 的 `SELECT DISTINCT file.account_id` 直接返回去重后的账号列表，不再把所有失败影片的 file 行加载到内存；删除 Go 内的 `mounts[...]` 去重判断。
+    - 过滤条件不变（排除本地账号 + `HasMovieWith(Failed)` 的 EXISTS 子查询）；每个账号仍只调用一次 `Drive.Mount`，无挂载账号继续被跳过。
+  - 测试：现有 `TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending`（同一 115 账号的两个失败影片共享 mount 与批量工作流）及全部 rescrape 测试通过；`go test ./internal/library/ -count=1`、`go test ./internal/... -count=1` 全量通过；`gofmt` 无差异。
+  - 遗留风险：DISTINCT 作用于过滤后的账号列，与原 Go 去重语义一致；若未来为该查询加入 `Order`，所选列受 DISTINCT 约束（当前不需要排序）。
 
-- [ ] **BE-L-23｜低｜重复计算** 历史记录读取整列 metadata 来计算评分
-  - 位置：`internal/playback/history.go:156-201`
-  - 问题：`movie.rating10` 列已经由 schema hook 派生（`internal/ent/schema/movie.go:142-181`）。
+- [x] **BE-L-23｜低｜重复计算** 历史记录读取整列 metadata 来计算评分
+  - 位置：`internal/playback/history.go:157`、`:200`
+  - 问题：`movie.rating10` 列已经由 schema hook 派生（`internal/ent/schema/movie.go:109-133`）。
   - 建议：直接 Select `rating10`。
+  - 已处理（2026-12-02）：
+    - `History` 的 movie 查询改为 `Select(... movie.FieldRating10)`，不再读取 `rating` 与整列 `metadata`；列表项直接使用 `item.Rating10`，删除 `NormalizeRating10(ValueOrZero(item.Rating), doc.RatingMax)` 的重复计算。
+    - 评分来源与影片库列表 `movieItem`（`internal/library/library.go:613`）一致，避免同一影片在两个页面显示不同评分。
+  - 测试：`TestWatchHistorySaveResumeAndClear` 增加评分断言（影片 `SetRating(4.5)`，hook 派生 `rating10=9`，History 返回 9，锁定查询确实读取派生列而不是遗漏 Select 后取零值）；`go test ./internal/playback/ -count=1`、`go test ./internal/... -count=1` 全量通过；`gofmt` 无差异。
+  - 遗留风险：`rating10` 是 2026-11-20（45eca33）引入的派生列，没有历史数据回填；升级前已存在且此后未再写入 rating/metadata 的影片，rating10 保持默认 0。影片库列表自该提交起已使用 rating10，历史页现在与其一致（均可能显示 0），重新刮削/更新后恢复。hook 在仅更新 rating 而不带 metadata 时按 5 分制归一化，可能与旧历史页用 `metadata.rating_max` 重算的结果不同，现在统一为列表所用的规范值。
 
-- [ ] **BE-L-24｜低｜全量加载** 每次预览图请求都加载完整的 movie 行
-  - 位置：`internal/library/detail.go:343-353`
+- [x] **BE-L-24｜低｜全量加载** 每次预览图请求都加载完整的 movie 行
+  - 位置：`internal/library/detail.go:105-113`、`:117-137`
   - 建议：只 Select 需要的列。
+  - 已处理（2026-12-02）：
+    - `Preview` 改为调用 `detailRecord(ctx, id, movie.FieldMetadata)`；`detailRecord`/`detailRecordInScope` 增加可选 `fields ...string`，传入字段时使用 `Select(fields...).Only(ctx)`。预览图请求只读取 `metadata` 一列，仍保留 `HasFilesWith(scope)` 的媒体库范围校验与 404 映射。
+    - 影片详情等其他调用不传字段，继续加载完整行，行为不变。
+  - 测试：现有 `TestSavedDetailNeedsNoJavDBAndKeepsSourceIdentities`（预览图候选、index 越界 404、移出 scope 后 404）与 `TestDetailSourceRequiresMountedAccount` 通过；`go test ./internal/library/ -count=1`、`go test ./internal/... -count=1` 全量通过；`gofmt` 无差异。
+  - 遗留风险：预览图请求仍需先执行一次挂载/scope 计算（权限校验必需），本次只减少读取列、不减少 SQL 次数；`metadata` 是 JSON 列，仍是该请求的主要数据量。
 
-- [ ] **BE-L-25｜低｜全量加载** `retainedArtwork` 加载全部影片和所有未完成任务
-  - 位置：`internal/maintenance/service.go:287-326`
+- [x] **BE-L-25｜低｜全量加载** `retainedArtwork` 加载全部影片和所有未完成任务
+  - 位置：`internal/maintenance/service.go:341-406`
   - 问题：与 BE-L-04 叠加后会越来越慢。
   - 建议：只 Select 图片相关列，分批迭代。
+  - 已处理（2026-12-02）：
+    - 未完成 scrape 任务与影片两段查询都改为按主键 keyset 分页（`artworkReferenceBatchSize = 500`，`id > lastID ORDER BY id LIMIT 500`），逐批并入同一个 retained 集合；峰值内存从“全部行 + 集合”降为“单批行 + 集合”。列投影保持原样：任务只取 payload 中 poster/fanart/thumbnail 三个 JSON 字段，影片只取 ID 与封面三列。
+    - 任务分页仍全部先于影片分页执行，保持原有“先读任务、后读影片”的交接顺序；任务完成先写影片引用再置 done，因此分页不改变原有防漏检语义。
+  - 测试：新增 `TestDataCleanupReadsArtworkReferencesInBatches`（填充 500 条影片/任务，让带图片引用的最后一条落在第 501 行，断言两段查询的后续分页引用在 `ClearCache` 后都保留）；现有 `TestDataCleanupPreservesAllLibraryAndUnfinishedTaskReferences`、`TestDataCleanupRetainsArtworkWhenCoverFinishesBetweenReferenceQueries` 等通过。`go test ./internal/maintenance/ -count=1`、`go test ./internal/... -count=1` 全量通过，`go build ./internal/...`、`go vet ./internal/maintenance/`、`gofmt` 通过。
+  - 遗留风险：retained 集合本身仍随影片总数线性增长（`Prune`/`Stats` 需要完整集合判断缓存文件是否仍被引用），分页只降低峰值行切片与单次结果集大小；两段查询之间没有事务级快照，仍依赖 artwork 锁与“先任务后影片”的读取顺序保证不误删。
 
 - [ ] **BE-L-26｜低｜N+1** 两处在循环中执行 `.Exist`
   - 位置：`internal/library/scan/reconcile.go:325-353`、`internal/library/scan/local.go:278`

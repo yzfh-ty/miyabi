@@ -250,6 +250,7 @@ func accountWithTokenError(ctx context.Context, sess *accountSession, fn func(st
 }
 
 func (d *Drive) organizeSession(ctx context.Context, source domain.LibrarySource, targetID string) (*accountSession, organizeClient, error) {
+	authVersion := d.AuthorizationVersion(source.AccountID)
 	sess, err := d.accountSessionFor(ctx, source.AccountID)
 	if err != nil {
 		return nil, nil, err
@@ -261,7 +262,7 @@ func (d *Drive) organizeSession(ctx context.Context, source domain.LibrarySource
 		sess.source.OfflineDirectory().ID != source.OfflineDirectory().ID {
 		return nil, nil, ErrSourceChanged
 	}
-	sess.authVersion = d.accountAuthVersion(source.AccountID)
+	sess.authVersion = authVersion
 	sess.credVersion = d.accountCredVersion(source.AccountID)
 	client, ok := sess.client.(organizeClient)
 	if !ok {
@@ -324,7 +325,7 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 			plan = append(plan, download.OrganizeFile{ID: video.ID, Name: video.Name})
 		}
 		plan = append(plan, planOrganizeSubtitles(videos, named, subtitles, info.IsDirectory && len(videos) == 1)...)
-		if err := sess.checkSource(ctx); err != nil {
+		if err := sess.checkSource(); err != nil {
 			return nil, err
 		}
 		return plan, nil
@@ -374,7 +375,7 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 			return errors.Is(err, ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) || ctx.Err() != nil
 		}
 		for _, selected := range plan {
-			if err := sess.checkSource(ctx); err != nil {
+			if err := sess.checkSource(); err != nil {
 				return nil, err
 			}
 			info, err := client.Info(ctx, token, selected.ID)
@@ -553,7 +554,7 @@ func (d *Drive) CleanupStagingContainer(ctx context.Context, source domain.Libra
 				return nil
 			}
 		}
-		if err := sess.checkSource(ctx); err != nil {
+		if err := sess.checkSource(); err != nil {
 			return err
 		}
 		currentMount, ok, err := d.Mount(ctx, source.AccountID)
