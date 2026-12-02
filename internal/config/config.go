@@ -16,14 +16,15 @@ import (
 )
 
 type Config struct {
-	Listen         string
-	DataDir        string
-	EmbyDir        string
-	PublicURL      string
-	STRMToken      string
-	LogLevel       slog.Level
-	AccessPassword string
-	TrustedProxies []string
+	Listen          string
+	EmbyProxyListen string
+	DataDir         string
+	EmbyDir         string
+	PublicURL       string
+	STRMToken       string
+	LogLevel        slog.Level
+	AccessPassword  string
+	TrustedProxies  []string
 }
 
 func Load() (Config, error) {
@@ -59,14 +60,15 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		Listen:         listen,
-		DataDir:        dataDir,
-		EmbyDir:        embyDir,
-		PublicURL:      publicURL,
-		STRMToken:      strmToken,
-		LogLevel:       logLevel,
-		AccessPassword: accessPassword,
-		TrustedProxies: trustedProxies,
+		Listen:          listen,
+		EmbyProxyListen: strings.TrimSpace(os.Getenv("MIYABI_EMBY_PROXY_LISTEN")),
+		DataDir:         dataDir,
+		EmbyDir:         embyDir,
+		PublicURL:       publicURL,
+		STRMToken:       strmToken,
+		LogLevel:        logLevel,
+		AccessPassword:  accessPassword,
+		TrustedProxies:  trustedProxies,
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
@@ -133,6 +135,14 @@ func (cfg *Config) validate() error {
 	}
 	if cfg.DataDir == "" {
 		return errors.New("MIYABI_DATA_DIR must not be empty")
+	}
+	if cfg.EmbyProxyListen != "" {
+		if _, _, err := net.SplitHostPort(cfg.EmbyProxyListen); err != nil {
+			return fmt.Errorf("MIYABI_EMBY_PROXY_LISTEN %q is invalid: %w", cfg.EmbyProxyListen, err)
+		}
+		if cfg.EmbyProxyListen == cfg.Listen {
+			return errors.New("MIYABI_EMBY_PROXY_LISTEN must differ from MIYABI_LISTEN")
+		}
 	}
 	for _, proxy := range cfg.TrustedProxies {
 		if err := validateTrustedProxy(proxy); err != nil {

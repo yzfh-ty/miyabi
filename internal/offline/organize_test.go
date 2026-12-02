@@ -828,3 +828,28 @@ func TestPeriodicStagingCleanupRetriesFailedContainerDeletion(t *testing.T) {
 		t.Fatalf("expected checkpoint cleared after cleanup retry, got found=%t err=%v", found, err)
 	}
 }
+
+func TestOrganizedDownloadEnqueuesScrapeWhenCloudSourceScrapeEnabled(t *testing.T) {
+	s, client, _, _ := cloudOfflineFixture(t)
+	s.database.StorageSource.Create().SetID("cloud-100").SetKind("115").SetName("115 All-in-one").SetEnabled(true).
+		SetConfig(map[string]string{"account_id": "100", "scrape_enabled": "true"}).ExecX(t.Context())
+	baseline := s.database.Task.Query().CountX(t.Context())
+
+	item, err := s.AddForAccount(t.Context(), "100", "ABP-001", offlineHashA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{{Hash: offlineHashA, Status: pan.OfflineStatusDone, FileID: "30", Progress: 100}}}, nil
+	}
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	record := s.database.OfflineDownload.GetX(t.Context(), item.TaskID)
+	if !record.Recovery.Organized || !record.Recovery.StagingCleaned {
+		t.Fatalf("expected organized & cleaned: %+v", record.Recovery)
+	}
+	if got := s.database.Task.Query().CountX(t.Context()) - baseline; got != 1 {
+		t.Fatalf("expected 1 auto-enqueued scrape task when 115 scrape_enabled=true, got %d", got)
+	}
+}

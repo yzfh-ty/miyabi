@@ -20,6 +20,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/emby"
+	"github.com/ppxb/miyabi/internal/embyproxy"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/freejavbt"
 	"github.com/ppxb/miyabi/internal/gfriends"
@@ -61,9 +62,10 @@ type App struct {
 	localSchedule *library.LocalScanScheduler
 	cfg           *config.Config
 	logger        *slog.Logger
-	store         *database.Store
-	server        *http.Server
-	pools         []*tasks.Pool
+	store           *database.Store
+	server          *http.Server
+	embyProxyServer *http.Server
+	pools           []*tasks.Pool
 	offline       *offline.Service
 	monitors      *monitor.Service
 	driveSvc      *drive.Drive
@@ -249,6 +251,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	taskRegistry.Register(tasks.NewHandler(tasks.KindScrape, scrapeSvc.Scrape, scrapeSvc.Finished).WithRetry(domain.RetryDelay))
 
 	pools := newTaskPools(taskSvc, logger)
+	strmRelay := strm.New(store.Client, driveSvc)
 
 	router := api.NewRouter(api.Dependencies{
 		Logger:         logger,
@@ -260,7 +263,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		Monitor:        monitorSvc,
 		Library:        libSvc,
 		Play:           playSvc,
-		STRM:           strm.New(store.Client, driveSvc),
+		STRM:           strmRelay,
 		Tasks:          &taskViews{Service: taskSvc, database: store.Client, library: libSvc},
 		Artwork:        scrapeSvc,
 		Images:         images,
@@ -284,14 +287,31 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	var embyProxyServer *http.Server
+	if cfg.EmbyProxyListen != "" {
+		proxyHandler := embyproxy.New(embyproxy.Options{
+			Config:     embySvc.Config,
+			LocalRoots: sourceSvc.LocalRoots,
+			Relay:      strmRelay,
+			Logger:     logger,
+		})
+		embyProxyServer = &http.Server{
+			Addr:              cfg.EmbyProxyListen,
+			Handler:           proxyHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+	}
+
 	return &App{
-		subtitles:     subtitleSvc,
-		localSchedule: localSchedule,
-		cfg:           cfg,
-		logger:        logger,
-		store:         store,
-		server:        server,
-		pools:         pools,
+		subtitles:       subtitleSvc,
+		localSchedule:   localSchedule,
+		cfg:             cfg,
+		logger:          logger,
+		store:           store,
+		server:          server,
+		embyProxyServer: embyProxyServer,
+		pools:           pools,
 		offline:       offlineSvc,
 		monitors:      monitorSvc,
 		driveSvc:      driveSvc,
@@ -377,11 +397,18 @@ func (a *App) Run(ctx context.Context) error {
 		})
 	})
 
-	serverError := make(chan error, 1)
+	serverError := make(chan error, 2)
 	go func() {
 		a.logger.Info("HTTP server started", "address", a.cfg.Listen)
 		serverError <- a.server.ListenAndServe()
 	}()
+	if a.embyProxyServer != nil {
+		a.embyProxyServer.BaseContext = func(net.Listener) context.Context { return ctx }
+		go func() {
+			a.logger.Info("Emby 302 reverse proxy started", "address", a.cfg.EmbyProxyListen)
+			serverError <- a.embyProxyServer.ListenAndServe()
+		}()
+	}
 
 	var runError error
 	select {
@@ -401,6 +428,11 @@ func (a *App) Run(ctx context.Context) error {
 	defer stop()
 	if err := a.server.Shutdown(shutdownContext); err != nil {
 		runError = errors.Join(runError, fmt.Errorf("shutdown HTTP server: %w", err))
+	}
+	if a.embyProxyServer != nil {
+		if err := a.embyProxyServer.Shutdown(shutdownContext); err != nil {
+			runError = errors.Join(runError, fmt.Errorf("shutdown Emby proxy server: %w", err))
+		}
 	}
 	workers.Wait()
 	a.logger.Info("HTTP server stopped")

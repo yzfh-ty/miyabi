@@ -18,7 +18,9 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/export"
+	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/source"
 )
 
 // stagingCheckpoint persists the per-code move plans before any cloud change so
@@ -428,21 +430,34 @@ func (s *Service) hasActiveDownloads(ctx context.Context, source domain.LibraryS
 }
 
 // indexStagingFiles creates movie and file rows for the organized videos in one
-// transaction per source. It mirrors the download-completion indexing path but
-// has no OfflineDownload record to attach, so it writes files directly.
-func (s *Service) indexStagingFiles(ctx context.Context, source domain.LibrarySource, organized map[string][]pan.File) error {
-	sess, err := s.drive.OpenSource(ctx, source)
+// transaction per source. When scraping is enabled for this cloud source, pending
+// movies are also enqueued for immediate metadata scraping and .strm export.
+func (s *Service) indexStagingFiles(ctx context.Context, libSource domain.LibrarySource, organized map[string][]pan.File) error {
+	sess, err := s.drive.OpenSource(ctx, libSource)
 	if err != nil {
 		return err
 	}
-	return sess.Commit(ctx, func(tx *ent.Tx) error {
+	queued := 0
+	err = sess.Commit(ctx, func(tx *ent.Tx) error {
+		movies := make([]*ent.Movie, 0, len(organized))
 		for code, videos := range organized {
-			if _, err := upsertOrganizedVideos(ctx, tx, source, code, videos); err != nil {
+			film, _, err := upsertOrganizedVideos(ctx, tx, libSource, code, videos)
+			if err != nil {
 				return err
 			}
+			movies = append(movies, film)
 		}
+		n, err := enqueueOrganizedScrapes(ctx, tx, libSource, movies)
+		if err != nil {
+			return err
+		}
+		queued = n
 		return nil
 	})
+	if err == nil && queued > 0 && s.tasks != nil {
+		s.tasks.WakePool()
+	}
+	return err
 }
 
 func (s *Service) organizeFailure(ctx context.Context, record *ent.OfflineDownload, cause error) error {
@@ -456,36 +471,75 @@ func (s *Service) organizeFailure(ctx context.Context, record *ent.OfflineDownlo
 }
 
 // indexOrganizedFiles publishes the cloud files and admission state in the same
-// transaction as completion. It creates no scan, scrape, subtitle, or export job.
-func (s *Service) indexOrganizedFiles(ctx context.Context, tx *ent.Tx, record *ent.OfflineDownload, source domain.LibrarySource, videos []pan.File) error {
-	fileIDs, err := upsertOrganizedVideos(ctx, tx, source, record.Code, videos)
+// transaction as completion. When the cloud source explicitly enables scraping,
+// a pending movie is enqueued for metadata scrape and .strm export.
+func (s *Service) indexOrganizedFiles(ctx context.Context, tx *ent.Tx, record *ent.OfflineDownload, libSource domain.LibrarySource, videos []pan.File) (int, error) {
+	film, fileIDs, err := upsertOrganizedVideos(ctx, tx, libSource, record.Code, videos)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	record.FileIds = fileIDs
-	return nil
+	return enqueueOrganizedScrapes(ctx, tx, libSource, []*ent.Movie{film})
 }
 
-func upsertOrganizedVideos(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, code string, videos []pan.File) ([]string, error) {
+func enqueueOrganizedScrapes(ctx context.Context, tx *ent.Tx, libSource domain.LibrarySource, movies []*ent.Movie) (int, error) {
+	if len(movies) == 0 {
+		return 0, nil
+	}
+	organizedSource := libSource
+	organizedSource.DownloadDirectory = nil
+	allowed, err := source.CanScrape(ctx, tx.Client(), organizedSource)
+	if err != nil || !allowed {
+		return 0, err
+	}
+	jobs := make([]scan.ScrapeJob, 0, len(movies))
+	for _, film := range movies {
+		if film == nil || film.ScrapeStatus != movie.ScrapeStatusPending {
+			continue
+		}
+		jobs = append(jobs, scan.ScrapeJob{
+			MovieID:    film.ID,
+			Code:       film.Code,
+			ManualCode: film.ManualCode,
+			Source:     organizedSource,
+		})
+	}
+	if len(jobs) == 0 {
+		return 0, nil
+	}
+	plan, err := scan.PlanScrapes(ctx, tx, jobs, scan.ScanScrapePolicy)
+	if err != nil {
+		return 0, err
+	}
+	if len(plan.Create) == 0 {
+		return 0, nil
+	}
+	if err := scan.CreateScrapeTasks(ctx, tx, plan.Create); err != nil {
+		return 0, err
+	}
+	return len(plan.Create), nil
+}
+
+func upsertOrganizedVideos(ctx context.Context, tx *ent.Tx, libSource domain.LibrarySource, code string, videos []pan.File) (*ent.Movie, []string, error) {
 	normalized := codeid.Normalize(code)
 	film, err := tx.Movie.Query().Where(movie.CodeEQ(normalized)).Only(ctx)
 	if ent.IsNotFound(err) {
 		film, err = tx.Movie.Create().SetCode(normalized).Save(ctx)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	directory := path.Join(source.Directory.Path, filepath.ToSlash(export.EmbyMovieDir("", normalized)))
+	directory := path.Join(libSource.Directory.Path, filepath.ToSlash(export.EmbyMovieDir("", normalized)))
 	fileIDs := make([]string, len(videos))
 	for i, video := range videos {
 		fileIDs[i] = video.ID
 		if err := tx.File.Create().SetFileID(video.ID).SetName(video.Name).SetSize(video.Size).
 			SetParentID(video.ParentID).SetPickCode(video.PickCode).SetSha1(video.SHA1).
-			SetUploadTime(video.UploadTime).SetAccountID(source.AccountID).SetRootID(source.Directory.ID).
+			SetUploadTime(video.UploadTime).SetAccountID(libSource.AccountID).SetRootID(libSource.Directory.ID).
 			SetPath(path.Join(directory, video.Name)).SetMovieID(film.ID).
 			OnConflictColumns(file.FieldFileID).UpdateNewValues().UpdateMovieID().Exec(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return fileIDs, nil
+	return film, fileIDs, nil
 }

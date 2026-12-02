@@ -247,6 +247,7 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		record.Recovery.Organized = true
 	}
 	notify := false
+	scrapesQueued := 0
 	err = sess.CommitAccount(ctx, func(tx *ent.Tx) error {
 		current, err := tx.OfflineDownload.Get(ctx, record.ID)
 		if err != nil {
@@ -273,9 +274,11 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 			var scanSource *domain.LibrarySource
 			if record.Recovery != nil && record.Recovery.Organized {
 				current.Recovery = record.Recovery
-				if err := service.indexOrganizedFiles(ctx, tx, current, sess.Source(), organizedFiles); err != nil {
+				n, err := service.indexOrganizedFiles(ctx, tx, current, sess.Source(), organizedFiles)
+				if err != nil {
 					return err
 				}
+				scrapesQueued = n
 			} else {
 				// Resolved lazily for completions instead of once per synced
 				// record: the directory may have been replaced since the poll
@@ -331,6 +334,9 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		if len(organizedFiles) > 0 {
 			service.tasks.NotifyLibraryChanged()
 		}
+	}
+	if scrapesQueued > 0 {
+		service.tasks.WakePool()
 	}
 	if record.Recovery != nil && record.Recovery.Organized && remote.FileID != "" {
 		if cleanupErr := service.drive.CleanupOrganizedTask(ctx, sess.Source(), remote.FileID); cleanupErr != nil {

@@ -14,7 +14,7 @@ import (
 func clearConfigEnvironment(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
-		"MIYABI_LISTEN", "MIYABI_DATA_DIR", "MIYABI_EMBY_DIR",
+		"MIYABI_LISTEN", "MIYABI_EMBY_PROXY_LISTEN", "MIYABI_DATA_DIR", "MIYABI_EMBY_DIR",
 		"MIYABI_LOG_LEVEL", "MIYABI_ACCESS_PASSWORD", "MIYABI_TRUSTED_PROXIES",
 	} {
 		// Restore the developer's environment when the test finishes.
@@ -184,5 +184,27 @@ func TestLoadDerivesSTRMTokenForProtectedAccess(t *testing.T) {
 	}
 	if open := load(nil).STRMToken; open != "" {
 		t.Fatalf("open instance token = %q, want empty", open)
+	}
+}
+
+func TestLoadValidatesEmbyProxyListen(t *testing.T) {
+	clearConfigEnvironment(t)
+	t.Setenv("MIYABI_EMBY_PROXY_LISTEN", " :8091 ")
+	cfg, err := Load()
+	if err != nil || cfg.EmbyProxyListen != ":8091" {
+		t.Fatalf("valid emby proxy listen: cfg=%+v err=%v", cfg, err)
+	}
+
+	clearConfigEnvironment(t)
+	t.Setenv("MIYABI_EMBY_PROXY_LISTEN", "not-a-listen-addr")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid MIYABI_EMBY_PROXY_LISTEN was accepted")
+	}
+
+	clearConfigEnvironment(t)
+	t.Setenv("MIYABI_LISTEN", ":8080")
+	t.Setenv("MIYABI_EMBY_PROXY_LISTEN", ":8080")
+	if _, err := Load(); err == nil {
+		t.Fatal("duplicate MIYABI_EMBY_PROXY_LISTEN and MIYABI_LISTEN was accepted")
 	}
 }
