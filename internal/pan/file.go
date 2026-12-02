@@ -153,3 +153,18 @@ func (client *Client) Rename(ctx context.Context, token, fileID, name string) er
 		SetFormData(map[string]string{"file_id": fileID, "file_name": name}), http.MethodPost, apiURL+"/open/ufile/update", "rename file")
 	return err
 }
+
+// Delete removes one or more files or folders from 115 cloud storage.
+// 115 Open API: POST /open/ufile/delete (file_ids, parent_id).
+func (client *Client) Delete(ctx context.Context, token, parentID string, fileIDs ...string) error {
+	if len(fileIDs) == 0 {
+		return nil
+	}
+	form := map[string]string{"file_ids": strings.Join(fileIDs, ",")}
+	if parentID != "" {
+		form["parent_id"] = parentID
+	}
+	_, err := apiRequest[apiResponse](client, client.http.R().SetContext(ctx).SetAuthToken(token).
+		SetFormData(form), http.MethodPost, apiURL+"/open/ufile/delete", "delete file")
+	return err
+}

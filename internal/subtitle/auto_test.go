@@ -187,3 +187,67 @@ func TestSubtitleEventsDoNotSearchPeriodically(t *testing.T) {
 		t.Fatal("rebuild did not trigger subtitle search")
 	}
 }
+
+func TestAutoChineseMultiPartDownloadsMatchingPartSubtitles(t *testing.T) {
+	cd1 := Candidate{Provider: "test", Name: "ABP-123-cd1", URL: publicHost + "/cd1.srt", Format: "srt", Language: subtitlemeta.LangSimplifiedChinese}
+	cd2 := Candidate{Provider: "test", Name: "ABP-123-cd2", URL: publicHost + "/cd2.srt", Format: "srt", Language: subtitlemeta.LangTraditionalChinese}
+	f := newSubtitleFixture(t, map[string]string{"/cd1.srt": simplifiedSRT, "/cd2.srt": traditionalSRT}, cd1, cd2)
+	root := t.TempDir()
+	f.service.ConfigureLocalRoots(func(context.Context) ([]string, error) { return []string{root}, nil })
+	for _, name := range []string{"ABP-123-cd1.strm", "ABP-123-cd2.strm"} {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte("http://mediawarp/play/"+name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f.db.File.Create().SetFileID(name).SetName(name).SetSize(1).SetAccountID(domain.LocalAccountID).
+			SetRootID("local").SetPath(path).SetMovieID(f.movieID).SaveX(t.Context())
+	}
+
+	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
+	if err != nil || result.Status != "downloaded" {
+		t.Fatalf("multi-part download = %+v, %v", result, err)
+	}
+	if !validSubtitle(filepath.Join(root, "ABP-123-cd1.zh-CN.srt"), "srt") {
+		t.Fatal("cd1 simplified Chinese subtitle missing")
+	}
+	if !validSubtitle(filepath.Join(root, "ABP-123-cd2.zh-TW.srt"), "srt") {
+		t.Fatal("cd2 traditional Chinese subtitle missing")
+	}
+	repeat, err := f.service.EnsureChinese(t.Context(), f.movieID)
+	if err != nil || repeat.Status != "existing" {
+		t.Fatalf("multi-part repeat = %+v, %v", repeat, err)
+	}
+	// Manual whole-movie Save on a multi-part movie must not duplicate across every disc.
+	if _, err := f.service.Save(t.Context(), f.movieID, Offer{
+		Provider: "test", Name: "ABP-123", URL: publicHost + "/cd1.srt", Format: "srt", Language: "zh-CN", Version: "uncensored",
+	}); err != nil {
+		t.Fatalf("manual save: %v", err)
+	}
+	for _, unexpected := range []string{"ABP-123-cd1.uncensored.zh-CN.srt", "ABP-123-cd2.uncensored.zh-CN.srt"} {
+		if _, err := os.Stat(filepath.Join(root, unexpected)); !os.IsNotExist(err) {
+			t.Fatalf("whole-movie Save polluted multi-part disc %s", unexpected)
+		}
+	}
+}
+
+func TestSubtitlePartNumberHandlesEdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		want int
+	}{
+		{"CARIB-012345-001.zh-CN.srt", 0},
+		{"1PON-012345_001.srt", 0},
+		{"HEYDOUGA-4017-001.srt", 0},
+		{"FC2-PPV-1234567.srt", 0},
+		{"ABP-123-A [简体].srt", 1},
+		{"ABP-123-B.zh-TW.srt", 2},
+		{"ABP-123-cd1.srt", 1},
+		{"ABP-123-02.zh-CN.srt", 2},
+		{"ABP-123 part 3.ass", 3},
+	}
+	for _, tc := range cases {
+		if got := subtitlePartNumber(tc.name); got != tc.want {
+			t.Errorf("subtitlePartNumber(%q) = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

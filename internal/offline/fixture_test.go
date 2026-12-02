@@ -39,6 +39,7 @@ type panStub struct {
 	move            func(context.Context, string, string, string) error
 	rename          func(context.Context, string, string, string) error
 	createDirectory func(context.Context, string, string, string) (pan.Directory, error)
+	deleteFiles     func(context.Context, string, string, ...string) error
 	playURL         func(context.Context, string, string) ([]pan.PlaySource, error)
 	openMedia       func(context.Context, string, string, http.Header) (*http.Response, error)
 }
@@ -172,6 +173,13 @@ func (client *panStub) CreateDirectory(ctx context.Context, token, parent, name 
 		return pan.Directory{}, fmt.Errorf("unexpected directory creation in offline fixture")
 	}
 	return client.createDirectory(ctx, token, parent, name)
+}
+
+func (client *panStub) Delete(ctx context.Context, token, parentID string, fileIDs ...string) error {
+	if client.deleteFiles == nil {
+		return nil
+	}
+	return client.deleteFiles(ctx, token, parentID, fileIDs...)
 }
 
 var fixtureStubs sync.Map

@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -10,9 +11,12 @@ import (
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/domain/download"
+	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/pan"
 )
+
+const maxOrganizeSubtitleBytes = 5 << 20 // 5 MiB
 
 var ErrNoOrganizeVideos = domain.E(domain.KindInvalid, "下载结果中没有达到 100 MiB 的视频，文件保留在暂存目录", nil)
 
@@ -23,11 +27,20 @@ type organizeClient interface {
 	CreateDirectory(context.Context, string, string, string) (pan.Directory, error)
 }
 
-// PlanStagingOrganize groups every qualifying top-level video currently inside
-// the staging directory by its catalogue number and returns a move plan per
-// code without changing the cloud. Callers persist the plan before applying it
-// so a partially completed organization can be resumed.
-func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySource) (map[string][]download.OrganizeFile, error) {
+type deleteClient interface {
+	Delete(ctx context.Context, token, parentID string, fileIDs ...string) error
+}
+
+type stagingEntry struct {
+	file        pan.File
+	containerID string
+}
+
+// PlanStagingOrganize groups qualifying completed videos currently inside the
+// staging directory (including non-reserved subdirectories) by catalogue number
+// and returns a move plan per code without changing the cloud. skipDirs lists
+// folder IDs owned by tracked offline downloads that must not be touched here.
+func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySource, skipDirs ...map[string]bool) (map[string][]download.OrganizeFile, error) {
 	if source.DownloadDirectory == nil || source.DownloadDirectory.ID == source.Directory.ID {
 		return nil, ErrSourceChanged
 	}
@@ -40,57 +53,144 @@ func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySo
 	}); err != nil {
 		return nil, err
 	}
+	var skip map[string]bool
+	if len(skipDirs) > 0 {
+		skip = skipDirs[0]
+	}
 
 	staging := source.DownloadSource()
-	grouped, err := d.collectStagingVideos(ctx, sess, source, staging.Directory.ID)
+	grouped, subsByParent, err := d.collectStagingVideos(ctx, sess, source, staging.Directory.ID, skip)
 	if err != nil {
 		return nil, err
 	}
 
+	codesPerParent := make(map[string]map[string]bool)
+	for code, entries := range grouped {
+		for _, item := range entries {
+			if codesPerParent[item.file.ParentID] == nil {
+				codesPerParent[item.file.ParentID] = make(map[string]bool)
+			}
+			codesPerParent[item.file.ParentID][code] = true
+		}
+	}
+
 	plans := make(map[string][]download.OrganizeFile, len(grouped))
-	for code, videos := range grouped {
-		plan := make([]download.OrganizeFile, len(videos))
-		for i, video := range export.NamedVideos(code, videos) {
-			plan[i] = download.OrganizeFile{ID: video.ID, Name: video.Name, ParentID: staging.Directory.ID}
+	for code, entries := range grouped {
+		videos := make([]pan.File, len(entries))
+		metaByID := make(map[string]stagingEntry, len(entries))
+		for i, item := range entries {
+			videos[i] = item.file
+			metaByID[item.file.ID] = item
+		}
+		named := export.NamedVideos(code, videos)
+		plan := make([]download.OrganizeFile, 0, len(named))
+		seenParents := make(map[string]bool)
+		var candidateSubs []stagingEntry
+		for _, video := range named {
+			meta := metaByID[video.ID]
+			plan = append(plan, download.OrganizeFile{
+				ID:          video.ID,
+				Name:        video.Name,
+				ParentID:    meta.file.ParentID,
+				ContainerID: meta.containerID,
+			})
+			if !seenParents[meta.file.ParentID] {
+				seenParents[meta.file.ParentID] = true
+				candidateSubs = append(candidateSubs, subsByParent[meta.file.ParentID]...)
+			}
+		}
+		if len(candidateSubs) > 0 {
+			subs := make([]pan.File, len(candidateSubs))
+			subMeta := make(map[string]stagingEntry, len(candidateSubs))
+			for i, item := range candidateSubs {
+				subs[i] = item.file
+				subMeta[item.file.ID] = item
+			}
+			// Only adopt unmatched folder-wide subtitles when this single video
+			// exclusively owns a dedicated staging subdirectory (never the shared
+			// staging root or a folder containing multiple movies).
+			allowFolderWide := len(videos) == 1 &&
+				videos[0].ParentID != staging.Directory.ID &&
+				len(codesPerParent[videos[0].ParentID]) == 1
+			for _, plannedSub := range planOrganizeSubtitles(videos, named, subs, allowFolderWide) {
+				meta := subMeta[plannedSub.ID]
+				plannedSub.ParentID = meta.file.ParentID
+				plannedSub.ContainerID = meta.containerID
+				plan = append(plan, plannedSub)
+			}
 		}
 		plans[code] = plan
 	}
 	return plans, nil
 }
 
-// collectStagingVideos returns qualifying video files directly inside the
-// staging directory grouped by parsed catalogue number. Subdirectories are not
-// recursed so an in-progress 115 offline download folder is never touched by
-// the periodic organizer; those folders are handled by the download's own
-// completion path.
-func (d *Drive) collectStagingVideos(ctx context.Context, sess *accountSession, source domain.LibrarySource, stagingID string) (map[string][]pan.File, error) {
+// collectStagingVideos traverses the staging directory and any non-reserved
+// subdirectories, returning completed qualifying videos grouped by catalogue
+// number together with completed subtitle files indexed by parent directory.
+func (d *Drive) collectStagingVideos(ctx context.Context, sess *accountSession, source domain.LibrarySource, stagingID string, skipDirs map[string]bool) (map[string][]stagingEntry, map[string][]stagingEntry, error) {
 	staging := source.DownloadSource()
-	groups := make(map[string][]pan.File)
-	err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-		return sess.List(ctx, stagingID, offset)
-	}, func(page pan.FilePage) (bool, error) {
-		if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
-			return false, ErrSourceChanged
-		}
-		for _, entry := range page.Files {
-			if entry.IsDirectory {
-				continue
-			}
-			if !domain.IsVideo(entry.Name) || entry.Size < domain.MinVideoSize || !entry.Complete {
-				continue
-			}
-			code, ok := codeid.Parse(entry.Name)
-			if !ok {
-				continue
-			}
-			groups[codeid.Normalize(code)] = append(groups[codeid.Normalize(code)], entry)
-		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, err
+	groups := make(map[string][]stagingEntry)
+	subsByParent := make(map[string][]stagingEntry)
+
+	type dirNode struct {
+		id          string
+		name        string
+		containerID string
 	}
-	return groups, nil
+	queue := []dirNode{{id: stagingID}}
+	visited := map[string]bool{stagingID: true}
+
+	for next := 0; next < len(queue); next++ {
+		node := queue[next]
+		err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+			return sess.List(ctx, node.id, offset)
+		}, func(page pan.FilePage) (bool, error) {
+			if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
+				return false, ErrSourceChanged
+			}
+			for _, entry := range page.Files {
+				if skipDirs[entry.ID] {
+					continue
+				}
+				if entry.IsDirectory {
+					if visited[entry.ID] {
+						continue
+					}
+					visited[entry.ID] = true
+					containerID := node.containerID
+					if containerID == "" {
+						containerID = entry.ID
+					}
+					queue = append(queue, dirNode{id: entry.ID, name: entry.Name, containerID: containerID})
+					continue
+				}
+				if !entry.Complete {
+					continue
+				}
+				if isOrganizeSubtitle(entry) {
+					subsByParent[node.id] = append(subsByParent[node.id], stagingEntry{file: entry, containerID: node.containerID})
+					continue
+				}
+				if !domain.IsVideo(entry.Name) || entry.Size < domain.MinVideoSize {
+					continue
+				}
+				code, ok := codeid.Parse(entry.Name)
+				if !ok && node.name != "" {
+					code, ok = codeid.Parse(node.name)
+				}
+				if !ok {
+					continue
+				}
+				normalized := codeid.Normalize(code)
+				groups[normalized] = append(groups[normalized], stagingEntry{file: entry, containerID: node.containerID})
+			}
+			return true, nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return groups, subsByParent, nil
 }
 
 func validateDirectoryPair(staging, target pan.FilePage, stagingID, targetID string) error {
@@ -170,8 +270,9 @@ func (d *Drive) organizeSession(ctx context.Context, source domain.LibrarySource
 	return sess, client, nil
 }
 
-// PlanOrganizeOffline selects only qualifying videos inside this download's
-// reported output. Subtitle files and small auxiliary videos remain untouched.
+// PlanOrganizeOffline selects qualifying videos and matching accompanying
+// subtitles inside this download's reported output. Small auxiliary videos
+// remain untouched.
 func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySource, fileID, targetID, code string) ([]download.OrganizeFile, error) {
 	sess, client, err := d.organizeSession(ctx, source, targetID)
 	if err != nil {
@@ -190,12 +291,15 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 			return nil, domain.E(domain.KindConflict, "下载结果不在临时目录中，保留原文件", nil)
 		}
 		var videos []pan.File
+		var subtitles []pan.File
 		queue := []pan.File{info.File}
 		for next := 0; next < len(queue); next++ {
 			entry := queue[next]
 			if !entry.IsDirectory {
 				if domain.IsVideo(entry.Name) && entry.Size >= domain.MinVideoSize {
 					videos = append(videos, entry)
+				} else if isOrganizeSubtitle(entry) {
+					subtitles = append(subtitles, entry)
 				}
 				continue
 			}
@@ -214,10 +318,12 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 		if len(videos) == 0 {
 			return nil, ErrNoOrganizeVideos
 		}
-		plan := make([]download.OrganizeFile, len(videos))
-		for i, video := range export.NamedVideos(code, videos) {
-			plan[i] = download.OrganizeFile{ID: video.ID, Name: video.Name}
+		named := export.NamedVideos(code, videos)
+		plan := make([]download.OrganizeFile, 0, len(named)+len(subtitles))
+		for _, video := range named {
+			plan = append(plan, download.OrganizeFile{ID: video.ID, Name: video.Name})
 		}
+		plan = append(plan, planOrganizeSubtitles(videos, named, subtitles, info.IsDirectory && len(videos) == 1)...)
 		if err := sess.checkSource(ctx); err != nil {
 			return nil, err
 		}
@@ -226,7 +332,9 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 }
 
 // OrganizeOffline applies a persisted plan. Stable IDs allow a retry to confirm
-// an already moved video without moving or renumbering it again.
+// an already moved video without moving or renumbering it again. Only organized
+// videos are returned for library file indexing; planned subtitles are moved
+// alongside them on a best-effort basis without blocking video organization.
 func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource, targetID, code string, plan []download.OrganizeFile) ([]pan.File, error) {
 	sess, client, err := d.organizeSession(ctx, source, targetID)
 	if err != nil {
@@ -250,35 +358,55 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 		if err != nil {
 			return nil, err
 		}
-		// Check the whole batch before changing names or locations, so an
+		// Check the whole video batch before changing names or locations, so an
 		// existing release leaves this download's videos untouched.
 		for _, selected := range plan {
+			if selected.Subtitle {
+				continue
+			}
 			if err := destNames.check(selected.ID, selected.Name); err != nil {
 				return nil, err
 			}
 		}
 		parentNames := make(map[string]organizeNameIndex)
 		var result []pan.File
+		isFatalSubtitleErr := func(err error) bool {
+			return errors.Is(err, ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) || ctx.Err() != nil
+		}
 		for _, selected := range plan {
 			if err := sess.checkSource(ctx); err != nil {
 				return nil, err
 			}
 			info, err := client.Info(ctx, token, selected.ID)
 			if err != nil {
+				if selected.Subtitle && !isFatalSubtitleErr(err) {
+					continue
+				}
 				return nil, err
 			}
 			if info.ParentID == destination && info.Name == selected.Name {
 				destNames.add(selected.ID, selected.Name)
-				result = append(result, info.File)
+				if !selected.Subtitle {
+					result = append(result, info.File)
+				}
 				continue
 			}
 			if selected.ParentID != "" && info.ParentID != selected.ParentID && info.ParentID != destination {
-				return nil, domain.E(domain.KindConflict, "待整理视频已被移出临时目录顶层，保留原文件", nil)
+				if selected.Subtitle {
+					continue
+				}
+				return nil, domain.E(domain.KindConflict, "待整理视频已被移出原暂存目录，保留原文件", nil)
 			}
 			if info.IsDirectory || (!WithinSource(info, source.DownloadSource()) && info.ParentID != destination) {
+				if selected.Subtitle {
+					continue
+				}
 				return nil, domain.E(domain.KindConflict, "待整理视频已移出任务目录，保留原文件", nil)
 			}
 			if err := destNames.check(selected.ID, selected.Name); err != nil {
+				if selected.Subtitle {
+					continue
+				}
 				return nil, err
 			}
 			temporary := ".miyabi-" + selected.ID + filepath.Ext(selected.Name)
@@ -289,30 +417,48 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 				if !ok {
 					siblings, err = listOrganizeNames(ctx, client, token, info.ParentID)
 					if err != nil {
+						if selected.Subtitle && !isFatalSubtitleErr(err) {
+							continue
+						}
 						return nil, err
 					}
 					parentNames[info.ParentID] = siblings
 				}
 				if err := siblings.check(selected.ID, temporary); err != nil {
+					if selected.Subtitle {
+						continue
+					}
 					return nil, err
 				}
 				if err := destNames.check(selected.ID, temporary); err != nil {
+					if selected.Subtitle {
+						continue
+					}
 					return nil, err
 				}
 				if info.Name != temporary {
 					if err := client.Rename(ctx, token, selected.ID, temporary); err != nil {
+						if selected.Subtitle && !isFatalSubtitleErr(err) {
+							continue
+						}
 						return nil, err
 					}
 					siblings.remove(selected.ID, info.Name)
 					siblings.add(selected.ID, temporary)
 				}
 				if err := client.Move(ctx, token, selected.ID, destination); err != nil {
+					if selected.Subtitle && !isFatalSubtitleErr(err) {
+						continue
+					}
 					return nil, err
 				}
 				siblings.remove(selected.ID, temporary)
 				destNames.add(selected.ID, temporary)
 			}
 			if err := client.Rename(ctx, token, selected.ID, selected.Name); err != nil {
+				if selected.Subtitle && !isFatalSubtitleErr(err) {
+					continue
+				}
 				return nil, err
 			}
 			if info.ParentID == destination {
@@ -323,15 +469,192 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 			destNames.add(selected.ID, selected.Name)
 			moved, err := client.Info(ctx, token, selected.ID)
 			if err != nil {
+				if selected.Subtitle && !isFatalSubtitleErr(err) {
+					continue
+				}
 				return nil, err
 			}
 			if moved.ParentID != destination || moved.Name != selected.Name {
+				if selected.Subtitle {
+					continue
+				}
 				return nil, domain.E(domain.KindBusy, "115 尚未确认整理位置，将自动重试", nil)
 			}
-			result = append(result, moved.File)
+			if !selected.Subtitle {
+				result = append(result, moved.File)
+			}
 		}
 		return result, nil
 	})
+}
+
+// CleanupStagingContainer removes a staging subdirectory after all qualifying
+// videos inside it have been moved out, cleaning up empty torrent folders and
+// small leftover auxiliary files. It never touches the staging root itself and
+// leaves the folder intact if any qualifying video or in-progress upload remains.
+func (d *Drive) CleanupStagingContainer(ctx context.Context, source domain.LibrarySource, containerID string) error {
+	if source.DownloadDirectory == nil || containerID == "" || containerID == "0" || containerID == source.OfflineDirectory().ID {
+		return nil
+	}
+	sess, client, err := d.organizeSession(ctx, source, source.Directory.ID)
+	if err != nil {
+		return err
+	}
+	deleter, ok := client.(deleteClient)
+	if !ok {
+		return nil
+	}
+	return accountWithTokenError(ctx, sess, func(token string) error {
+		staging := source.DownloadSource()
+		if err := validateOrganizePair(ctx, client, token, staging.Directory.ID, source.Directory.ID); err != nil {
+			return err
+		}
+		info, err := client.Info(ctx, token, containerID)
+		if errors.Is(err, pan.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDirectory || info.ID == staging.Directory.ID || !WithinSource(info, staging) {
+			return nil
+		}
+		queue := []string{info.ID}
+		visited := map[string]bool{info.ID: true}
+		for next := 0; next < len(queue); next++ {
+			dirID := queue[next]
+			keep := false
+			err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+				return client.List(ctx, token, dirID, offset, 100)
+			}, func(page pan.FilePage) (bool, error) {
+				if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
+					return false, ErrSourceChanged
+				}
+				for _, entry := range page.Files {
+					if entry.IsDirectory {
+						if !visited[entry.ID] {
+							visited[entry.ID] = true
+							queue = append(queue, entry.ID)
+						}
+						continue
+					}
+					// Keep the folder if any qualifying video or incomplete upload/download remains.
+					if !entry.Complete || (domain.IsVideo(entry.Name) && entry.Size >= domain.MinVideoSize) {
+						keep = true
+						return false, nil
+					}
+				}
+				return true, nil
+			})
+			if err != nil {
+				return err
+			}
+			if keep {
+				return nil
+			}
+		}
+		if err := sess.checkSource(ctx); err != nil {
+			return err
+		}
+		currentMount, ok, err := d.Mount(ctx, source.AccountID)
+		if err != nil {
+			return err
+		}
+		if !ok || currentMount.DownloadDirectory == nil || currentMount.OfflineDirectory().ID != staging.Directory.ID {
+			return ErrSourceChanged
+		}
+		return deleter.Delete(ctx, token, info.ParentID, info.ID)
+	})
+}
+
+func isOrganizeSubtitle(entry pan.File) bool {
+	if entry.IsDirectory || entry.Size <= 0 || entry.Size > maxOrganizeSubtitleBytes {
+		return false
+	}
+	return subtitlemeta.Format(filepath.Ext(entry.Name)) != ""
+}
+
+// planOrganizeSubtitles maps torrent/staging subtitle files to organized video
+// stems, preserving recognized language hints. Folder-wide adoption is only
+// enabled when allowFolderWide is true (a single video exclusively owns a
+// dedicated subfolder); otherwise each subtitle must match a video in the same
+// parent directory by exact stem or stem prefix.
+func planOrganizeSubtitles(videos, namedVideos, subtitles []pan.File, allowFolderWide bool) []download.OrganizeFile {
+	if len(videos) == 0 || len(subtitles) == 0 {
+		return nil
+	}
+	targetStemByID := make(map[string]string, len(namedVideos))
+	for _, v := range namedVideos {
+		targetStemByID[v.ID] = trimExt(v.Name)
+	}
+	type stemMapping struct {
+		origStem   string
+		targetStem string
+	}
+	byParent := make(map[string][]stemMapping)
+	for _, v := range videos {
+		if stem := targetStemByID[v.ID]; stem != "" {
+			byParent[v.ParentID] = append(byParent[v.ParentID], stemMapping{
+				origStem:   strings.ToLower(trimExt(v.Name)),
+				targetStem: stem,
+			})
+		}
+	}
+	for parent := range byParent {
+		slices.SortFunc(byParent[parent], func(a, b stemMapping) int {
+			if len(a.origStem) != len(b.origStem) {
+				return len(b.origStem) - len(a.origStem) // longest prefix first
+			}
+			return strings.Compare(a.origStem, b.origStem)
+		})
+	}
+	used := make(map[string]bool)
+	var planned []download.OrganizeFile
+	for _, sub := range subtitles {
+		targetStem := ""
+		subStem := strings.ToLower(trimExt(sub.Name))
+		mappings := byParent[sub.ParentID]
+		for _, m := range mappings {
+			if subStem == m.origStem {
+				targetStem = m.targetStem
+				break
+			}
+		}
+		if targetStem == "" {
+			for _, m := range mappings {
+				if strings.HasPrefix(subStem, m.origStem+".") {
+					targetStem = m.targetStem
+					break
+				}
+			}
+		}
+		if targetStem == "" && allowFolderWide && len(videos) == 1 {
+			targetStem = targetStemByID[videos[0].ID]
+		}
+		if targetStem == "" {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(sub.Name))
+		name := targetStem + ext
+		if lang := subtitlemeta.LanguageHint(sub.Name); lang != subtitlemeta.LangUnknown {
+			name = targetStem + "." + string(lang) + ext
+		}
+		key := strings.ToLower(name)
+		if used[key] {
+			continue
+		}
+		used[key] = true
+		planned = append(planned, download.OrganizeFile{
+			ID:       sub.ID,
+			Name:     name,
+			Subtitle: true,
+		})
+	}
+	return planned
+}
+
+func trimExt(name string) string {
+	return strings.TrimSuffix(name, filepath.Ext(name))
 }
 
 func ensureOrganizeDirectory(ctx context.Context, client organizeClient, token, parent, name string) (string, error) {

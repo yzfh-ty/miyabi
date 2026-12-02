@@ -188,6 +188,9 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 		slog.WarnContext(ctx, "resolve subtitle targets", "error", targetErr)
 	}
 	for _, target := range targets {
+		if len(targets) > 1 && !trackMatchesPartTarget(offer.Name, target.Stem) {
+			continue
+		}
 		if err := copySubtitle(saved.StoragePath, target.Path(kind)); err != nil {
 			slog.WarnContext(ctx, "copy subtitle beside local media", "movie_id", movieID, "error", err)
 		} else {
@@ -283,9 +286,17 @@ func (s *Service) Delete(ctx context.Context, movieID, trackID int) error {
 	if err != nil {
 		return err
 	}
+	var notifyDirs []string
 	for _, target := range targets {
+		if len(targets) > 1 && !trackMatchesPartTarget(track.Name, target.Stem) {
+			continue
+		}
 		exported := target.Path(trackKind(track))
-		if exported != track.StoragePath && sameContent(track.StoragePath, exported) {
+		if exported == track.StoragePath {
+			notifyDirs = append(notifyDirs, target.Dir)
+			continue
+		}
+		if sameContent(track.StoragePath, exported) {
 			if err := removeFile(exported); err != nil {
 				return err
 			}
@@ -295,6 +306,9 @@ func (s *Service) Delete(ctx context.Context, movieID, trackID int) error {
 
 	if err := removeFile(track.StoragePath); err != nil {
 		return err
+	}
+	for _, dir := range notifyDirs {
+		s.notify(ctx, dir)
 	}
 	return s.db.Subtitle.DeleteOne(track).Exec(ctx)
 }
@@ -320,6 +334,9 @@ func (s *Service) SyncExport(ctx context.Context, movieID int) error {
 	for _, target := range targets {
 		copied := false
 		for _, track := range tracks {
+			if len(targets) > 1 && !trackMatchesPartTarget(track.Name, target.Stem) {
+				continue
+			}
 			destination := target.Path(trackKind(track))
 			if destination == track.StoragePath || sameContent(track.StoragePath, destination) {
 				continue
@@ -336,6 +353,11 @@ func (s *Service) SyncExport(ctx context.Context, movieID int) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func trackMatchesPartTarget(trackName, targetStem string) bool {
+	trackPart := subtitlePartNumber(trackName)
+	return trackPart != 0 && trackPart == subtitlePartNumber(targetStem)
 }
 
 func (s *Service) movie(ctx context.Context, movieID int) (*ent.Movie, bool, error) {

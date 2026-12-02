@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +15,37 @@ import (
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/ent/file"
 )
+
+var (
+	explicitPartPattern = regexp.MustCompile(`(?i)(?:^|[-_. ])(?:cd|disc|part)[-_ ]?0*([1-9][0-9]?)(?:[^a-z0-9]|$)`)
+	letterPartPattern   = regexp.MustCompile(`(?i)[0-9][-_]([ab])(?:[^a-z0-9]|$)`)
+	numericPartPattern  = regexp.MustCompile(`(?i)(?:^|[^0-9])[a-z]{2,10}[-_]?[0-9]{2,5}[-_]0?([1-9])(?:[^a-z0-9]|$)`)
+)
+
+// subtitlePartNumber extracts a 1-based disc/part number from a media stem or
+// subtitle candidate name (e.g. "ABP-123-cd1", "ABP-123-2.zh-CN.srt",
+// "ABP-123-A"). Whole-movie names without a part marker return 0.
+func subtitlePartNumber(name string) int {
+	if match := explicitPartPattern.FindStringSubmatch(name); match != nil {
+		if n, err := strconv.Atoi(match[1]); err == nil && n > 0 {
+			return n
+		}
+	}
+	if match := letterPartPattern.FindStringSubmatch(name); match != nil {
+		if strings.EqualFold(match[1], "a") {
+			return 1
+		}
+		if strings.EqualFold(match[1], "b") {
+			return 2
+		}
+	}
+	if match := numericPartPattern.FindStringSubmatch(name); match != nil {
+		if n, err := strconv.Atoi(match[1]); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
 
 // ConfigureLocalRoots limits writes to enabled local sources, using container paths.
 func (s *Service) ConfigureLocalRoots(roots func(context.Context) ([]string, error)) {
@@ -46,12 +80,17 @@ func (s *Service) targets(ctx context.Context, movieID int, code string) ([]subt
 				}
 			}
 		}
-		if len(paths) > 1 {
-			return nil, nil
-		} // A whole-movie track cannot be assigned to individual parts.
-		if len(paths) == 1 {
-			p := paths[0]
-			return []subtitlemeta.Target{{Dir: filepath.Dir(p), Stem: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)), Code: code}}, nil
+		if len(paths) > 0 {
+			sort.Strings(paths)
+			out := make([]subtitlemeta.Target, len(paths))
+			for i, p := range paths {
+				out[i] = subtitlemeta.Target{
+					Dir:  filepath.Dir(p),
+					Stem: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)),
+					Code: code,
+				}
+			}
+			return out, nil
 		}
 		if len(records) > 0 {
 			return nil, nil

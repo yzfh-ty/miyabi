@@ -61,6 +61,22 @@ func (c *organizeTestClient) CreateDirectory(_ context.Context, _, parent, name 
 	return pan.Directory{ID: id, Name: name}, nil
 }
 
+func (c *organizeTestClient) Delete(_ context.Context, _, _ string, fileIDs ...string) error {
+	var removeTree func(string)
+	removeTree = func(id string) {
+		delete(c.files, id)
+		for childID, entry := range c.files {
+			if entry.ParentID == id {
+				removeTree(childID)
+			}
+		}
+	}
+	for _, id := range fileIDs {
+		removeTree(id)
+	}
+	return nil
+}
+
 func organizeDriveFixture(t *testing.T) (*Drive, *organizeTestClient, domain.LibrarySource) {
 	t.Helper()
 	store, err := database.Open(t.Context(), t.TempDir())
@@ -72,10 +88,10 @@ func organizeDriveFixture(t *testing.T) (*Drive, *organizeTestClient, domain.Lib
 		"10": {ID: "10", ParentID: "0", Name: "Staging", IsDirectory: true},
 		"20": {ID: "20", ParentID: "0", Name: "Media", IsDirectory: true},
 		"30": {ID: "30", ParentID: "10", Name: "Downloaded torrent", IsDirectory: true},
-		"41": {ID: "41", ParentID: "30", Name: "part2.mkv", Size: domain.MinVideoSize, PickCode: "video-a"},
-		"42": {ID: "42", ParentID: "30", Name: "part10.mp4", Size: 2 << 30, PickCode: "video-b"},
-		"43": {ID: "43", ParentID: "30", Name: "ad.mp4", Size: domain.MinVideoSize - 1},
-		"44": {ID: "44", ParentID: "30", Name: "part2.ass", Size: 1024},
+		"41": {ID: "41", ParentID: "30", Name: "part2.mkv", Size: domain.MinVideoSize, PickCode: "video-a", Complete: true},
+		"42": {ID: "42", ParentID: "30", Name: "part10.mp4", Size: 2 << 30, PickCode: "video-b", Complete: true},
+		"43": {ID: "43", ParentID: "30", Name: "ad.mp4", Size: domain.MinVideoSize - 1, Complete: true},
+		"44": {ID: "44", ParentID: "30", Name: "part2.ass", Size: 1024, Complete: true},
 	}}
 	c.account = func(context.Context, string) (pan.Account, error) { return pan.Account{ID: "100"}, nil }
 	c.info = func(_ context.Context, _ string, id string) (pan.FileInfo, error) {
@@ -120,7 +136,8 @@ func TestCloudOrganizeFiltersNamesAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 2 || plan[0].ID != "41" || plan[0].Name != "ABP-001-cd1.mkv" || plan[1].Name != "ABP-001-cd2.mp4" {
+	if len(plan) != 3 || plan[0].ID != "41" || plan[0].Name != "ABP-001-cd1.mkv" || plan[1].Name != "ABP-001-cd2.mp4" ||
+		plan[2].ID != "44" || plan[2].Name != "ABP-001-cd1.ass" || !plan[2].Subtitle {
 		t.Fatalf("unexpected upstream naming/filter result: %+v", plan)
 	}
 	client.failMove = true
@@ -131,11 +148,15 @@ func TestCloudOrganizeFiltersNamesAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 2 || client.moves != 2 {
+	if len(files) != 2 || client.moves != 3 {
 		t.Fatalf("retry repeated a move: files=%d moves=%d", len(files), client.moves)
 	}
-	if client.files["43"].ParentID != "30" || client.files["43"].Name != "ad.mp4" || client.files["44"].ParentID != "30" || client.files["44"].Name != "part2.ass" {
-		t.Fatal("auxiliary video or subtitle was touched")
+	if client.files["43"].ParentID != "30" || client.files["43"].Name != "ad.mp4" {
+		t.Fatal("auxiliary video was moved unexpectedly")
+	}
+	destID := files[0].ParentID
+	if client.files["44"].ParentID != destID || client.files["44"].Name != "ABP-001-cd1.ass" {
+		t.Fatalf("matched torrent subtitle was not organized beside video: %+v", client.files["44"])
 	}
 	for _, video := range files {
 		path := client.directories(video.ParentID)
@@ -143,8 +164,19 @@ func TestCloudOrganizeFiltersNamesAndResumes(t *testing.T) {
 			t.Fatalf("unexpected cloud directory: %+v", path)
 		}
 	}
-	if _, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan); err != nil || client.moves != 2 {
+	if _, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan); err != nil || client.moves != 3 {
 		t.Fatalf("completed retry: moves=%d err=%v", client.moves, err)
+	}
+	// Once all qualifying videos are moved out, cleaning up the torrent folder
+	// removes the leftover container (and its small ad video) without touching staging root.
+	if err := d.CleanupStagingContainer(t.Context(), source, "30"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.files["30"]; exists {
+		t.Fatal("emptied staging torrent folder was not cleaned up")
+	}
+	if _, exists := client.files["10"]; !exists {
+		t.Fatal("staging root itself was deleted")
 	}
 }
 
@@ -221,24 +253,54 @@ func TestCloudOrganizeDirectSingleVideoAndNestedVideos(t *testing.T) {
 	}
 }
 
-func TestStagingPlanSelectsOnlyCompleteTopLevelVideos(t *testing.T) {
+func TestStagingPlanSelectsCompleteVideosIncludingSubdirectoriesAndSkipsReserved(t *testing.T) {
 	d, client, source := organizeDriveFixture(t)
 	client.files["60"] = pan.File{ID: "60", ParentID: "10", Name: "ABP-001 part2.mp4", Size: domain.MinVideoSize, Complete: true}
 	client.files["61"] = pan.File{ID: "61", ParentID: "10", Name: "ABP-001 part10.mp4", Size: domain.MinVideoSize, Complete: true}
 	client.files["62"] = pan.File{ID: "62", ParentID: "10", Name: "ABP-002.mp4", Size: domain.MinVideoSize, Complete: false}
 	client.files["63"] = pan.File{ID: "63", ParentID: "10", Name: "ABP-003.mp4", Size: domain.MinVideoSize - 1, Complete: true}
 	client.files["64"] = pan.File{ID: "64", ParentID: "10", Name: "ABP-004.srt", Size: domain.MinVideoSize, Complete: true}
+	// Folder "30" is reserved as an active/failed offline download container.
 	client.files["65"] = pan.File{ID: "65", ParentID: "30", Name: "ABP-005.mp4", Size: domain.MinVideoSize, Complete: true}
-	plans, err := d.PlanStagingOrganize(t.Context(), source)
+	// Non-reserved external folder dropped into staging uses folder name for code fallback and carries subtitle.
+	client.files["70"] = pan.File{ID: "70", ParentID: "10", Name: "SSIS-777", IsDirectory: true}
+	client.files["71"] = pan.File{ID: "71", ParentID: "70", Name: "movie.mp4", Size: domain.MinVideoSize, Complete: true}
+	client.files["72"] = pan.File{ID: "72", ParentID: "70", Name: "sub.zh-CN.srt", Size: 2048, Complete: true}
+
+	plans, err := d.PlanStagingOrganize(t.Context(), source, map[string]bool{"30": true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	plan := plans["ABP-001"]
-	if len(plans) != 1 || len(plan) != 2 || plan[0].ID != "60" || plan[0].Name != "ABP-001-cd1.mp4" || plan[1].ID != "61" || plan[1].Name != "ABP-001-cd2.mp4" || plan[0].ParentID != "10" {
+	if len(plans) != 2 || len(plan) != 2 || plan[0].ID != "60" || plan[0].Name != "ABP-001-cd1.mp4" || plan[1].ID != "61" || plan[1].Name != "ABP-001-cd2.mp4" || plan[0].ParentID != "10" || plan[0].ContainerID != "" {
 		t.Fatalf("unexpected staging filters or names: %+v", plans)
+	}
+	subPlan := plans["SSIS-777"]
+	if len(subPlan) != 2 || subPlan[0].ID != "71" || subPlan[0].Name != "SSIS-777.mp4" || subPlan[0].ContainerID != "70" ||
+		subPlan[1].ID != "72" || subPlan[1].Name != "SSIS-777.zh-CN.srt" || !subPlan[1].Subtitle {
+		t.Fatalf("unexpected staging subdirectory plan: %+v", subPlan)
+	}
+	if _, skipped := plans["ABP-005"]; skipped {
+		t.Fatal("reserved offline download directory was scanned by periodic organizer")
 	}
 	if client.moves != 0 {
 		t.Fatal("planning changed cloud files")
+	}
+	// CleanupStagingContainer must refuse to delete a folder still containing a qualifying video
+	// or an incomplete file.
+	if err := d.CleanupStagingContainer(t.Context(), source, "70"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.files["70"]; !exists {
+		t.Fatal("staging folder with remaining video was deleted")
+	}
+	client.files["80"] = pan.File{ID: "80", ParentID: "10", Name: "Partial", IsDirectory: true}
+	client.files["81"] = pan.File{ID: "81", ParentID: "80", Name: "still-downloading.bin", Size: 1024, Complete: false}
+	if err := d.CleanupStagingContainer(t.Context(), source, "80"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.files["80"]; !exists {
+		t.Fatal("staging folder with incomplete file was deleted")
 	}
 }
 

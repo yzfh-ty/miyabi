@@ -228,10 +228,10 @@ func cloudOfflineFixture(t *testing.T) (*Service, *panStub, map[string]pan.File,
 		"10": {ID: "10", ParentID: "0", Name: "Staging", IsDirectory: true},
 		"20": {ID: "20", ParentID: "0", Name: "Media", IsDirectory: true},
 		"30": {ID: "30", ParentID: "10", Name: "Torrent", IsDirectory: true},
-		"41": {ID: "41", ParentID: "30", Name: "video2.mp4", Size: domain.MinVideoSize, PickCode: "video-a"},
-		"42": {ID: "42", ParentID: "30", Name: "video10.mp4", Size: 2 << 30, PickCode: "video-b"},
-		"43": {ID: "43", ParentID: "30", Name: "advert.mp4", Size: 2 << 20},
-		"44": {ID: "44", ParentID: "30", Name: "video2.srt", Size: 1024},
+		"41": {ID: "41", ParentID: "30", Name: "video2.mp4", Size: domain.MinVideoSize, PickCode: "video-a", Complete: true},
+		"42": {ID: "42", ParentID: "30", Name: "video10.mp4", Size: 2 << 30, PickCode: "video-b", Complete: true},
+		"43": {ID: "43", ParentID: "30", Name: "advert.mp4", Size: 2 << 20, Complete: true},
+		"44": {ID: "44", ParentID: "30", Name: "video2.srt", Size: 1024, Complete: true},
 	}
 	var directories func(string) []pan.Directory
 	directories = func(id string) []pan.Directory {
@@ -280,6 +280,21 @@ func cloudOfflineFixture(t *testing.T) (*Service, *panStub, map[string]pan.File,
 		moves++
 		return nil
 	}
+	client.deleteFiles = func(_ context.Context, _, _ string, fileIDs ...string) error {
+		var removeTree func(string)
+		removeTree = func(id string) {
+			delete(files, id)
+			for childID, entry := range files {
+				if entry.ParentID == id {
+					removeTree(childID)
+				}
+			}
+		}
+		for _, id := range fileIDs {
+			removeTree(id)
+		}
+		return nil
+	}
 	client.addOffline = func(_ context.Context, _, magnet, target string) (string, error) {
 		if target != "10" {
 			t.Fatalf("download targeted the media directory: %s", target)
@@ -325,8 +340,8 @@ func TestCompletedDownloadClearsPersistedSwitchBeforeRestartOrganizing(t *testin
 	if err := s.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if s.database.OfflineDownload.GetX(t.Context(), item.TaskID).Status != offlinedownload.StatusDone || *moves != 2 {
-		t.Fatal("completed download did not resume cloud organizing")
+	if s.database.OfflineDownload.GetX(t.Context(), item.TaskID).Status != offlinedownload.StatusDone || *moves != 3 {
+		t.Fatalf("completed download did not resume cloud organizing: moves=%d", *moves)
 	}
 }
 
@@ -468,7 +483,7 @@ func TestOriginalDownloadOrganizesAndIndexesWithoutScrape(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := s.database.OfflineDownload.GetX(t.Context(), item.TaskID)
-	if record.Status != offlinedownload.StatusDone || record.ScanTaskID != 0 || !record.Recovery.Organized || len(record.FileIds) != 2 || *moves != 2 {
+	if record.Status != offlinedownload.StatusDone || record.ScanTaskID != 0 || !record.Recovery.Organized || len(record.FileIds) != 2 || *moves != 3 {
 		t.Fatalf("cloud completion: %+v moves=%d", record, *moves)
 	}
 	if s.database.Task.Query().CountX(t.Context()) != baseline {
@@ -477,8 +492,14 @@ func TestOriginalDownloadOrganizesAndIndexesWithoutScrape(t *testing.T) {
 	if s.database.Movie.Query().CountX(t.Context()) != 1 || s.database.File.Query().CountX(t.Context()) != 2 || s.database.Subtitle.Query().CountX(t.Context()) != 0 {
 		t.Fatal("wrong admission records")
 	}
-	if files["43"].Name != "advert.mp4" || files["43"].ParentID != "30" || files["44"].Name != "video2.srt" || files["44"].ParentID != "30" {
-		t.Fatal("auxiliary files were touched")
+	if files["44"].Name != "ABP-001-cd1.srt" || files["44"].ParentID != files["41"].ParentID {
+		t.Fatalf("matching torrent subtitle was not organized beside video: %+v", files["44"])
+	}
+	if _, exists := files["30"]; exists {
+		t.Fatal("emptied staging torrent folder was not cleaned up")
+	}
+	if _, exists := files["43"]; exists {
+		t.Fatal("leftover auxiliary file inside cleaned torrent folder still exists")
 	}
 	source, _, _ := s.drive.Mount(t.Context(), "100")
 	state, err := s.submission(t.Context(), record, &source)
@@ -552,7 +573,7 @@ func TestCloudPlanSurvivesMoveFailureAndMissingRemoteTask(t *testing.T) {
 	fail := true
 	client.move = func(ctx context.Context, token, id, target string) error {
 		current := s.database.OfflineDownload.GetX(t.Context(), item.TaskID)
-		if len(current.Recovery.OrganizeFiles) != 2 || current.FileID != "30" || current.Progress != 100 {
+		if len(current.Recovery.OrganizeFiles) != 3 || current.FileID != "30" || current.Progress != 100 {
 			t.Error("move began before the durable file plan")
 		}
 		if err := originalMove(ctx, token, id, target); err != nil {
@@ -568,7 +589,7 @@ func TestCloudPlanSurvivesMoveFailureAndMissingRemoteTask(t *testing.T) {
 		t.Fatal("move failure was not surfaced")
 	}
 	current := s.database.OfflineDownload.GetX(t.Context(), item.TaskID)
-	if current.Status != offlinedownload.StatusRunning || current.Recovery.Organized || len(current.Recovery.OrganizeFiles) != 2 {
+	if current.Status != offlinedownload.StatusRunning || current.Recovery.Organized || len(current.Recovery.OrganizeFiles) != 3 {
 		t.Fatal("pending organization was lost")
 	}
 	queries := 0
@@ -581,8 +602,8 @@ func TestCloudPlanSurvivesMoveFailureAndMissingRemoteTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	current = s.database.OfflineDownload.GetX(t.Context(), item.TaskID)
-	if current.Status != offlinedownload.StatusDone || len(current.FileIds) != 2 || *moves != 2 || queries != 0 {
-		t.Fatalf("restart: status=%s moves=%d remote queries=%d", current.Status, *moves, queries)
+	if current.Status != offlinedownload.StatusDone || len(current.FileIds) != 2 || *moves != 3 || queries != 0 {
+		t.Fatalf("restart: status=%s fileIDs=%d moves=%d remote queries=%d", current.Status, len(current.FileIds), *moves, queries)
 	}
 }
 
@@ -671,5 +692,41 @@ func TestStagingRemountClearsStaleRejected(t *testing.T) {
 	}
 	if _, found, err := database.LoadSetting[stagingCheckpoint](t.Context(), s.database, stagingCheckpointKey("100")); err != nil || found {
 		t.Fatalf("stale checkpoint retained: found=%t err=%v", found, err)
+	}
+}
+
+func TestStagingSubdirectoryOrganizesAndCleansUpEmptyFolder(t *testing.T) {
+	s, _, files, _ := cloudOfflineFixture(t)
+	// Remove default torrent folder from fixture and create:
+	// 1. An external dropped folder "80" (SSIS-888) with video + ad + subtitle.
+	// 2. A failed offline download folder "30" that must stay untouched.
+	files["80"] = pan.File{ID: "80", ParentID: "10", Name: "SSIS-888", IsDirectory: true}
+	files["81"] = pan.File{ID: "81", ParentID: "80", Name: "main.mp4", Size: domain.MinVideoSize, Complete: true}
+	files["82"] = pan.File{ID: "82", ParentID: "80", Name: "ad.mp4", Size: 1024, Complete: true}
+	files["83"] = pan.File{ID: "83", ParentID: "80", Name: "main.chs.srt", Size: 512, Complete: true}
+	entry41 := files["41"]
+	entry41.Complete = true
+	entry41.Name = "ABP-999.mp4"
+	files["41"] = entry41
+	s.database.OfflineDownload.Create().SetAccountID("100").SetDirectoryID("10").SetCode("ABP-999").
+		SetHash(offlineHashA).SetInfoHash(offlineHashA).SetStatus(offlinedownload.StatusFailed).SetFileID("30").ExecX(t.Context())
+
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatalf("OrganizeStaging subdir failed: %v", err)
+	}
+	if _, exists := files["80"]; exists {
+		t.Fatal("emptied staging subdirectory 80 was not cleaned up")
+	}
+	if files["81"].Name != "SSIS-888.mp4" || files["81"].ParentID == "80" || files["81"].ParentID == "10" {
+		t.Fatalf("subdir video was not organized: %+v", files["81"])
+	}
+	if files["83"].ParentID != files["81"].ParentID || files["83"].Name != "SSIS-888.zh-CN.srt" {
+		t.Fatalf("subdir subtitle was not organized beside video: %+v", files["83"])
+	}
+	if files["41"].ParentID != "30" {
+		t.Fatal("failed offline download folder 30 was touched by periodic staging organizer")
+	}
+	if s.database.File.Query().CountX(t.Context()) != 1 {
+		t.Fatalf("expected only 1 indexed video file, got %d", s.database.File.Query().CountX(t.Context()))
 	}
 }

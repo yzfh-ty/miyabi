@@ -3,6 +3,7 @@ package offline
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"path"
 	"path/filepath"
 
@@ -100,7 +101,12 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 				checkpoint = stagingCheckpoint{}
 				found = false
 			}
-			plans, err := s.drive.PlanStagingOrganize(ctx, source)
+			skipDirs, err := s.reservedStagingDirIDs(ctx, source)
+			if err != nil {
+				errs = append(errs, err)
+				return
+			}
+			plans, err := s.drive.PlanStagingOrganize(ctx, source, skipDirs)
 			if err != nil {
 				if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 					return
@@ -165,13 +171,24 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 		remaining[code] = plan
 	}
 	moved := make(map[string][]pan.File)
+	movedContainers := make(map[string]bool)
 	var errs []error
 	for code, plan := range plans {
 		var pending []download.OrganizeFile
+		videoFailed := false
 		for _, selected := range plan {
+			if selected.Subtitle && videoFailed {
+				continue
+			}
 			files, err := s.drive.OrganizeOffline(ctx, source, source.Directory.ID, code, []download.OrganizeFile{selected})
 			if err != nil {
+				if selected.Subtitle && !errors.Is(err, drive.ErrSourceChanged) && !errors.Is(err, pan.ErrUnauthorized) {
+					continue
+				}
 				errs = append(errs, err)
+				if !selected.Subtitle {
+					videoFailed = true
+				}
 				if !permanentOrganizeError(err) || errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 					pending = append(pending, selected)
 				} else {
@@ -179,7 +196,12 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 				}
 				continue
 			}
-			moved[code] = append(moved[code], files...)
+			if len(files) > 0 {
+				moved[code] = append(moved[code], files...)
+			}
+			if selected.ContainerID != "" {
+				movedContainers[selected.ContainerID] = true
+			}
 		}
 		if len(pending) > 0 {
 			remaining[code] = pending
@@ -203,7 +225,56 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 	if saveErr != nil {
 		return checkpoint, errors.Join(append(errs, saveErr)...)
 	}
+	// Clean up emptied staging subdirectories whose files are all confirmed.
+	blockedContainers := make(map[string]bool)
+	for _, group := range remaining {
+		for _, item := range group {
+			if item.ContainerID != "" {
+				blockedContainers[item.ContainerID] = true
+			}
+		}
+	}
+	for _, group := range rejected {
+		for _, item := range group {
+			if item.ContainerID != "" {
+				blockedContainers[item.ContainerID] = true
+			}
+		}
+	}
+	for containerID := range movedContainers {
+		if blockedContainers[containerID] {
+			continue
+		}
+		if cleanupErr := s.drive.CleanupStagingContainer(ctx, source, containerID); cleanupErr != nil {
+			slog.WarnContext(ctx, "cleanup periodic 115 staging folder", "account_id", source.AccountID, "container_id", containerID, "error", cleanupErr)
+		}
+	}
 	return next, errors.Join(errs...)
+}
+
+// reservedStagingDirIDs returns cloud file/folder IDs owned by tracked offline
+// downloads that have not finished organizing, so the periodic organizer does
+// not interfere with running, pending, or failed offline download folders.
+func (s *Service) reservedStagingDirIDs(ctx context.Context, source domain.LibrarySource) (map[string]bool, error) {
+	records, err := s.database.OfflineDownload.Query().
+		Where(
+			offlinedownload.AccountIDEQ(source.AccountID),
+			offlinedownload.FileIDNEQ(""),
+			offlinedownload.StatusIn(offlinedownload.StatusRunning, offlinedownload.StatusFailed, offlinedownload.StatusDone),
+		).
+		Select(offlinedownload.FieldFileID, offlinedownload.FieldStatus, offlinedownload.FieldRecovery).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reserved := make(map[string]bool)
+	for _, rec := range records {
+		if rec.Status == offlinedownload.StatusDone && rec.Recovery != nil && rec.Recovery.Organized {
+			continue
+		}
+		reserved[rec.FileID] = true
+	}
+	return reserved, nil
 }
 
 // permanentOrganizeError reports whether a file plan can never succeed and

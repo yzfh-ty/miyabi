@@ -453,3 +453,49 @@ func TestManualCorrectionSurvivesRebuildAndStaleTaskFailure(t *testing.T) {
 		t.Fatalf("rebuild lost manual identity: %+v %v", input, err)
 	}
 }
+
+func TestMovieRescrapeSupportsLocalSTRMAndHybridCloudSources(t *testing.T) {
+	lib, record, _ := movieActionFixture(t)
+	ctx := t.Context()
+	db := lib.database
+
+	// Disable scraping on the 115 cloud source, matching the 115helper workflow
+	// where 115 only downloads/organizes and the local STRM source handles scraping.
+	db.StorageSource.Update().SetConfig(map[string]string{"account_id": "100", "scrape_enabled": "false"}).ExecX(ctx)
+
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	enableLocalScraping(t, db, root)
+
+	// Attach a local .strm file to the same movie that also has a scrape-disabled 115 file.
+	db.File.Create().SetFileID(domain.LocalFileIDPrefix + "hybrid").SetName("ABP-001.strm").SetSize(64).
+		SetAccountID(domain.LocalAccountID).SetRootID(domain.LocalAccountID).
+		SetPath(filepath.Join(root, "ABP-001.strm")).SetMovieID(record.ID).ExecX(ctx)
+
+	info, err := lib.RescrapeMovie(ctx, record.ID, "IPX-999")
+	if err != nil {
+		t.Fatalf("hybrid local rescrape failed: %v", err)
+	}
+	if info.Source.AccountID != domain.LocalAccountID || info.Source.Directory.ID != root || !info.Rebuild {
+		t.Fatalf("unexpected local rescrape workflow: %+v", info)
+	}
+	updated := db.Movie.GetX(ctx, record.ID)
+	if updated.Code != "IPX-999" || updated.ManualCode != "IPX-999" {
+		t.Fatalf("manual code not saved for local movie: %+v", updated)
+	}
+
+	// Pure local movie without any cloud file also rescrapes cleanly.
+	pure := db.Movie.Create().SetCode("SSIS-100").SetScrapeStatus(movie.ScrapeStatusDone).SaveX(ctx)
+	db.File.Create().SetFileID(domain.LocalFileIDPrefix + "pure").SetName("SSIS-100.strm").SetSize(64).
+		SetAccountID(domain.LocalAccountID).SetRootID(domain.LocalAccountID).
+		SetPath(filepath.Join(root, "SSIS-100.strm")).SetMovieID(pure.ID).ExecX(ctx)
+	pureInfo, err := lib.RescrapeMovie(ctx, pure.ID, "")
+	if err != nil {
+		t.Fatalf("pure local rescrape failed: %v", err)
+	}
+	if pureInfo.Source.AccountID != domain.LocalAccountID || pureInfo.Source.Directory.ID != root {
+		t.Fatalf("unexpected pure local workflow: %+v", pureInfo)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -304,6 +305,11 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		service.tasks.NotifyOfflineChanged()
 		if len(organizedFiles) > 0 {
 			service.tasks.NotifyLibraryChanged()
+		}
+	}
+	if record.Recovery != nil && record.Recovery.Organized && remote.FileID != "" {
+		if cleanupErr := service.drive.CleanupStagingContainer(ctx, sess.Source(), remote.FileID); cleanupErr != nil {
+			slog.WarnContext(ctx, "cleanup organized 115 staging folder", "account_id", record.AccountID, "file_id", remote.FileID, "error", cleanupErr)
 		}
 	}
 	return nil

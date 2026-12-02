@@ -299,7 +299,7 @@ func TestCompletionWinsOverCancelAndSwitch(t *testing.T) {
 				t.Fatal(err)
 			}
 			current := s.database.OfflineDownload.GetX(t.Context(), record.TaskID)
-			if current.Status != offlinedownload.StatusDone || *moves != 2 || s.database.Task.Query().CountX(t.Context()) != baseline {
+			if current.Status != offlinedownload.StatusDone || *moves != 3 || s.database.Task.Query().CountX(t.Context()) != baseline {
 				t.Fatalf("completion did not organize independently: %+v moves=%d", current, *moves)
 			}
 		})

@@ -14,14 +14,22 @@ type Attempt struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
-// OrganizeFile fixes a video's identity and final name before any cloud move.
+// OrganizeFile fixes a video or accompanying subtitle's identity and final name
+// before any cloud move.
 type OrganizeFile struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	// ParentID records the file's original parent directory when the plan was
-	// created, so a staged organization can verify the file is still at the
-	// staging root (or already at its destination) before moving it.
+	// created, so a staged organization can verify the file is still in its
+	// expected staging folder (or already at its destination) before moving it.
 	ParentID string `json:"parent_id,omitempty"`
+	// ContainerID records the top-level staging subdirectory that held this file
+	// (empty for files directly under the staging root) so post-move cleanup can
+	// remove emptied staging folders safely.
+	ContainerID string `json:"container_id,omitempty"`
+	// Subtitle marks an accompanying subtitle file moved beside the movie's
+	// videos without being indexed as a video row.
+	Subtitle bool `json:"subtitle,omitempty"`
 }
 
 // Recovery is a durable checkpoint. A replacement is never submitted until
