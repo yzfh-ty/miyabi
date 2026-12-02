@@ -6,8 +6,18 @@ Miyabi 支持直接对接 115、光鸭和本地影片进行刮削、订阅，也
 
 [Telegram Channel](https://t.me/miyabi_cn)
 
-> \[!IMPORTANT]
+> [!IMPORTANT]
 > 1.0.0 版本不支持老版本的数据库，请重新进行部署。
+
+## 本分支说明（配合 `115helper` + MediaWarp）
+
+本分支基于上游 [ppxb/miyabi](https://github.com/ppxb/miyabi)，重点针对「**Miyabi 负责 115 下载/整理/刮削/字幕 + `115helper` 生成 `.strm` + MoviePilot MediaWarp 反代播放**」场景做了增强：
+
+- **115 暂存 → 成品双目录整理**：离线下载落入暂存目录，完成后自动筛选正片（`>= 100 MiB`）与同目录匹配字幕，按 `番号前缀/番号/` 规范命名搬运到成品目录；支持每 5 分钟定时巡检暂存子目录（含目录名兜底提取番号）。
+- **暂存目录自动清理与失败重试**：下载任务对应的正片整理完成后，自动删除暂存目录里遗留的种子文件夹、小广告及杂项文件（绝不删成品库与暂存根目录），清理状态持久化并在网络/限流失败后自动重试。
+- **按来源隔离刮削**：115 可设为「仅整理、不刮削」，本地 `.strm` 目录开启实时监控（Linux `inotify`）与就地刮削（仅写侧车 NFO/封面/剧照，不改写 `.strm` 内容），并支持单部手动纠偏番号重刮与删除 `.strm` 后自动清理云端幽灵条目。
+- **自动中文字幕**：刮削完成后自动匹配下载中文字幕至 `.strm` 同级目录，支持单集与 `-cd1`/`-cd2` 多分段影片按分卷精确匹配。
+- **独立发布工作流**：GitHub Actions 仅在推送 `v*.*.*` 标签或手动触发 **Run workflow** 时构建多架构镜像（`linux/amd64`、`linux/arm64`）与 Release；手动触发可选择 `patch` / `minor` / `major` 自动递增并推送新标签。
 
 ## 项目预览
 
@@ -18,15 +28,17 @@ Miyabi 支持直接对接 115、光鸭和本地影片进行刮削、订阅，也
 > \[!TIP]
 > 您可以借助 AI 完成项目的部署，如果要对公网访问，请注意网络安全。
 
-公开镜像：
+公开镜像（本分支）：
 
 ```text
-ghcr.io/ppxb/miyabi
+ghcr.io/yzfh-ty/miyabi
 ```
+
+（上游原版镜像为 `ghcr.io/ppxb/miyabi`）
 
 ### 1. 使用 Docker CLI 运行
 
-请将 `/path/to/data` 替换为主机上的数据持久化目录，并将 `change-this-password` 替换为自定义密码：
+请将 `/path/to/data` 替换为主机上的数据持久化目录，并将 `change-this-password` 替换为自定义密码（若配合 `115helper` 进行本地 `.strm` 刮削，可额外挂载本地 `.strm` 目录）：
 
 ```bash
 docker run -d \
@@ -36,11 +48,13 @@ docker run -d \
   -p 8080:8080 \
   -v /path/to/data:/app/data \
   -e MIYABI_ACCESS_PASSWORD='change-this-password' \
-  ghcr.io/ppxb/miyabi:latest
+  ghcr.io/yzfh-ty/miyabi:latest
 ```
 
+若配合 `115helper` 进行本地 `.strm` 刮削，可在上述命令中额外追加 `-v /path/to/strm:/media/strm`。
+
 > [!NOTE]
-> 如果配合 Emby 使用，生成的 STRM 播放直链与元数据默认输出在 `/app/data/emby`（对应宿主机目录 `/path/to/data/emby`）。您可将该目录挂载至 Emby 容器作为媒体库。公开地址与 Emby 集成请在服务启动后通过 Web 界面「设置」→「输出目标」中配置。
+> 如果使用 Miyabi 自带 Emby 导出，生成的 STRM 播放直链与元数据默认输出在 `/app/data/emby`（对应宿主机目录 `/path/to/data/emby`）。若改用 `115helper` 生成 `.strm`，只需在 Web 界面将本地 `.strm` 目录添加为本地来源并开启刮削，115 来源关闭刮削，Emby 设置与通知均无需配置。
 
 ### 2. 使用 Docker Compose（推荐）
 
@@ -49,7 +63,7 @@ docker run -d \
 ```yaml
 services:
   miyabi:
-    image: ghcr.io/ppxb/miyabi:latest
+    image: ghcr.io/yzfh-ty/miyabi:latest
     container_name: miyabi
     restart: unless-stopped
     security_opt:
@@ -59,6 +73,8 @@ services:
       - "8080:8080"
     volumes:
       - /path/to/data:/app/data
+      # 配合 115helper 使用时，挂载宿主机本地 .strm 目录以启用 inotify 实时监控与就地刮削
+      # - /path/to/strm:/media/strm
     environment:
       - MIYABI_ACCESS_PASSWORD=change-this-password
 ```
@@ -82,7 +98,7 @@ docker logs -f miyabi
 升级时先拉取新镜像，再重新创建容器：
 
 ```bash
-docker pull ghcr.io/ppxb/miyabi:latest
+docker pull ghcr.io/yzfh-ty/miyabi:latest
 docker stop miyabi
 docker rm miyabi
 ```
@@ -94,6 +110,20 @@ docker rm miyabi
 ```bash
 docker compose pull && docker compose up -d
 ```
+
+### 查看镜像与容器版本
+
+镜像构建时会通过 OCI 标签写入版本号与提交哈希。拉取 `latest` 后，可用以下命令确认实际版本号与对应 Commit：
+
+```bash
+# 查看已拉取镜像的版本与 commit
+docker inspect --format 'version={{index .Config.Labels "org.opencontainers.image.version"}}  rev={{index .Config.Labels "org.opencontainers.image.revision"}}  created={{.Created}}' ghcr.io/yzfh-ty/miyabi:latest
+
+# 查看正在运行的容器版本（将 miyabi 替换为你的容器名）
+docker inspect --format 'version={{index .Config.Labels "org.opencontainers.image.version"}}  rev={{index .Config.Labels "org.opencontainers.image.revision"}}  created={{.Created}}' miyabi
+```
+
+也可以直接按指定版本标签拉取，例如 `ghcr.io/yzfh-ty/miyabi:v0.0.2`。
 
 ## 启动配置
 
