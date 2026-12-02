@@ -5,6 +5,7 @@ package guangya
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/netx"
 	"github.com/ppxb/miyabi/internal/pan"
 	"golang.org/x/time/rate"
 )
@@ -38,27 +40,45 @@ const (
 type Client struct {
 	http        *http.Client
 	media       *http.Client
-	limiter     *rate.Limiter
 	did         string
 	accountBase string
 	apiBase     string
 
-	mu    sync.Mutex
-	names map[string]string
+	mu        sync.Mutex
+	names     map[string]*list.Element
+	nameOrder *list.List
+}
+
+// nameCacheLimit bounds directory/file name lookups; entries are evicted LRU.
+const nameCacheLimit = 1024
+
+type nameCacheEntry struct {
+	id   string
+	name string
 }
 
 func New() *Client { return NewWithBases(accountBase, apiBase) }
 
 // NewWithBases allows tests to point the client at a local server.
 func NewWithBases(accountURL, apiURL string) *Client {
+	apiTransport := netx.NewThrottleTransport(netx.ThrottleOptions{
+		Base:         http.DefaultTransport,
+		Limiter:      rate.NewLimiter(rate.Limit(5), 5),
+		Timeout:      35 * time.Second,
+		Retries:      2,
+		RetryWait:    time.Second,
+		MaxRetryWait: 5 * time.Second,
+	})
+	mediaTransport := http.DefaultTransport.(*http.Transport).Clone()
+	mediaTransport.ResponseHeaderTimeout = 35 * time.Second
 	return &Client{
-		http:        &http.Client{Timeout: 35 * time.Second},
-		media:       &http.Client{},
-		limiter:     rate.NewLimiter(rate.Limit(5), 5),
+		http:        &http.Client{Transport: apiTransport},
+		media:       &http.Client{Transport: mediaTransport},
 		did:         newDeviceID(),
 		accountBase: accountURL,
 		apiBase:     apiURL,
-		names:       make(map[string]string),
+		names:       make(map[string]*list.Element),
+		nameOrder:   list.New(),
 	}
 }
 
@@ -116,18 +136,35 @@ func (e *envelope) err() error {
 	return &apiError{code: e.Code, msg: e.Msg}
 }
 
-func (c *Client) do(ctx context.Context, method, address string, headers map[string]string, body any) (int, []byte, error) {
+// statusError keeps the upstream response message while exposing retry
+// metadata, so a long Retry-After can be scheduled instead of waited inline.
+type statusError struct {
+	message    string
+	status     int
+	retryAfter time.Duration
+}
+
+func (e *statusError) Error() string           { return e.message }
+func (e *statusError) PublicMessage() string   { return e.message }
+func (e *statusError) DomainKind() domain.Kind { return domain.KindUpstream }
+func (e *statusError) Retryable() bool {
+	return e.status == http.StatusRequestTimeout || e.status == http.StatusTooManyRequests ||
+		e.status >= 500 && e.status < 600
+}
+func (e *statusError) RetryWait() time.Duration { return e.retryAfter }
+
+func (c *Client) do(ctx context.Context, method, address string, headers map[string]string, body any) (int, []byte, time.Duration, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, 0, err
 		}
 		reader = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, address, reader)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
 	for key, value := range headers {
 		req.Header.Set(key, value)
@@ -135,23 +172,20 @@ func (c *Client) do(ctx context.Context, method, address string, headers map[str
 	if body != nil {
 		req.Header.Set("content-type", "application/json")
 	}
-	if err := c.limiter.Wait(ctx); err != nil {
-		return 0, nil, err
-	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, domain.E(domain.KindUpstream, "光鸭请求失败", err)
+		return 0, nil, 0, domain.E(domain.KindUpstream, "光鸭请求失败", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
-		return 0, nil, domain.E(domain.KindUpstream, "读取光鸭响应失败", err)
+		return 0, nil, 0, domain.E(domain.KindUpstream, "读取光鸭响应失败", err)
 	}
-	return resp.StatusCode, raw, nil
+	return resp.StatusCode, raw, domain.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), nil
 }
 
 func (c *Client) call(ctx context.Context, method, address string, headers map[string]string, body any, out any) error {
-	status, raw, err := c.do(ctx, method, address, headers, body)
+	status, raw, retryAfter, err := c.do(ctx, method, address, headers, body)
 	if err != nil {
 		return err
 	}
@@ -159,8 +193,11 @@ func (c *Client) call(ctx context.Context, method, address string, headers map[s
 		return pan.ErrUnauthorized
 	}
 	if status < 200 || status >= 300 {
-		return domain.E(domain.KindUpstream,
-			fmt.Sprintf("光鸭返回 HTTP %d%s", status, upstreamDetail(raw)), nil)
+		return &statusError{
+			message:    fmt.Sprintf("光鸭返回 HTTP %d%s", status, upstreamDetail(raw)),
+			status:     status,
+			retryAfter: retryAfter,
+		}
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -186,7 +223,7 @@ func (c *Client) callAPI(ctx context.Context, token, path string, body any, out 
 	return nil
 }
 
-func (c *Client) accountCall(ctx context.Context, method, token, path string, body any, extra map[string]string) (int, []byte, error) {
+func (c *Client) accountCall(ctx context.Context, method, token, path string, body any, extra map[string]string) (int, []byte, time.Duration, error) {
 	headers := c.accountHeaders()
 	if token != "" {
 		headers["authorization"] = "Bearer " + token
@@ -198,7 +235,7 @@ func (c *Client) accountCall(ctx context.Context, method, token, path string, bo
 }
 
 func (c *Client) callAccount(ctx context.Context, method, token, path string, body any, out any, extra map[string]string) error {
-	status, raw, err := c.accountCall(ctx, method, token, path, body, extra)
+	status, raw, retryAfter, err := c.accountCall(ctx, method, token, path, body, extra)
 	if err != nil {
 		return err
 	}
@@ -206,8 +243,11 @@ func (c *Client) callAccount(ctx context.Context, method, token, path string, bo
 		return pan.ErrUnauthorized
 	}
 	if status < 200 || status >= 300 {
-		return domain.E(domain.KindUpstream,
-			fmt.Sprintf("光鸭返回 HTTP %d%s", status, upstreamDetail(raw)), nil)
+		return &statusError{
+			message:    fmt.Sprintf("光鸭返回 HTTP %d%s", status, upstreamDetail(raw)),
+			status:     status,
+			retryAfter: retryAfter,
+		}
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -459,7 +499,7 @@ func (c *Client) BeginDeviceLogin(ctx context.Context) (DeviceLogin, error) {
 // PollDeviceLogin performs one device authorization check. OAuth pending and
 // slow_down responses are waiting states, not errors.
 func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (pan.Tokens, pan.LoginState, error) {
-	status, raw, err := c.accountCall(ctx, http.MethodPost, "", "/v1/auth/token", map[string]string{
+	status, raw, _, err := c.accountCall(ctx, http.MethodPost, "", "/v1/auth/token", map[string]string{
 		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
 		"device_code": deviceCode,
 		"client_id":   clientID,
@@ -583,7 +623,9 @@ func (c *Client) List(ctx context.Context, accessToken, directoryID string, offs
 		HasMore: offset+len(data.List) < data.Total,
 	}
 	for i, item := range data.List {
-		c.rememberName(item.FileID, item.Name)
+		if item.directory() {
+			c.rememberName(item.FileID, item.Name)
+		}
 		result.Files[i] = item.file()
 	}
 	result.Path = c.pathFor(ctx, accessToken, directoryID, data.List)
@@ -601,7 +643,9 @@ func (c *Client) Info(ctx context.Context, accessToken, fileID string) (pan.File
 	if item.GCID == "" {
 		item.GCID = videoGCID
 	}
-	c.rememberName(item.FileID, item.Name)
+	if item.directory() {
+		c.rememberName(item.FileID, item.Name)
+	}
 	file := item.file()
 	file.PickCode = fileID
 	return pan.FileInfo{
@@ -715,17 +759,17 @@ func (c *Client) ReadMetadata(ctx context.Context, accessToken, pickCode string,
 	}
 	req.Header.Set("range", fmt.Sprintf("bytes=0-%d", limit-1))
 	req.Header.Set("user-agent", pan.MediaUserAgent)
-	if err := c.limiter.Wait(ctx); err != nil {
-		return nil, err
-	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, domain.E(domain.KindUpstream, "读取光鸭文件失败", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, domain.E(domain.KindUpstream,
-			fmt.Sprintf("读取光鸭文件返回 HTTP %d", resp.StatusCode), nil)
+		return nil, &statusError{
+			message:    fmt.Sprintf("读取光鸭文件返回 HTTP %d", resp.StatusCode),
+			status:     resp.StatusCode,
+			retryAfter: domain.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
@@ -835,22 +879,30 @@ func (c *Client) AddOffline(ctx context.Context, accessToken, uri, directoryID s
 }
 
 func (c *Client) RemoveOffline(ctx context.Context, accessToken, hash string) error {
-	tasks, err := c.cloudTasks(ctx, accessToken)
+	taskID := ""
+	err := c.walkCloudTasks(ctx, accessToken, func(tasks []cloudTask) (bool, error) {
+		for _, task := range tasks {
+			if strings.EqualFold(magnetHashOfTask(task), hash) {
+				taskID = task.TaskID
+				return false, nil
+			}
+		}
+		return true, nil
+	})
 	if err != nil {
 		return err
 	}
-	for _, task := range tasks {
-		if strings.EqualFold(magnetHashOfTask(task), hash) {
-			var result struct{}
-			return c.callAPI(ctx, accessToken, "/nd.bizcloudcollection.s/v2/delete_task",
-				map[string]any{"taskIds": []string{task.TaskID}}, &result)
-		}
+	if taskID == "" {
+		return nil
 	}
-	return nil
+	var result struct{}
+	return c.callAPI(ctx, accessToken, "/nd.bizcloudcollection.s/v2/delete_task",
+		map[string]any{"taskIds": []string{taskID}}, &result)
 }
 
 func (c *Client) OfflineTasks(ctx context.Context, accessToken string, page int) (pan.OfflinePage, error) {
 	if page > 1 {
+		// cloudTasks aggregates every cursor page into page 1.
 		return pan.OfflinePage{PageCount: 1}, nil
 	}
 	tasks, err := c.cloudTasks(ctx, accessToken)
@@ -891,6 +943,19 @@ func (c *Client) OfflineTasks(ctx context.Context, accessToken string, page int)
 
 func (c *Client) cloudTasks(ctx context.Context, accessToken string) ([]cloudTask, error) {
 	var all []cloudTask
+	err := c.walkCloudTasks(ctx, accessToken, func(page []cloudTask) (bool, error) {
+		all = append(all, page...)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return all, nil
+}
+
+// walkCloudTasks pages through the upstream task list and stops when visit
+// returns false.
+func (c *Client) walkCloudTasks(ctx context.Context, accessToken string, visit func([]cloudTask) (bool, error)) error {
 	cursor := ""
 	for {
 		var data struct {
@@ -902,13 +967,15 @@ func (c *Client) cloudTasks(ctx context.Context, accessToken string) ([]cloudTas
 			"cursor":   cursor,
 			"pageSize": 50,
 		}
-		err := c.callAPI(ctx, accessToken, "/nd.bizcloudcollection.s/v1/list_task", body, &data)
-		if err != nil {
-			return nil, err
+		if err := c.callAPI(ctx, accessToken, "/nd.bizcloudcollection.s/v1/list_task", body, &data); err != nil {
+			return err
 		}
-		all = append(all, data.List...)
-		if data.Cursor == "" || len(data.List) == 0 {
-			return all, nil
+		more, err := visit(data.List)
+		if err != nil {
+			return err
+		}
+		if !more || data.Cursor == "" || len(data.List) == 0 {
+			return nil
 		}
 		cursor = data.Cursor
 	}
@@ -935,16 +1002,33 @@ func (c *Client) rememberName(id, name string) {
 		return
 	}
 	c.mu.Lock()
-	c.names[id] = name
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if element, ok := c.names[id]; ok {
+		element.Value.(*nameCacheEntry).name = name
+		c.nameOrder.MoveToFront(element)
+		return
+	}
+	c.names[id] = c.nameOrder.PushFront(&nameCacheEntry{id: id, name: name})
+	if c.nameOrder.Len() > nameCacheLimit {
+		oldest := c.nameOrder.Back()
+		c.nameOrder.Remove(oldest)
+		delete(c.names, oldest.Value.(*nameCacheEntry).id)
+	}
 }
 
 func (c *Client) cachedName(id string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.names[id]
+	element, ok := c.names[id]
+	if !ok {
+		return ""
+	}
+	c.nameOrder.MoveToFront(element)
+	return element.Value.(*nameCacheEntry).name
 }
 
+// nameOf resolves a display name on a best-effort basis: path metadata must
+// not fail a file listing, so lookup errors leave the name empty.
 func (c *Client) nameOf(ctx context.Context, accessToken, id string) string {
 	if name := c.cachedName(id); name != "" {
 		return name

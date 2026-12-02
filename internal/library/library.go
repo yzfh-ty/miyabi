@@ -146,7 +146,8 @@ type Options struct {
 	ScrapeSources func(context.Context) ([]domain.LibrarySource, error)
 	// ScrapePolicy coordinates source saves with scan and scrape publication.
 	ScrapePolicy *source.Service
-	// Pacing defaults to scan.DefaultPacing; tests can provide a no-op.
+	// Pacing optionally delays scan pages. Drive transports already throttle
+	// requests, so production leaves it nil; tests may provide a no-op.
 	Pacing func(context.Context) error
 }
 
