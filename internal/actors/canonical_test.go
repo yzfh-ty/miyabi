@@ -1,7 +1,6 @@
 package actors
 
 import (
-	"encoding/xml"
 	"reflect"
 	"strconv"
 	"testing"
@@ -42,25 +41,6 @@ func TestCanonicalizeActorsUsesOneProfileIdentity(t *testing.T) {
 	}
 	if !reflect.DeepEqual(doc.Actors, original) {
 		t.Fatal("CanonicalActors mutated its input")
-	}
-	exportedDoc := doc
-	exportedDoc.SourceActors, exportedDoc.Actors = doc.Actors, actors
-	body, err := nfo.Encode(exportedDoc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var exported struct {
-		Actors []nfo.Actor `xml:"actor"`
-	}
-	if err := xml.Unmarshal(body, &exported); err != nil {
-		t.Fatal(err)
-	}
-	if len(exported.Actors) != 1 || exported.Actors[0].MediaServerID == "" {
-		t.Fatalf("export lost canonical actor identity: %+v", exported.Actors)
-	}
-	restored, err := nfo.Decode(body)
-	if err != nil || !reflect.DeepEqual(restored.Actors, original) || !reflect.DeepEqual(doc.Actors, original) {
-		t.Fatalf("rescan lost original source cast: %+v, %v", restored.Actors, err)
 	}
 	doc.Actors = actors
 	canonical := "miyabi-actor-" + strconv.Itoa(profile.ID)

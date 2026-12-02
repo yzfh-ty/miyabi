@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain/download"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/export"
+	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -82,7 +84,7 @@ func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySo
 			videos[i] = item.file
 			metaByID[item.file.ID] = item
 		}
-		named := export.NamedVideos(code, videos)
+		named := namedOrganizeVideos(code, videos)
 		plan := make([]download.OrganizeFile, 0, len(named))
 		seenParents := make(map[string]bool)
 		var candidateSubs []stagingEntry
@@ -319,7 +321,7 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 		if len(videos) == 0 {
 			return nil, ErrNoOrganizeVideos
 		}
-		named := export.NamedVideos(code, videos)
+		named := namedOrganizeVideos(code, videos)
 		plan := make([]download.OrganizeFile, 0, len(named)+len(subtitles))
 		for _, video := range named {
 			plan = append(plan, download.OrganizeFile{ID: video.ID, Name: video.Name})
@@ -756,4 +758,56 @@ func (idx organizeNameIndex) check(fileID, name string) error {
 		}
 	}
 	return nil
+}
+
+// namedOrganizeVideos applies natural ordering and -cdN numbering matching STRM export.
+func namedOrganizeVideos(code string, videos []pan.File) []pan.File {
+	result := slices.Clone(videos)
+	slices.SortFunc(result, func(a, b pan.File) int {
+		if c := naturalCompareName(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	stem := nfo.FileStem(code)
+	for i := range result {
+		ext := filepath.Ext(result[i].Name)
+		name := stem
+		if len(result) > 1 {
+			name = fmt.Sprintf("%s-cd%d", stem, i+1)
+		}
+		result[i].Name = name + ext
+	}
+	return result
+}
+
+func naturalCompareName(a, b string) int {
+	aLower, bLower := strings.ToLower(a), strings.ToLower(b)
+	i, j := 0, 0
+	for i < len(aLower) && j < len(bLower) {
+		if aLower[i] >= '0' && aLower[i] <= '9' && bLower[j] >= '0' && bLower[j] <= '9' {
+			startA, startB := i, j
+			for i < len(aLower) && aLower[i] >= '0' && aLower[i] <= '9' {
+				i++
+			}
+			for j < len(bLower) && bLower[j] >= '0' && bLower[j] <= '9' {
+				j++
+			}
+			numA := strings.TrimLeft(aLower[startA:i], "0")
+			numB := strings.TrimLeft(bLower[startB:j], "0")
+			if len(numA) != len(numB) {
+				return cmp.Compare(len(numA), len(numB))
+			}
+			if c := cmp.Compare(numA, numB); c != 0 {
+				return c
+			}
+			continue
+		}
+		if aLower[i] != bLower[j] {
+			return cmp.Compare(aLower[i], bLower[j])
+		}
+		i++
+		j++
+	}
+	return cmp.Compare(len(aLower)-i, len(bLower)-j)
 }

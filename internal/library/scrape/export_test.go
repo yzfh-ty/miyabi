@@ -2,7 +2,6 @@ package scrape
 
 import (
 	"encoding/base64"
-	"encoding/xml"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,10 +45,8 @@ func TestExportLocalMovieWritesCanonicalActorIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc struct {
-		Actors []nfo.Actor `xml:"actor"`
-	}
-	if err := xml.Unmarshal(body, &doc); err != nil {
+	doc, err := nfo.Decode(body)
+	if err != nil {
 		t.Fatal(err)
 	}
 	wantID := "miyabi-actor-" + strconv.Itoa(profile.ID)
@@ -59,10 +56,6 @@ func TestExportLocalMovieWritesCanonicalActorIdentity(t *testing.T) {
 	}
 	if record.Metadata.Actors[0].MediaServerID != "" {
 		t.Fatal("export rewrote stored movie metadata")
-	}
-	restored, err := nfo.Decode(body)
-	if err != nil || len(restored.Actors) != 1 || restored.Actors[0] != record.Metadata.Actors[0] {
-		t.Fatalf("rescan changed the source actor identity: %+v, %v", restored.Actors, err)
 	}
 }
 

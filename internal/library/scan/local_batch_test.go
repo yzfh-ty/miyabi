@@ -446,21 +446,6 @@ func TestLocalArtworkPreparationAllowsWritesAndBlocksPruningUntilCommit(t *testi
 	scraper.UnlockArtwork()
 }
 
-func TestLocalImportEventOnlyReportsNewMedia(t *testing.T) {
-	scanner := localScannerFixture(t)
-	root := t.TempDir()
-	writeLocalFile(t, root, "ABP-123.strm", []byte("https://example/video"))
-	writeLocalFile(t, root, "ABP-123.nfo", []byte("<movie><num>ABP-123</num><title>Local</title></movie>"))
-	first, err := scanner.Scan(t.Context(), root)
-	if err != nil || len(first.NewMovieIDs) != 1 {
-		t.Fatalf("first: %+v %v", first, err)
-	}
-	second, err := scanner.Scan(t.Context(), root)
-	if err != nil || len(second.NewMovieIDs) != 0 {
-		t.Fatalf("repeat: %+v %v", second, err)
-	}
-}
-
 func TestLocalScanRemovesDeletedFilesAndUnreferencedMovies(t *testing.T) {
 	scanner := localScannerFixture(t)
 	ctx := t.Context()
@@ -856,52 +841,6 @@ func TestLocalScanKeepsRowsForUnidentifiedFilesStillOnDisk(t *testing.T) {
 	record := scanner.db.File.Query().Where(file.NameEQ("movie.mp4")).OnlyX(ctx)
 	if record.MovieID == nil || *record.MovieID != film.ID {
 		t.Fatalf("file still on disk lost its movie association: %+v", record)
-	}
-}
-
-func TestLocalScanCleanupPrunesUnscrapedCloudGhostMovie(t *testing.T) {
-	scanner := localScannerFixture(t)
-	ctx, root := t.Context(), t.TempDir()
-	// Configure an organize-only (scrape-disabled) 115 source and a scraped 115 source.
-	scanner.db.StorageSource.Create().SetID("cloud-unscraped").SetKind("115").SetName("115 Organize").SetEnabled(true).
-		SetConfig(map[string]string{"account_id": "100", "scrape_enabled": "false"}).ExecX(ctx)
-	scanner.db.StorageSource.Create().SetID("cloud-scraped").SetKind("115").SetName("115 Scraped").SetEnabled(true).
-		SetConfig(map[string]string{"account_id": "200", "scrape_enabled": "true"}).ExecX(ctx)
-
-	writeLocalFile(t, root, "GHOST-001.strm", []byte("http://115helper/play/1"))
-	writeLocalFile(t, root, "KEEP-002.strm", []byte("http://115helper/play/2"))
-	writeLocalFile(t, root, "STAY-003.strm", []byte("http://115helper/play/3"))
-	if _, err := scanner.Scan(ctx, root); err != nil {
-		t.Fatal(err)
-	}
-	ghost := scanner.db.Movie.Query().Where(movie.CodeEQ("GHOST-001")).OnlyX(ctx)
-	keep := scanner.db.Movie.Query().Where(movie.CodeEQ("KEEP-002")).OnlyX(ctx)
-	scanner.db.File.Create().SetFileID("c100-1").SetName("GHOST-001.mp4").SetSize(1 << 30).
-		SetAccountID("100").SetRootID("20").SetPath("/Media/GHOST/GHOST-001/GHOST-001.mp4").SetMovieID(ghost.ID).ExecX(ctx)
-	scanner.db.File.Create().SetFileID("c200-1").SetName("KEEP-002.mp4").SetSize(1 << 30).
-		SetAccountID("200").SetRootID("20").SetPath("/Media/KEEP/KEEP-002/KEEP-002.mp4").SetMovieID(keep.ID).ExecX(ctx)
-
-	if err := os.Remove(filepath.Join(root, "GHOST-001.strm")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(root, "KEEP-002.strm")); err != nil {
-		t.Fatal(err)
-	}
-	result, err := scanner.Scan(ctx, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.RemovedFiles != 2 || result.RemovedMovies != 1 {
-		t.Fatalf("removals = %d files, %d movies, want 2 and 1", result.RemovedFiles, result.RemovedMovies)
-	}
-	if scanner.db.Movie.Query().Where(movie.IDEQ(ghost.ID)).ExistX(ctx) {
-		t.Fatal("ghost movie backed only by unscraped 115 source survived local .strm deletion")
-	}
-	if scanner.db.File.Query().Where(file.FileIDEQ("c100-1")).ExistX(ctx) {
-		t.Fatal("stale unscraped 115 file row survived local .strm deletion")
-	}
-	if !scanner.db.Movie.Query().Where(movie.IDEQ(keep.ID)).ExistX(ctx) {
-		t.Fatal("movie backed by scrape-enabled cloud source was wrongly deleted")
 	}
 }
 

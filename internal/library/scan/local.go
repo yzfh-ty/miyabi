@@ -19,7 +19,6 @@ import (
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/nfo"
-	"github.com/ppxb/miyabi/internal/source"
 )
 
 // LocalScanResult summarizes the outcome of a local directory scan.
@@ -31,8 +30,6 @@ type LocalScanResult struct {
 	RemovedFiles    int   `json:"removed_files"`
 	RemovedMovies   int   `json:"removed_movies"`
 	PendingMovieIDs []int `json:"-"`
-	NewMovieIDs     []int `json:"-"`
-	rebuild         bool
 	pending         map[int]struct{}
 }
 
@@ -74,11 +71,6 @@ type dirGroup struct {
 // SQLite database. Indexed files that no longer exist under rootDir are
 // removed once the walk completes, so files deleted from disk leave the library.
 func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResult, error) {
-	return s.ScanMode(ctx, rootDir, false)
-}
-
-// ScanMode can explicitly refresh all matched movies, even with existing NFOs.
-func (s *LocalScanner) ScanMode(ctx context.Context, rootDir string, rebuild bool) (*LocalScanResult, error) {
 	rootDir, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve local directory: %w", err)
@@ -91,7 +83,7 @@ func (s *LocalScanner) ScanMode(ctx context.Context, rootDir string, rebuild boo
 		return nil, fmt.Errorf("local path %s is not a directory", rootDir)
 	}
 
-	result := &LocalScanResult{rebuild: rebuild}
+	result := &LocalScanResult{}
 	dirs := make(map[string]*dirGroup)
 	mediaSeen := 0
 
@@ -244,9 +236,6 @@ func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string
 		if err != nil {
 			return fmt.Errorf("remove missing local file indexes: %w", err)
 		}
-		if err := pruneOrphanedUnscrapedCloudFiles(ctx, tx, movieIDs); err != nil {
-			return err
-		}
 		codes, err := removeUnreferencedMovies(ctx, tx, movieIDs)
 		if err != nil {
 			return err
@@ -255,82 +244,6 @@ func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string
 		return nil
 	})
 	return removedFiles, removedMovies, err
-}
-
-// pruneOrphanedUnscrapedCloudFiles drops cloud file rows left behind by
-// organize-only (scrape-disabled) cloud sources once the movie's local .strm
-// files have all been deleted from disk, preventing ghost movies from staying
-// in the library when cloud scans are intentionally disabled.
-func pruneOrphanedUnscrapedCloudFiles(ctx context.Context, tx *ent.Tx, movieIDs []int) error {
-	if len(movieIDs) == 0 {
-		return nil
-	}
-	sources, err := source.New(tx.Client(), nil).List(ctx)
-	if err != nil {
-		return fmt.Errorf("list storage sources for stale cleanup: %w", err)
-	}
-	configuredCloud := make(map[string]bool)
-	scrapedCloud := make(map[string]bool)
-	for _, src := range sources {
-		if src.Kind != source.Kind115 && src.Kind != source.KindGuangya {
-			continue
-		}
-		accountID := strings.TrimSpace(src.Config["account_id"])
-		if accountID == "" {
-			continue
-		}
-		if src.Config["scrape_enabled"] == "true" {
-			scrapedCloud[accountID] = true
-			continue
-		}
-		if src.Enabled {
-			configuredCloud[accountID] = true
-		}
-	}
-	unscraped := make(map[string]bool)
-	for accountID := range configuredCloud {
-		if !scrapedCloud[accountID] {
-			unscraped[accountID] = true
-		}
-	}
-	if len(unscraped) == 0 {
-		return nil
-	}
-	remaining, err := tx.File.Query().
-		Where(file.MovieIDIn(movieIDs...)).
-		Select(file.FieldID, file.FieldMovieID, file.FieldAccountID).
-		All(ctx)
-	if err != nil {
-		return fmt.Errorf("load remaining movie files: %w", err)
-	}
-	byMovie := make(map[int][]*ent.File, len(movieIDs))
-	for _, entry := range remaining {
-		if entry.MovieID != nil {
-			byMovie[*entry.MovieID] = append(byMovie[*entry.MovieID], entry)
-		}
-	}
-	var staleIDs []int
-	for _, files := range byMovie {
-		allUnscraped := len(files) > 0
-		for _, entry := range files {
-			if entry.AccountID == domain.LocalAccountID || !unscraped[entry.AccountID] {
-				allUnscraped = false
-				break
-			}
-		}
-		if allUnscraped {
-			for _, entry := range files {
-				staleIDs = append(staleIDs, entry.ID)
-			}
-		}
-	}
-	if len(staleIDs) == 0 {
-		return nil
-	}
-	if _, err := tx.File.Delete().Where(file.IDIn(staleIDs...)).Exec(ctx); err != nil {
-		return fmt.Errorf("remove orphaned unscraped cloud file indexes: %w", err)
-	}
-	return nil
 }
 
 func isImageFile(name string) bool {

@@ -214,8 +214,6 @@ func libraryFixture(t testing.TB) (*libraryTestService, domain.TaskInfo, domain.
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	source := domain.LibrarySource{AccountID: "100", Directory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"}}
-	store.Client.StorageSource.Create().SetID("fixture-cloud").SetKind("115").SetName("Cloud").SetEnabled(true).
-		SetConfig(map[string]string{"account_id": source.AccountID, "scrape_enabled": "true"}).ExecX(t.Context())
 	driveSvc := newMountedDrive(t, store.Client, &panStub{}, source)
 	taskSvc := tasks.NewService(store.Client, tasks.NewRegistry())
 	images, err := mediaimage.NewCache(t.TempDir())
@@ -232,12 +230,6 @@ func libraryFixture(t testing.TB) (*libraryTestService, domain.TaskInfo, domain.
 	taskSvc.Registry().Register(tasks.NewHandler(tasks.KindScan, lib.Scan, lib.Finished))
 	taskSvc.Registry().Register(tasks.NewHandler(tasks.KindScrape, scrape.Scrape, scrape.Finished))
 	return lib, queued, domain.ScanPayload{Source: source, Scan: domain.ScanProgress{Stage: "scanning"}}
-}
-
-func enableLocalScraping(t testing.TB, client *ent.Client, root string) {
-	t.Helper()
-	client.StorageSource.Create().SetID("local-" + root).SetKind("local").SetName("Local").SetEnabled(true).
-		SetConfig(map[string]string{"path": root, "scrape_enabled": "true"}).ExecX(t.Context())
 }
 
 func panConcurrencyFixture(t *testing.T) (*libraryTestService, *panStub) {

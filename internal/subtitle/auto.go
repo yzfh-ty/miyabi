@@ -131,14 +131,9 @@ func (s *Service) EnsureChinese(ctx context.Context, id int) (result AutoResult,
 	if err != nil {
 		return result, err
 	}
-	// Automatic acquisition belongs to enabled local media sources only.
-	local, err := s.db.File.Query().Where(file.MovieIDEQ(id), file.AccountIDEQ(domain.LocalAccountID)).All(ctx)
-	if err != nil {
-		return result, err
-	}
-	if s.localRoots == nil || len(local) == 0 || len(targets) == 0 {
+	if len(targets) == 0 {
 		result.Status = "skipped"
-		result.Message = "需要有效的本地影片目录"
+		result.Message = "未找到可用的影片导出目录或本地目录"
 		return result, nil
 	}
 	if len(targets) > 1 {
@@ -198,7 +193,16 @@ func (s *Service) EnsureChinese(ctx context.Context, id int) (result AutoResult,
 			return result, nil
 		}
 	}
-	for _, record := range local {
+	if subtitlemeta.HasHardSubtitle(target.Stem) {
+		result.Status = "existing"
+		result.Message = "影片文件名标记已有内嵌中文字幕"
+		return result, nil
+	}
+	files, err := s.db.File.Query().Where(file.MovieIDEQ(id)).All(ctx)
+	if err != nil {
+		return result, err
+	}
+	for _, record := range files {
 		if subtitlemeta.HasHardSubtitle(record.Name) {
 			result.Status = "existing"
 			result.Message = "影片文件名标记已有内嵌中文字幕"

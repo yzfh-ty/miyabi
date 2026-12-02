@@ -281,8 +281,6 @@ func libraryFixture(t testing.TB) testLibraryFixture {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	source := domain.LibrarySource{AccountID: "100", Directory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"}}
-	store.Client.StorageSource.Create().SetID("fixture-cloud").SetKind("115").SetName("Cloud").SetEnabled(true).
-		SetConfig(map[string]string{"account_id": source.AccountID, "scrape_enabled": "true"}).ExecX(t.Context())
 	driveSvc := newMountedDrive(t, store.Client, &panStub{}, source)
 	taskSvc := tasks.NewService(store.Client, tasks.NewRegistry())
 	images, err := mediaimage.NewCache(t.TempDir())

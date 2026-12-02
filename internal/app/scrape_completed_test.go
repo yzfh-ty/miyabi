@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/task"
@@ -59,43 +58,5 @@ func TestFailedReexportKeepsCompletedMovie(t *testing.T) {
 	if sawPending || after.ScrapeStatus != movie.ScrapeStatusDone || !after.UpdatedAt.Equal(film.UpdatedAt) {
 		t.Fatalf("completed movie changed: pending during job=%v status=%v updated %v -> %v",
 			sawPending, after.ScrapeStatus, film.UpdatedAt, after.UpdatedAt)
-	}
-}
-
-func TestSourceChangedScrapeCompletionLeavesMovieUntouched(t *testing.T) {
-	for _, status := range []movie.ScrapeStatus{movie.ScrapeStatusPending, movie.ScrapeStatusDone} {
-		t.Run(string(status), func(t *testing.T) {
-			f := newPipelineFixture(t)
-			ctx := t.Context()
-			f.drive.addFile("101", "10", "ABP-123.mp4", 2<<30, []byte("video"))
-			f.addCatalogueMovie(fixtureDetail())
-			if _, err := f.library.StartScan(ctx); err != nil {
-				t.Fatal(err)
-			}
-			f.runQueue(t)
-			film := f.store.Client.Movie.Query().OnlyX(ctx)
-			film = f.store.Client.Movie.UpdateOne(film).SetScrapeStatus(status).SaveX(ctx)
-			payload, err := tasks.EncodePayload(scrape.MetadataPayload{
-				Source: f.source, MovieID: film.ID, Code: film.Code, Rebuild: true,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			service := scrape.New(f.store.Client, nil, nil, nil, nil, scrape.Dependencies{})
-			err = ent.WithTx(ctx, f.store.Client, func(tx *ent.Tx) error {
-				change, err := service.Finished(ctx, tx, tasks.Job{Payload: payload}, fmt.Errorf("publish: %w", drive.ErrSourceChanged))
-				if change != tasks.ChangeOffline {
-					t.Errorf("invalidated scrape completion change = %v", change)
-				}
-				return err
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			after := f.store.Client.Movie.GetX(ctx, film.ID)
-			if after.ScrapeStatus != status || !after.UpdatedAt.Equal(film.UpdatedAt) {
-				t.Fatalf("invalidated scrape changed movie: status=%v updated %v -> %v", after.ScrapeStatus, film.UpdatedAt, after.UpdatedAt)
-			}
-		})
 	}
 }

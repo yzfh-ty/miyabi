@@ -8,7 +8,6 @@ import { MediaSyncSection } from '@/features/settings/media-sync-section'
 import { notifyTaskError } from '@/features/tasks/task-toast'
 
 const state = vi.hoisted(() => ({
-  pendingCount: 1,
   failedCount: 3,
   scanPending: false,
   actorPending: false,
@@ -19,10 +18,8 @@ const state = vi.hoisted(() => ({
   scanActive: null as Record<string, unknown> | null
 }))
 
-vi.mock('@/features/settings/local-discovery-settings', () => ({ LocalDiscoverySettings: () => null }))
-
 vi.mock('@/api/library', () => ({
-  useLibraryPending: () => ({ data: { count: state.pendingCount } }),
+  useLibraryPending: () => ({ data: { count: 1 } }),
   useFailedRescrapeCount: () => ({ data: { count: state.failedCount }, isPending: false }),
   useRescrapeFailedMovies: () => ({ mutate: state.rescrapeMutate, isPending: false }),
   useStartLibraryScan: () => ({ mutate: state.scanMutate, isPending: state.scanPending })
@@ -48,7 +45,6 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 beforeEach(() => {
   vi.clearAllMocks()
-  state.pendingCount = 1
   state.failedCount = 3
   state.scanPending = false
   state.actorPending = false
@@ -85,13 +81,6 @@ function button(label: string): ReactElement<Record<string, unknown>> {
   if (!found) throw new Error(`button ${label} not rendered`)
   return found
 }
-
-test('omits the pending scrape hint when no configured source needs scraping', () => {
-  state.pendingCount = 0
-  expect(renderToStaticMarkup(MediaSyncSection())).not.toContain('待刮削')
-  state.pendingCount = 2
-  expect(renderToStaticMarkup(MediaSyncSection())).toContain('待刮削 2 部影片')
-})
 
 // Dialog triggers render a button through a prop and have no onClick of their
 // own; find the rendered button rather than the trigger wrapper.

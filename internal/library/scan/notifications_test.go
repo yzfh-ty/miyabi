@@ -47,7 +47,7 @@ func TestScanNotificationsFollowTransactionCommit(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer tx.Rollback()
-				run := scanRun{scanner: &Scanner{tasksSvc: svc}, taskID: job.ID, payload: &payload, scrapeEnabled: operation == "reconcile with scrape"}
+				run := scanRun{scanner: &Scanner{tasksSvc: svc}, taskID: job.ID, payload: &payload}
 				if operation == "page" {
 					err = run.processPageTx(ctx, tx, "/Movies", []Video{{File: pan.File{ID: "new", Name: "new.mp4", Size: 1}}}, nil)
 				} else {

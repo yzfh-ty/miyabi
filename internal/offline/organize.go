@@ -20,7 +20,6 @@ import (
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/pan"
-	"github.com/ppxb/miyabi/internal/source"
 )
 
 // stagingCheckpoint persists the per-code move plans before any cloud change so
@@ -488,10 +487,6 @@ func enqueueOrganizedScrapes(ctx context.Context, tx *ent.Tx, libSource domain.L
 	}
 	organizedSource := libSource
 	organizedSource.DownloadDirectory = nil
-	allowed, err := source.CanScrape(ctx, tx.Client(), organizedSource)
-	if err != nil || !allowed {
-		return 0, err
-	}
 	jobs := make([]scan.ScrapeJob, 0, len(movies))
 	for _, film := range movies {
 		if film == nil || film.ScrapeStatus != movie.ScrapeStatusPending {

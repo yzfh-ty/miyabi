@@ -44,7 +44,7 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	}
 
 	// Ensure videos are sorted deterministically
-	videos = NamedVideos(code, videos)
+	sortFiles(videos)
 
 	// 1. Write poster and fanart FIRST
 	posterName, fanartName := "poster.jpg", "fanart.jpg"
@@ -73,11 +73,19 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 
 	// 3. Write STRM files LAST so media servers (Emby) watching via inotify detect complete assets
 	expectedSTRMs := make(map[string]bool)
-	for _, video := range videos {
-		strmName := strings.TrimSuffix(video.Name, filepath.Ext(video.Name)) + ".strm"
+	if len(videos) == 1 {
+		strmName := stem + ".strm"
 		expectedSTRMs[strmName] = true
-		if err := write(strmName, STRMContent(cfg.PublicURL, video.ID, cfg.STRMToken)); err != nil {
+		if err := write(strmName, STRMContent(cfg.PublicURL, videos[0].ID, cfg.STRMToken)); err != nil {
 			return changed, fmt.Errorf("write strm file: %w", err)
+		}
+	} else if len(videos) > 1 {
+		for i, v := range videos {
+			strmName := fmt.Sprintf("%s-cd%d.strm", stem, i+1)
+			expectedSTRMs[strmName] = true
+			if err := write(strmName, STRMContent(cfg.PublicURL, v.ID, cfg.STRMToken)); err != nil {
+				return changed, fmt.Errorf("write strm file: %w", err)
+			}
 		}
 	}
 
@@ -100,23 +108,6 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	}
 
 	return changed, nil
-}
-
-// NamedVideos shares STRM's natural ordering and numbering with cloud organizing.
-// The video extension is retained; callers do not need to recreate the naming rule.
-func NamedVideos(code string, videos []pan.File) []pan.File {
-	result := slices.Clone(videos)
-	sortFiles(result)
-	stem := nfo.FileStem(code)
-	for i := range result {
-		ext := filepath.Ext(result[i].Name)
-		name := stem
-		if len(result) > 1 {
-			name = fmt.Sprintf("%s-cd%d", stem, i+1)
-		}
-		result[i].Name = name + ext
-	}
-	return result
 }
 
 // naturalCompare compares two strings using natural numeric order (e.g. "cd2" < "cd10").

@@ -14,6 +14,8 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/ent/file"
+	"github.com/ppxb/miyabi/internal/export"
+	"github.com/ppxb/miyabi/internal/nfo"
 )
 
 var (
@@ -96,10 +98,46 @@ func (s *Service) targets(ctx context.Context, movieID int, code string) ([]subt
 			return nil, nil
 		}
 	}
-	if dir := s.exportMovieDir(code); dir != "" {
-		return []subtitlemeta.Target{{Dir: dir, Stem: code}}, nil
+	if exported := s.exportMovieTargets(code); len(exported) > 0 {
+		return exported, nil
 	}
 	return nil, nil
+}
+
+// exportMovieTargets returns all exported .strm targets under EmbyMovieDir(code),
+// supporting both single-file and multi-part (-cd1/-cd2) cloud exports.
+func (s *Service) exportMovieTargets(code string) []subtitlemeta.Target {
+	if s.exportDir == nil {
+		return nil
+	}
+	base := s.exportDir()
+	if base == "" {
+		return nil
+	}
+	dir := export.EmbyMovieDir(base, code)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var stems []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".strm") {
+			continue
+		}
+		stems = append(stems, strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name())))
+	}
+	if len(stems) == 0 {
+		return nil
+	}
+	sort.Strings(stems)
+	out := make([]subtitlemeta.Target, len(stems))
+	for i, stem := range stems {
+		out[i] = subtitlemeta.Target{Dir: dir, Stem: stem, Code: code}
+	}
+	if len(out) == 1 && out[0].Stem == nfo.FileStem(code) {
+		out[0].Code = ""
+	}
+	return out
 }
 
 func copySubtitle(source, destination string) error {

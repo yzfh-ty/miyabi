@@ -24,7 +24,6 @@ import (
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/movieflags"
-	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/syncx"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
@@ -121,19 +120,17 @@ type FilterOptions struct {
 }
 
 type Service struct {
-	database      *ent.Client
-	drive         *drive.Drive
-	tasks         *tasks.Service
-	scanner       *scan.Scanner
-	localScanner  *scan.LocalScanner
-	exportMgr     *export.Manager
-	scanLock      syncx.ContextLock
-	sources       func(context.Context) ([]domain.LibrarySource, error)
-	localSources  func(context.Context) ([]domain.LocalScanTarget, error)
-	scrapeSources func(context.Context) ([]domain.LibrarySource, error)
-	scrapePolicy  *source.Service
-	countMu       sync.Mutex
-	counts        map[string]listingCountEntry
+	database     *ent.Client
+	drive        *drive.Drive
+	tasks        *tasks.Service
+	scanner      *scan.Scanner
+	localScanner *scan.LocalScanner
+	exportMgr    *export.Manager
+	scanLock     syncx.ContextLock
+	sources      func(context.Context) ([]domain.LibrarySource, error)
+	localSources func(context.Context) ([]domain.LocalScanTarget, error)
+	countMu      sync.Mutex
+	counts       map[string]listingCountEntry
 }
 
 type Options struct {
@@ -142,33 +139,22 @@ type Options struct {
 	Sources func(context.Context) ([]domain.LibrarySource, error)
 	// LocalSources supplies the enabled local source directories.
 	LocalSources func(context.Context) ([]domain.LocalScanTarget, error)
-	// ScrapeSources supplies sources explicitly opted into metadata scraping.
-	ScrapeSources func(context.Context) ([]domain.LibrarySource, error)
-	// ScrapePolicy coordinates source saves with scan and scrape publication.
-	ScrapePolicy *source.Service
 	// Pacing optionally delays scan pages. Drive transports already throttle
 	// requests, so production leaves it nil; tests may provide a no-op.
 	Pacing func(context.Context) error
 }
 
 func New(database *ent.Client, d *drive.Drive, tasks *tasks.Service, images *mediaimage.Cache, options Options) *Service {
-	policy := options.ScrapePolicy
-	if policy == nil {
-		policy = source.New(database, d)
-	}
 	svc := &Service{
-		database:      database,
-		drive:         d,
-		tasks:         tasks,
-		scanner:       scan.New(d, database, images, tasks, options.ExportManager, options.Pacing),
-		localScanner:  scan.NewLocalScanner(database, images),
-		exportMgr:     options.ExportManager,
-		sources:       options.Sources,
-		localSources:  options.LocalSources,
-		scrapeSources: options.ScrapeSources,
-		scrapePolicy:  policy,
+		database:     database,
+		drive:        d,
+		tasks:        tasks,
+		scanner:      scan.New(d, database, images, tasks, options.ExportManager, options.Pacing),
+		localScanner: scan.NewLocalScanner(database, images),
+		exportMgr:    options.ExportManager,
+		sources:      options.Sources,
+		localSources: options.LocalSources,
 	}
-	svc.scanner.SetScrapePolicy(policy)
 	if d != nil && tasks != nil {
 		d.SetMountListener(func(ctx context.Context, event drive.MountEvent) error {
 			if event.Source.Directory.ID != "" {
@@ -231,7 +217,7 @@ func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.Tas
 			return first, queued, err
 		}
 		for _, target := range targets {
-			info, err := s.startLocalSourceScan(ctx, target.Path, target.MetadataOnly, false, rebuild)
+			info, err := s.startLocalSourceScan(ctx, target.Path, target.MetadataOnly, false)
 			if err := record(info, err); err != nil {
 				return first, queued, err
 			}
@@ -394,45 +380,15 @@ func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
 	return started, errors.Join(errs...)
 }
 
-// PendingCount reports movies in opted-in sources still awaiting metadata.
+// PendingCount reports movies across the aggregated sources still awaiting metadata.
 func (s *Service) PendingCount(ctx context.Context) (int, error) {
-	scope, err := s.scrapeScope(ctx)
+	scope, err := s.scope(ctx)
 	if err != nil {
 		return 0, err
 	}
 	return s.database.Movie.Query().
 		Where(movie.HasFilesWith(scope), movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).
 		Count(ctx)
-}
-
-func (s *Service) enabledScrapeSources(ctx context.Context) ([]domain.LibrarySource, error) {
-	if s.scrapeSources != nil {
-		return s.scrapeSources(ctx)
-	}
-	return s.scrapePolicy.ScrapeSources(ctx)
-}
-
-func (s *Service) scrapeScope(ctx context.Context) (predicate.File, error) {
-	sources, err := s.enabledScrapeSources(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return scrapeFileScope(sources), nil
-}
-
-func scrapeFileScope(sources []domain.LibrarySource) predicate.File {
-	scopes := make([]predicate.File, 0, len(sources))
-	for _, src := range sources {
-		if src.AccountID == domain.LocalAccountID {
-			scopes = append(scopes, database.LocalFiles(src.Directory.ID))
-		} else {
-			scopes = append(scopes, database.LibraryFiles(src))
-		}
-	}
-	if len(scopes) == 0 {
-		return file.IDEQ(0)
-	}
-	return file.Or(scopes...)
 }
 
 // scope aggregates files across the primary mount, configured cloud sources and

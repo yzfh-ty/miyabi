@@ -67,8 +67,10 @@ func TestStagingPartialConflictIndexesSuccessfulPartAndContinuesDiscovery(t *tes
 	if s.database.File.Query().CountX(t.Context()) != 2 || files["60"].Name != "ABP-002.mp4" || files["60"].ParentID == "10" {
 		t.Fatal("permanent conflict blocked another movie")
 	}
-	if s.database.Task.Query().CountX(t.Context()) != 1 { // Only the fixture's original scan exists.
-		t.Fatal("organizing scheduled library work")
+	// Organizing enqueues scrape tasks for each newly indexed movie (ABP-001, ABP-002)
+	// without scheduling any extra scan task beyond the fixture's original scan.
+	if got := s.database.Task.Query().CountX(t.Context()); got != 3 {
+		t.Fatalf("unexpected task count after organizing: got %d, want 3 (1 fixture scan + 2 movie scrapes)", got)
 	}
 }
 
@@ -486,8 +488,8 @@ func TestOriginalDownloadOrganizesAndIndexesWithoutScrape(t *testing.T) {
 	if record.Status != offlinedownload.StatusDone || record.ScanTaskID != 0 || !record.Recovery.Organized || len(record.FileIds) != 2 || *moves != 3 {
 		t.Fatalf("cloud completion: %+v moves=%d", record, *moves)
 	}
-	if s.database.Task.Query().CountX(t.Context()) != baseline {
-		t.Fatal("organizing queued a scan/scrape/export")
+	if got := s.database.Task.Query().CountX(t.Context()) - baseline; got != 1 {
+		t.Fatalf("expected organizing to queue 1 scrape/export task, got %d", got)
 	}
 	if s.database.Movie.Query().CountX(t.Context()) != 1 || s.database.File.Query().CountX(t.Context()) != 2 || s.database.Subtitle.Query().CountX(t.Context()) != 0 {
 		t.Fatal("wrong admission records")

@@ -10,7 +10,6 @@ export type LibrarySource = {
   provider?: string
   account_id: string
   directory: PanDirectory
-  download_directory?: PanDirectory
 }
 
 export type TaskRevisions = { library: number; offline: number; monitor: number; instance?: string }

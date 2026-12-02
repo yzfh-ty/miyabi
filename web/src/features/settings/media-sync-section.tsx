@@ -27,7 +27,6 @@ import { useTaskConnection } from '@/features/tasks/task-events'
 import { notifyTaskError, useNotifyScanTask } from '@/features/tasks/task-toast'
 import { useActiveScan } from '@/features/tasks/use-active-scan'
 import { SettingRow, SettingsSection } from './shared'
-import { LocalDiscoverySettings } from './local-discovery-settings'
 
 export function MediaSyncSection() {
   const pending = useLibraryPending()
@@ -77,15 +76,9 @@ export function MediaSyncSection() {
     <SettingsSection
       icon={<ScanSearchIcon />}
       title="数据同步"
-      description={
-        pending.data && pending.data.count > 0 ? `待刮削 ${pending.data.count} 部影片` : undefined
-      }
+      description={pending.data ? `待刮削 ${pending.data.count} 部影片` : undefined}
     >
-      <LocalDiscoverySettings />
-      <SettingRow
-        title="扫描并修复媒体库"
-        description="发现新增文件；仅为已开启刮削的源修复导出和重试刮削"
-      >
+      <SettingRow title="扫描并修复媒体库" description="发现新增文件、修复导出并重试刮削失败的影片">
         <LibraryScanButton
           rebuild={false}
           loading={tasks.isPending}
@@ -122,7 +115,7 @@ export function MediaSyncSection() {
           {bulkActive ? '正在重新刮削' : '重新刮削失败影片'}
         </Button>
       </SettingRow>
-      <SettingRow title="重建媒体库" description="重建文件索引；仅重新刮削已开启刮削的源">
+      <SettingRow title="重建媒体库" description="重新刮削全部影片和重建索引">
         <LibraryScanButton
           rebuild
           loading={tasks.isPending}

@@ -342,22 +342,10 @@ function PanSourceCard({
             <PanSpaceBlocks space={profile.space} />
 
             <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0 space-y-1 text-xs text-muted-foreground">
-                {provider === '115' ? (
-                  <p className="truncate" title={status.data?.download_directory?.path}>
-                    临时：{status.data?.download_directory?.path ?? '未选择'}
-                  </p>
-                ) : null}
-                <p className="truncate" title={status.data?.directory?.path}>
-                  {provider === '115' ? '整理后：' : ''}{status.data?.directory?.path ?? '未绑定目录'}
-                </p>
-              </div>
-              <PanDirectoryDialog
-                accountID={profile.id}
-                provider={provider}
-                directory={status.data?.directory}
-                downloadDirectory={status.data?.download_directory}
-              >
+              <span className="truncate text-xs text-muted-foreground">
+                {status.data?.directory?.path ?? '未绑定目录'}
+              </span>
+              <PanDirectoryDialog accountID={profile.id} directory={status.data?.directory}>
                 <Button variant="ghost" size="icon" aria-label="修改目录">
                   <FolderOpenIcon />
                 </Button>
@@ -403,7 +391,7 @@ function SourceDialog({
   const [name, setName] = useState(source.name)
   const [kind, setKind] = useState<SourceKind>(source.kind)
   const [path, setPath] = useState(sourcePath(source))
-  const [scrapeEnabled, setScrapeEnabled] = useState(source.config?.scrape_enabled === 'true')
+  const [scrapeMode, setScrapeMode] = useState(source.config?.scrape_mode ?? 'auto')
   const [enabled, setEnabled] = useState(source.enabled)
   const [nameError, setNameError] = useState<string | null>(null)
   const [pathError, setPathError] = useState<string | null>(null)
@@ -427,11 +415,7 @@ function SourceDialog({
       kind,
       name: name.trim(),
       enabled,
-      config: {
-        ...kept,
-        ...(needsPath ? { path: path.trim(), scrape_mode: 'auto' } : {}),
-        scrape_enabled: String(scrapeEnabled)
-      }
+      config: needsPath ? { ...kept, path: path.trim(), scrape_mode: scrapeMode } : { ...kept }
     })
   }
 
@@ -474,13 +458,7 @@ function SourceDialog({
 
           <Field>
             <FieldLabel>类型</FieldLabel>
-            <Select
-              value={kind}
-              onValueChange={value => {
-                setKind(value as SourceKind)
-                setScrapeEnabled(false)
-              }}
-            >
+            <Select value={kind} onValueChange={value => setKind(value as SourceKind)}>
               <SelectTrigger>
                 <SelectValue>{KIND_LABELS[kind]}</SelectValue>
               </SelectTrigger>
@@ -511,13 +489,24 @@ function SourceDialog({
                 />
                 {pathError ? <FieldError>{pathError}</FieldError> : null}
               </Field>
+
+              <Field>
+                <FieldLabel>刮削方式</FieldLabel>
+                <Select value={scrapeMode} onValueChange={value => value && setScrapeMode(value)}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {scrapeMode === 'local' ? '仅使用本地数据' : '自动补全'}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">自动补全</SelectItem>
+                    <SelectItem value="local">仅使用本地数据</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
             </>
           ) : (
-            <FieldDescription>
-              {kind === '115'
-                ? '保存后请在卡片中登录账号，再选择临时目录和整理后目录。'
-                : '保存后请在卡片中登录账号，登录后再选择媒体目录。'}
-            </FieldDescription>
+            <FieldDescription>保存后请在卡片中登录账号，登录后再选择媒体目录。</FieldDescription>
           )}
 
           <Field orientation="horizontal">
@@ -530,21 +519,6 @@ function SourceDialog({
               checked={enabled}
               disabled={saving}
               onCheckedChange={checked => setEnabled(checked)}
-            />
-          </Field>
-
-          <Field orientation="horizontal">
-            <FieldContent>
-              <FieldLabel htmlFor="source-scrape-enabled">刮削</FieldLabel>
-              <FieldDescription>
-                默认关闭。开启后补全该源影片的元数据，并生成已配置的导出文件。
-              </FieldDescription>
-            </FieldContent>
-            <Switch
-              id="source-scrape-enabled"
-              checked={scrapeEnabled}
-              disabled={saving}
-              onCheckedChange={setScrapeEnabled}
             />
           </Field>
 

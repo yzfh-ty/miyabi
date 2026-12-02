@@ -251,3 +251,21 @@ func TestSubtitlePartNumberHandlesEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoChineseSupportsCloudExportedSTRMDirectory(t *testing.T) {
+	f := newSubtitleFixture(t, map[string]string{"/cn.srt": simplifiedSRT}, cnCandidate("/cn.srt", subtitlemeta.LangSimplifiedChinese))
+	exportDir := filepath.Join(f.export, "ABP", "ABP-123")
+	if err := os.MkdirAll(exportDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(exportDir, "ABP-123.strm"), []byte("http://miyabi:8080/api/strm/play/fid-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
+	if err != nil || result.Status != "downloaded" {
+		t.Fatalf("cloud export auto subtitle = %+v, %v", result, err)
+	}
+	if !validSubtitle(filepath.Join(exportDir, "ABP-123.zh-CN.srt"), "srt") {
+		t.Fatal("Chinese subtitle not exported beside cloud .strm")
+	}
+}

@@ -567,7 +567,6 @@ func TestLibraryReadsSurfaceSourceLookupErrors(t *testing.T) {
 	lib.sources = func(context.Context) ([]domain.LibrarySource, error) {
 		return nil, sourceErr
 	}
-	lib.scrapeSources = lib.sources
 	ctx := t.Context()
 	if _, err := lib.Movies(ctx, 1, 20); !errors.Is(err, sourceErr) {
 		t.Errorf("Movies error = %v, want %v", err, sourceErr)

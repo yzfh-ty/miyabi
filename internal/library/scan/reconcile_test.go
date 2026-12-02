@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
@@ -25,7 +24,6 @@ import (
 	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
-	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -123,9 +121,6 @@ func reconcileFixture(t *testing.T, completed, pending int) *scanRun {
 	}
 	payload := &domain.ScanPayload{ScanID: "scan", Scan: domain.ScanProgress{Stage: "reconciling"},
 		Source: domain.LibrarySource{AccountID: "account", Directory: domain.LibraryDirectory{ID: "root", Path: "/Movies"}}}
-	store.Client.StorageSource.Create().SetID("cloud").SetKind("115").SetName("Cloud").SetEnabled(true).
-		SetConfig(map[string]string{"account_id": payload.Source.AccountID, "scrape_enabled": "true"}).ExecX(t.Context())
-	store.Client.PanAccount.Create().SetAccountID(payload.Source.AccountID).SetDirectoryID(payload.Source.Directory.ID).ExecX(t.Context())
 	encoded, err := tasks.EncodePayload(*payload)
 	if err != nil {
 		t.Fatal(err)
@@ -155,60 +150,7 @@ func reconcileFixture(t *testing.T, completed, pending int) *scanRun {
 	}
 	svc := tasks.NewService(store.Client, tasks.NewRegistry())
 	return &scanRun{scanner: &Scanner{db: store.Client, images: images, tasksSvc: svc,
-		exportMgr: export.NewManager(export.Config{EmbyDir: t.TempDir(), PublicURL: "http://localhost", STRMToken: "token"})}, taskID: job.ID, payload: payload, scrapeEnabled: true}
-}
-
-func TestReconcileWithScrapingDisabledOnlyUpdatesIndex(t *testing.T) {
-	run := reconcileFixture(t, 1, 1)
-	ctx := t.Context()
-	run.scanner.db.StorageSource.UpdateOneID("cloud").
-		SetConfig(map[string]string{"account_id": run.payload.Source.AccountID}).ExecX(ctx)
-	if err := run.reconcile(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if run.payload.Scan.Stage != "done" || run.scanner.db.File.Query().CountX(ctx) != 2 {
-		t.Fatal("disabled scraping prevented index reconciliation")
-	}
-	if run.scanner.db.Task.Query().Where(task.TypeEQ("scrape")).ExistX(ctx) {
-		t.Fatal("disabled source queued scrape tasks")
-	}
-	if got := run.scanner.db.Movie.Query().Where(movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).CountX(ctx); got != 1 {
-		t.Fatalf("disabled scraping changed pending metadata status: %d", got)
-	}
-	exports, err := os.ReadDir(run.scanner.exportMgr.Config().EmbyDir)
-	if err != nil || len(exports) != 0 {
-		t.Fatalf("disabled source generated exports: %v, %v", exports, err)
-	}
-}
-
-func TestReconcileRechecksScrapingAfterWaitingForQueue(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		run := reconcileFixture(t, 0, 1)
-		ctx := t.Context()
-		policy := source.New(run.scanner.db, nil)
-		run.scanner.SetScrapePolicy(policy)
-		queue := run.scanner.tasksSvc.Queue()
-		if err := queue.Lock(ctx); err != nil {
-			t.Fatal(err)
-		}
-		finished := make(chan error, 1)
-		go func() { finished <- run.reconcile(ctx) }()
-		synctest.Wait()
-		_, err := policy.Replace(ctx, []source.Source{{
-			ID: "cloud", Kind: source.Kind115, Name: "Cloud", Enabled: true,
-			Config: map[string]string{"account_id": run.payload.Source.AccountID, "scrape_enabled": "false"},
-		}})
-		queue.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := <-finished; err != nil {
-			t.Fatal(err)
-		}
-		if run.scanner.db.Task.Query().Where(task.TypeEQ("scrape")).ExistX(ctx) {
-			t.Fatal("scan used stale scrape policy after waiting for the queue")
-		}
-	})
+		exportMgr: export.NewManager(export.Config{EmbyDir: t.TempDir(), PublicURL: "http://localhost", STRMToken: "token"})}, taskID: job.ID, payload: payload}
 }
 
 func TestReconcilePagesPreparationWithoutHoldingDatabaseWriter(t *testing.T) {

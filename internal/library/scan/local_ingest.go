@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
-	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
@@ -250,7 +249,6 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 		}
 	}
 	var added, nfoRead int
-	var newMovieIDs []int
 	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
 		records, err := tx.File.Query().Where(file.FileIDIn(fileIDs...)).All(ctx)
 		if err != nil {
@@ -302,12 +300,12 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				existing, files[media.fileID] = updated, updated
 			}
 			// A stale exported NFO must not undo a manual correction or reassign its files.
-			if existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] && !result.rebuild {
+			if existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] {
 				continue
 			}
 			// Unchanged Miyabi output for a completed movie: its sidecars were not
 			// read and Emby already has the directory.
-			if !result.rebuild && settled[media.fileID] && existing != nil && existing.MovieID != nil {
+			if settled[media.fileID] && existing != nil && existing.MovieID != nil {
 				for _, subPath := range media.subPaths {
 					if err := indexLocalSubtitle(ctx, tx, subtitles, *existing.MovieID, subPath); err != nil {
 						return err
@@ -317,7 +315,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 			}
 			// Sidecars and cached artwork match the previous import, so the movie
 			// and its Emby entry are already current.
-			if !result.rebuild && unchanged[media.fileID] && existing != nil && existing.MovieID != nil {
+			if unchanged[media.fileID] && existing != nil && existing.MovieID != nil {
 				if current := matcher.find(media.code); current != nil && current.ID == *existing.MovieID {
 					if media.document == nil && current.ScrapeStatus == movie.ScrapeStatusPending {
 						result.addPending(current.ID)
@@ -335,12 +333,6 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				signature = media.signature
 			}
 			record := matcher.find(media.code)
-			if result.rebuild && existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] {
-				record, err = tx.Movie.Get(ctx, *existing.MovieID)
-				if err != nil {
-					return err
-				}
-			}
 			if record == nil {
 				// Create lazily so manual corrections and settled exports never
 				// produce a movie row; store the spelling indexMovies would pick
@@ -353,7 +345,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				added++
 			}
 			// An old exported NFO does not mean a failed refresh has recovered.
-			if !result.rebuild && media.document != nil && record.ScrapeStatus != movie.ScrapeStatusFailed {
+			if media.document != nil && record.ScrapeStatus != movie.ScrapeStatusFailed {
 				nfoRead++
 				var current *ent.Movie
 				if err := scrape.SaveMovieMetadata(ctx, tx, record.ID, *media.document); err != nil {
@@ -376,7 +368,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				matcher.add(current)
 				record = current
 			}
-			if result.rebuild || (media.document == nil && record.ScrapeStatus == movie.ScrapeStatusPending) {
+			if media.document == nil && record.ScrapeStatus == movie.ScrapeStatusPending {
 				result.addPending(record.ID)
 			}
 			if media.artwork != (mediaimage.Artwork{}) {
@@ -386,10 +378,6 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				}
 			}
 			if existing == nil {
-				newMovieIDs = append(newMovieIDs, record.ID)
-				if err := database.QueueSubtitleEvent(ctx, tx.Client(), record.ID, false); err != nil {
-					return err
-				}
 				created, err := tx.File.Create().SetFileID(media.fileID).SetName(media.name).SetSize(media.size).
 					SetAccountID(domain.LocalAccountID).SetRootID(domain.LocalAccountID).
 					SetPath(media.path).SetMovieID(record.ID).SetSidecarSignature(signature).Save(ctx)
@@ -423,7 +411,6 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 	if err != nil {
 		return fmt.Errorf("ingest local batch starting at %s: %w", batch[0].path, err)
 	}
-	result.NewMovieIDs = append(result.NewMovieIDs, newMovieIDs...)
 	result.MoviesAdded += added
 	result.NFORead += nfoRead
 	return nil

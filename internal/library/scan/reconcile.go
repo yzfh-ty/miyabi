@@ -103,7 +103,7 @@ func (r *scanRun) cleanupReassignedExports(ctx context.Context, cfg export.Confi
 // Prepare only bounded pages of completed movies. Files that reconciliation
 // will delete must not participate in snapshot comparison or regenerated STRMs.
 func (r *scanRun) prepareReconcile(ctx context.Context, cfg export.Config) (_ map[int]time.Time, err error) {
-	if !r.scrapeEnabled || r.payload.Rebuild {
+	if r.payload.Rebuild {
 		return nil, nil
 	}
 	// Exports rewritten before an error or cancellation look complete to the
@@ -225,9 +225,6 @@ func (r *scanRun) reconcileCleanupTx(ctx context.Context, tx *ent.Tx) error {
 // The caller holds the queue lock and commits before requesting the next page,
 // so claims and other writers proceed between pages.
 func (r *scanRun) reconcileEnqueueTx(ctx context.Context, tx *ent.Tx, reusable map[int]time.Time, after int) (int, bool, error) {
-	if !r.scrapeEnabled {
-		return 0, false, nil
-	}
 	indexed := file.And(database.LibraryFiles(r.payload.Source), file.ScanIDEQ(r.payload.ScanID))
 	query := tx.Movie.Query().Where(movie.IDGT(after), movie.HasFilesWith(indexed))
 	if r.payload.Incremental {

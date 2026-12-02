@@ -58,9 +58,8 @@ const (
 
 // App is the composition root assembling services, background workers, and the HTTP server.
 type App struct {
-	subtitles     *subtitle.Service
-	localSchedule *library.LocalScanScheduler
-	cfg           *config.Config
+	subtitles   *subtitle.Service
+	cfg         *config.Config
 	logger        *slog.Logger
 	store         *database.Store
 	server        *http.Server
@@ -125,8 +124,6 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		ExportManager: exportMgr,
 		Sources:       sourceSvc.LibrarySources,
 		LocalSources:  sourceSvc.LocalTargets,
-		ScrapeSources: sourceSvc.ScrapeSources,
-		ScrapePolicy:  sourceSvc,
 	})
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
@@ -237,10 +234,8 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	subtitleSvc := subtitle.NewService(store.Client, subtitle.NewFinder(networkSvc.ProxyManager()),
 		filepath.Join(cfg.DataDir, "subtitles"), func() string { return exportMgr.Config().EmbyDir }, embySvc)
 	subtitleSvc.ConfigureLocalRoots(sourceSvc.LocalRoots)
-	localSchedule := library.NewLocalScanScheduler(libSvc)
 	scrapeSvc := scrape.New(store.Client, driveSvc, metadataSvc, images, taskSvc, scrape.Dependencies{
 		ExportManager: exportMgr, MediaNotifier: embySvc, Subtitles: subtitleSvc, Merger: actorsSvc,
-		ScrapePolicy: sourceSvc,
 	})
 	maintenanceSvc, err := maintenance.New(cfg.DataDir, store.Client, images, scrapeSvc)
 	if err != nil {
@@ -288,7 +283,6 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		Sources:        sourceSvc,
 		Actors:         actorsSvc,
 		Subtitles:      subtitleSvc,
-		LocalSchedule:  localSchedule,
 		Frontend:       miyabi.Frontend(),
 		STRMToken:      cfg.STRMToken,
 		TrustedProxies: cfg.TrustedProxies,
@@ -302,9 +296,8 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	}
 
 	return &App{
-		subtitles:     subtitleSvc,
-		localSchedule: localSchedule,
-		cfg:           cfg,
+		subtitles:   subtitleSvc,
+		cfg:         cfg,
 		logger:        logger,
 		store:         store,
 		server:        server,
@@ -352,10 +345,6 @@ func (a *App) Run(ctx context.Context) error {
 	a.start(ctx)
 
 	var workers sync.WaitGroup
-	if a.localSchedule != nil {
-		workers.Go(func() { a.localSchedule.Run(ctx, a.logger) })
-		workers.Go(func() { a.localSchedule.Watch(ctx, a.logger) })
-	}
 	if a.subtitles != nil {
 		workers.Go(func() { a.subtitles.RunLocalAuto(ctx, a.logger) })
 	}

@@ -9,9 +9,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/movie"
-	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/library/scan"
-	"github.com/ppxb/miyabi/internal/source"
 )
 
 const embyLocalDirectoryName = "Emby 本地目录"
@@ -52,22 +50,19 @@ func (s *Service) StartLocalSourceScanModeIncremental(ctx context.Context, root 
 	return s.startLocalSourceScan(ctx, root, metadataOnly, true)
 }
 
-func (s *Service) startLocalSourceScan(ctx context.Context, root string, metadataOnly, incremental bool, rebuild ...bool) (domain.TaskInfo, error) {
+func (s *Service) startLocalSourceScan(ctx context.Context, root string, metadataOnly, incremental bool) (domain.TaskInfo, error) {
 	canonical, err := canonicalDirectory(root)
 	if err != nil {
 		return domain.TaskInfo{}, err
 	}
-	localSource := domain.LibrarySource{
+	source := domain.LibrarySource{
 		AccountID: domain.LocalAccountID,
 		Directory: domain.LibraryDirectory{ID: canonical, Name: "本地目录", Path: canonical},
 	}
-	if len(rebuild) > 0 && rebuild[0] && !metadataOnly {
-		return s.enqueueScan(ctx, localSource, true, task.StatusQueued, task.StatusRunning)
-	}
 	if incremental {
-		return s.EnqueueSyncMode(ctx, localSource, metadataOnly)
+		return s.EnqueueSyncMode(ctx, source, metadataOnly)
 	}
-	return s.EnqueueScanMode(ctx, localSource, metadataOnly)
+	return s.EnqueueScanMode(ctx, source, metadataOnly)
 }
 
 func (s *Service) localScanRoot() (string, error) {
@@ -104,11 +99,7 @@ func (s *Service) scanLocal(ctx context.Context, id int, payload domain.ScanPayl
 	if err := scan.ReportScan(ctx, s.database.Task, id, payload, s.tasks); err != nil {
 		return err
 	}
-	allowed, err := source.CanScrape(ctx, s.database, payload.Source)
-	if err != nil {
-		return err
-	}
-	result, err := s.localScanner.ScanMode(ctx, root, allowed && payload.Rebuild && !payload.MetadataOnly)
+	result, err := s.localScanner.Scan(ctx, root)
 	if err != nil {
 		return fmt.Errorf("scan local directory: %w", err)
 	}
@@ -131,6 +122,12 @@ func (s *Service) applyLocalMetadataMode(ctx context.Context, scanTaskID int, pa
 	if len(movieIDs) == 0 {
 		return nil
 	}
+	if payload.MetadataOnly {
+		_, err := s.database.Movie.Update().
+			Where(movie.IDIn(movieIDs...), movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).
+			SetScrapeStatus(movie.ScrapeStatusDone).Save(ctx)
+		return err
+	}
 	records, err := s.database.Movie.Query().
 		Where(movie.IDIn(movieIDs...)).
 		Select(movie.FieldID, movie.FieldCode, movie.FieldManualCode).
@@ -142,7 +139,7 @@ func (s *Service) applyLocalMetadataMode(ctx context.Context, scanTaskID int, pa
 	for _, record := range records {
 		jobs = append(jobs, scan.ScrapeJob{
 			Source: payload.Source, ScanTaskID: scanTaskID, MovieID: record.ID,
-			Code: record.Code, ManualCode: record.ManualCode, Rebuild: payload.Rebuild,
+			Code: record.Code, ManualCode: record.ManualCode,
 		})
 	}
 	if err := s.tasks.Queue().Lock(ctx); err != nil {
@@ -150,26 +147,12 @@ func (s *Service) applyLocalMetadataMode(ctx context.Context, scanTaskID int, pa
 	}
 	err = func() error {
 		defer s.tasks.Queue().Unlock()
-		return s.scrapePolicy.WithScrapePolicy(ctx, func() error {
-			return ent.WithTx(ctx, s.database, func(tx *ent.Tx) error {
-				allowed, err := source.CanScrape(ctx, tx.Client(), payload.Source)
-				if err != nil || !allowed {
-					return err
-				}
-				if payload.MetadataOnly {
-					return tx.Movie.Update().Where(movie.IDIn(movieIDs...), movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).
-						SetScrapeStatus(movie.ScrapeStatusDone).Exec(ctx)
-				}
-				policy := scan.LocalScrapePolicy
-				if payload.Rebuild {
-					policy = scan.ScanScrapePolicy
-				}
-				plan, err := scan.PlanScrapes(ctx, tx, jobs, policy)
-				if err != nil {
-					return err
-				}
-				return scan.CreateScrapeTasks(ctx, tx, plan.Create)
-			})
+		return ent.WithTx(ctx, s.database, func(tx *ent.Tx) error {
+			plan, err := scan.PlanScrapes(ctx, tx, jobs, scan.LocalScrapePolicy)
+			if err != nil {
+				return err
+			}
+			return scan.CreateScrapeTasks(ctx, tx, plan.Create)
 		})
 	}()
 	if err != nil {

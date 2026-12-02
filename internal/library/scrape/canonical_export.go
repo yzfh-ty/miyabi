@@ -15,7 +15,6 @@ func canonicalExportDocument(ctx context.Context, db *ent.Client, movieID int, d
 	if err != nil {
 		return nfo.Movie{}, err
 	}
-	doc.SourceActors = doc.Actors
 	doc.Actors = actors
 	return doc, nil
 }

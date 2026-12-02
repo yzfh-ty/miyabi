@@ -14,16 +14,13 @@ import (
 
 func TestLocalScanMetadataMode(t *testing.T) {
 	cases := []struct {
-		name          string
-		scrapeEnabled bool
-		metadataOnly  bool
-		wantScrape    int
-		wantStatus    movie.ScrapeStatus
+		name         string
+		metadataOnly bool
+		wantScrape   int
+		wantStatus   movie.ScrapeStatus
 	}{
-		{"default does not scrape", false, false, 0, movie.ScrapeStatusPending},
-		{"disabled does not pretend metadata is complete", false, true, 0, movie.ScrapeStatusPending},
-		{"auto completes metadata when enabled", true, false, 1, movie.ScrapeStatusPending},
-		{"explicit local mode keeps local data", true, true, 0, movie.ScrapeStatusDone},
+		{"auto completes metadata", false, 1, movie.ScrapeStatusPending},
+		{"local keeps local data", true, 0, movie.ScrapeStatusDone},
 	}
 
 	for _, testCase := range cases {
@@ -36,9 +33,6 @@ func TestLocalScanMetadataMode(t *testing.T) {
 			t.Cleanup(func() { _ = store.Close() })
 
 			root := t.TempDir()
-			if testCase.scrapeEnabled {
-				enableLocalScraping(t, store.Client, root)
-			}
 			if err := os.WriteFile(filepath.Join(root, "ABC-123.strm"), []byte("https://example.com/v"), 0o600); err != nil {
 				t.Fatal(err)
 			}

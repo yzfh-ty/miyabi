@@ -117,7 +117,7 @@ func TestLargeSharedWorkflowAvoidsSQLiteParameterLimit(t *testing.T) {
 }
 
 func TestRetryMetadataOnlyRequeuesFailedChildrenOnce(t *testing.T) {
-	lib, parent, input := libraryFixture(t)
+	lib, parent, _ := libraryFixture(t)
 	ctx := t.Context()
 	lib.database.Task.UpdateOneID(parent.ID).SetStatus(task.StatusDone).ExecX(ctx)
 	var children []*ent.Task
@@ -128,7 +128,7 @@ func TestRetryMetadataOnlyRequeuesFailedChildrenOnce(t *testing.T) {
 		{"scrape", task.StatusDone}, {"scrape", task.StatusDone},
 		{"scrape", task.StatusFailed}, {"scrape", task.StatusDone}, {"scrape", task.StatusFailed},
 	} {
-		body, err := json.Marshal(map[string]any{"scan_task_id": parent.ID, "source": input.Source, "document": map[string]string{"title": "saved document"}, "artwork": map[string]string{"poster": "cached"}})
+		body, err := json.Marshal(map[string]any{"scan_task_id": parent.ID, "document": map[string]string{"title": "saved document"}, "artwork": map[string]string{"poster": "cached"}})
 		if err != nil {
 			t.Fatal(err)
 		}

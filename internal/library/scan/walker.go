@@ -21,7 +21,6 @@ import (
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/pan"
-	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -47,30 +46,24 @@ type Scanner struct {
 	exportMgr *export.Manager
 	// pace optionally delays pages for callers that need extra pacing; the
 	// drive transports throttle requests, so it stays nil unless provided.
-	pace         func(context.Context) error
-	notifier     export.MediaNotifier
-	scrapePolicy *source.Service
+	pace     func(context.Context) error
+	notifier export.MediaNotifier
 }
 
 // New creates a new Scanner with the provided dependencies.
 func New(driveSvc *drive.Drive, db *ent.Client, images *mediaimage.Cache, tasksSvc *tasks.Service, exportMgr *export.Manager, pace func(context.Context) error) *Scanner {
 	return &Scanner{
-		driveSvc:     driveSvc,
-		db:           db,
-		images:       images,
-		tasksSvc:     tasksSvc,
-		exportMgr:    exportMgr,
-		pace:         pace,
-		scrapePolicy: source.New(db, driveSvc),
+		driveSvc:  driveSvc,
+		db:        db,
+		images:    images,
+		tasksSvc:  tasksSvc,
+		exportMgr: exportMgr,
+		pace:      pace,
 	}
 }
 
 func (s *Scanner) SetMediaNotifier(notifier export.MediaNotifier) {
 	s.notifier = notifier
-}
-
-func (s *Scanner) SetScrapePolicy(policy *source.Service) {
-	s.scrapePolicy = policy
 }
 
 // Run executes a library scan job: it walks the media directories, matches NFOs
@@ -89,7 +82,7 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	if payload.Scan.Stage == "done" {
 		return run.drainRemovedExports(ctx)
 	}
-	sess, err := s.driveSvc.OpenLibrarySource(ctx, payload.Source)
+	sess, err := s.driveSvc.OpenSource(ctx, payload.Source)
 	if err != nil {
 		return err
 	}
@@ -124,14 +117,13 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 
 // scanRun holds mutable state for one job; none of it is shared across runs.
 type scanRun struct {
-	scanner       *Scanner
-	session       drive.Session
-	taskID        int
-	payload       *domain.ScanPayload
-	directories   []Directory
-	seen          map[string]bool
-	codes         map[string]bool
-	scrapeEnabled bool
+	scanner     *Scanner
+	session     drive.Session
+	taskID      int
+	payload     *domain.ScanPayload
+	directories []Directory
+	seen        map[string]bool
+	codes       map[string]bool
 	// Counters saved with the last checkpoint; chunk commits persist these so a
 	// restart never double-counts work the checkpoint will replay.
 	checkpointProgress *domain.ScanProgress
@@ -144,10 +136,6 @@ func (r *scanRun) savePage(ctx context.Context, directoryPath string, videos []V
 }
 
 func (r *scanRun) reconcile(ctx context.Context) error {
-	policy := r.scanner.scrapePolicy
-	if policy == nil {
-		policy = source.New(r.scanner.db, r.scanner.driveSvc)
-	}
 	// Cover jobs acquire artwork protection before export configuration and
 	// source protection; keep the same order while restoring cached exports.
 	if r.scanner.images != nil {
@@ -157,25 +145,14 @@ func (r *scanRun) reconcile(ctx context.Context) error {
 		defer r.scanner.images.UnlockArtwork()
 	}
 	return r.scanner.exportMgr.WithConfig(func(expCfg export.Config) error {
-		var reusable map[int]time.Time
-		if err := policy.WithScrapePolicy(ctx, func() error {
-			allowed, err := source.CanScrape(ctx, r.scanner.db, r.payload.Source)
-			if err != nil {
-				return err
-			}
-			r.scrapeEnabled = allowed
-			if !allowed {
-				expCfg = export.Config{}
-			}
-			// Export repair, artwork checks and directory cleanup are long I/O.
-			// Keep them outside the drive commit lock so other accounts' writes and
-			// task claims do not wait behind this scan.
-			if err := r.cleanupReassignedExports(ctx, expCfg); err != nil {
-				return err
-			}
-			reusable, err = r.prepareReconcile(ctx, expCfg)
+		// Export repair, artwork checks and directory cleanup are long I/O.
+		// Keep them outside the drive commit lock so other accounts' writes and
+		// task claims do not wait behind this scan.
+		if err := r.cleanupReassignedExports(ctx, expCfg); err != nil {
 			return err
-		}); err != nil {
+		}
+		reusable, err := r.prepareReconcile(ctx, expCfg)
+		if err != nil {
 			return err
 		}
 		if err := r.withCommit(ctx, func(tx *ent.Tx) error {
@@ -201,11 +178,7 @@ func (r *scanRun) reconcile(ctx context.Context) error {
 			after = next
 		}
 		if err := r.withCommit(ctx, func(tx *ent.Tx) error {
-			cfg := expCfg
-			if !r.scrapeEnabled {
-				cfg = export.Config{}
-			}
-			return r.reconcileFinishTx(ctx, tx, cfg)
+			return r.reconcileFinishTx(ctx, tx, expCfg)
 		}); err != nil {
 			return err
 		}
@@ -225,18 +198,7 @@ func (r *scanRun) withCommit(ctx context.Context, fn func(*ent.Tx) error) error 
 			}
 			defer r.scanner.tasksSvc.Queue().Unlock()
 		}
-		policy := r.scanner.scrapePolicy
-		if policy == nil {
-			policy = source.New(r.scanner.db, r.scanner.driveSvc)
-		}
-		return policy.WithScrapePolicy(ctx, func() error {
-			allowed, err := source.CanScrape(ctx, r.scanner.db, r.payload.Source)
-			if err != nil {
-				return err
-			}
-			r.scrapeEnabled = allowed
-			return ent.WithTx(ctx, r.scanner.db, fn)
-		})
+		return ent.WithTx(ctx, r.scanner.db, fn)
 	}
 	if r.session != nil {
 		return r.session.WithSource(ctx, commit)

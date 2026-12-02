@@ -30,13 +30,10 @@ type Movie struct {
 	Studio        Entity                  `xml:"studio" json:"studio"`
 	Set           Series                  `xml:"set" json:"set"`
 	Actors        []Actor                 `xml:"actor" json:"actors"`
-	// SourceActors preserves the full source cast when the exported actor list
-	// is folded into canonical media-server identities.
-	SourceActors []Actor  `xml:"miyabi_source_actors>actor,omitempty" json:"-"`
-	Tags         []Tag    `xml:"tag" json:"tags"`
-	Genres       []string `xml:"genre" json:"genres"`
-	Thumbs       []Thumb  `xml:"thumb" json:"thumbs"`
-	Fanart       string   `xml:"fanart>thumb,omitempty" json:"fanart"`
+	Tags          []Tag                   `xml:"tag" json:"tags"`
+	Genres        []string                `xml:"genre" json:"genres"`
+	Thumbs        []Thumb                 `xml:"thumb" json:"thumbs"`
+	Fanart        string                  `xml:"fanart>thumb,omitempty" json:"fanart"`
 }
 
 type UniqueID struct {
@@ -71,26 +68,17 @@ type Actor struct {
 	MediaServerID string `xml:"sourceid,omitempty" json:"-"`
 }
 
-// Read legacy Miyabi source identities and ordinary NFO thumbnails as well as
-// the current Miyabi fields. Untagged sourceid values remain media-server ids.
+// Read ordinary NFO thumbnails as well as Miyabi's preserved source URL.
 func (actor *Actor) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
 	type actorXML Actor
 	var value struct {
 		actorXML
-		LegacyProvider string `xml:"provider,attr"`
-		LegacyThumb    string `xml:"thumb"`
+		LegacyThumb string `xml:"thumb"`
 	}
 	if err := decoder.DecodeElement(&value, &start); err != nil {
 		return err
 	}
 	*actor = Actor(value.actorXML)
-	if actor.Provider == "" && value.LegacyProvider != "" {
-		actor.Provider = value.LegacyProvider
-		if actor.ID == "" {
-			actor.ID = actor.MediaServerID
-			actor.MediaServerID = ""
-		}
-	}
 	if actor.Thumb == "" {
 		actor.Thumb = value.LegacyThumb
 	}
@@ -145,10 +133,6 @@ func Decode(body []byte) (Movie, error) {
 	var movie Movie
 	if err := xml.Unmarshal(body, &movie); err != nil {
 		return Movie{}, fmt.Errorf("decode movie NFO: %w", err)
-	}
-	if len(movie.SourceActors) > 0 {
-		movie.Actors = movie.SourceActors
-		movie.SourceActors = nil
 	}
 	if movie.Code == "" {
 		for _, id := range movie.IDs {

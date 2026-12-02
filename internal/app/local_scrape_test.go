@@ -20,8 +20,6 @@ func TestLocalSourceAutoCompleteScrapesAndExports(t *testing.T) {
 	ctx := t.Context()
 	f.addCatalogueMovie(fixtureDetail())
 	root := t.TempDir()
-	f.store.Client.StorageSource.Create().SetID("fixture-local").SetKind("local").SetName("Local").SetEnabled(true).
-		SetConfig(map[string]string{"path": root, "scrape_enabled": "true"}).ExecX(ctx)
 	for name, body := range map[string]string{"ABP-123.mp4": "video", "XYZ-999.mp4": "other"} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -47,16 +45,32 @@ func TestLocalSourceAutoCompleteScrapesAndExports(t *testing.T) {
 	}
 
 	videoRow := f.store.Client.File.Query().Where(file.MovieIDEQ(film.ID)).OnlyX(ctx)
-	if !strings.HasPrefix(videoRow.FileID, domain.LocalFileIDPrefix) {
-		t.Fatalf("unexpected local file ID: %s", videoRow.FileID)
+	movieDir := filepath.Join(f.embyDir, "ABP", "ABP-123")
+	strm, err := os.ReadFile(filepath.Join(movieDir, "ABP-123.strm"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, name := range []string{"ABP-123.nfo", "ABP-123-poster.jpg", "ABP-123-fanart.jpg"} {
-		if _, err := os.Stat(filepath.Join(root, name)); err != nil {
+	if !strings.HasPrefix(videoRow.FileID, domain.LocalFileIDPrefix) || !strings.Contains(string(strm), "/api/strm/play/"+videoRow.FileID) {
+		t.Fatalf("strm %q does not stream local file %q", strm, videoRow.FileID)
+	}
+	for _, name := range []string{"ABP-123.nfo", "poster.jpg", "fanart.jpg"} {
+		if _, err := os.Stat(filepath.Join(movieDir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if entries, err := os.ReadDir(f.embyDir); err != nil || len(entries) != 0 {
-		t.Fatalf("local source unexpectedly exported: %v %v", entries, err)
+
+	// Importing the Emby directory reads that .strm back; the video row must
+	// keep pointing at the video on disk.
+	if _, err := f.library.StartLocalSourceScanMode(ctx, f.embyDir, true); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	videoRow = f.store.Client.File.GetX(ctx, videoRow.ID)
+	if !strings.EqualFold(filepath.Base(videoRow.Path), "ABP-123.mp4") {
+		t.Fatalf("Emby import moved the video row onto %q", videoRow.Path)
+	}
+	if count := f.store.Client.File.Query().Where(file.MovieIDEQ(film.ID)).CountX(ctx); count != 1 {
+		t.Fatalf("movie files after Emby import = %d, want 1", count)
 	}
 }
 
@@ -70,8 +84,6 @@ func TestLocalSourceInsideEmbyDirectoryIsNotReexported(t *testing.T) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f.store.Client.StorageSource.Create().SetID("fixture-local").SetKind("local").SetName("Local").SetEnabled(true).
-		SetConfig(map[string]string{"path": root, "scrape_enabled": "true"}).ExecX(ctx)
 	strmPath := filepath.Join(root, "ABP-123.strm")
 	const original = "https://example.com/video.mp4\n"
 	if err := os.WriteFile(strmPath, []byte(original), 0o600); err != nil {
@@ -90,9 +102,7 @@ func TestLocalSourceInsideEmbyDirectoryIsNotReexported(t *testing.T) {
 	if body, err := os.ReadFile(strmPath); err != nil || string(body) != original {
 		t.Fatalf("user .strm rewritten: %q, %v", body, err)
 	}
-	for _, name := range []string{"ABP-123.nfo", "poster.jpg", "fanart.jpg"} {
-		if _, err := os.Stat(filepath.Join(root, name)); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := os.Stat(filepath.Join(root, "ABP-123.nfo")); !os.IsNotExist(err) {
+		t.Fatalf("exported into the source directory: %v", err)
 	}
 }
