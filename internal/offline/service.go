@@ -55,6 +55,10 @@ type Service struct {
 	stagingMu     sync.Mutex
 	stagingLocks  map[string]*syncx.ContextLock
 	enabled       EnabledSources
+	// rootCtx bounds background metadata warmups to the service lifetime.
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+	warmers    sync.WaitGroup
 }
 
 // New creates a new offline download management service. metadata prewarms the
@@ -64,6 +68,7 @@ func New(database *ent.Client, catalogue Catalogue, drive *drive.Drive, tasks *t
 	if len(enabled) > 0 {
 		enabledSources = enabled[0]
 	}
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Service{
 		database:  database,
 		catalogue: catalogue,
@@ -77,6 +82,8 @@ func New(database *ent.Client, catalogue Catalogue, drive *drive.Drive, tasks *t
 		wake:          make(chan struct{}, 1),
 		stagingLocks:  make(map[string]*syncx.ContextLock),
 		enabled:       enabledSources,
+		rootCtx:       rootCtx,
+		rootCancel:    rootCancel,
 		policy: recoveryPolicy{
 			zeroProgressTimeout: 15 * time.Minute,
 			stalledTimeout:      30 * time.Minute,
@@ -84,6 +91,12 @@ func New(database *ent.Client, catalogue Catalogue, drive *drive.Drive, tasks *t
 			maxAttempts:         3,
 		},
 	}
+}
+
+// Close cancels in-flight metadata warmups and waits for them to finish.
+func (service *Service) Close() {
+	service.rootCancel()
+	service.warmers.Wait()
 }
 
 // Pending signals the periodic sync after a submission or control operation

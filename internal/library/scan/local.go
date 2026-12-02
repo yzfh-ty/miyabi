@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 
+	"entgo.io/ent/dialect/sql"
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/subtitle"
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
@@ -24,6 +26,8 @@ type LocalScanResult struct {
 	MediaFiles      int   `json:"media_files"`
 	MoviesAdded     int   `json:"movies_added"`
 	NFORead         int   `json:"nfo_read"`
+	RemovedFiles    int   `json:"removed_files"`
+	RemovedMovies   int   `json:"removed_movies"`
 	PendingMovieIDs []int `json:"-"`
 	NewMovieIDs     []int `json:"-"`
 	rebuild         bool
@@ -65,7 +69,9 @@ type dirGroup struct {
 	subFiles   []string
 }
 
-// Scan walks rootDir and imports any found media (.strm, .mp4, etc.) into the SQLite database.
+// Scan walks rootDir and imports any found media (.strm, .mp4, etc.) into the
+// SQLite database. Indexed files that no longer exist under rootDir are
+// removed once the walk completes, so files deleted from disk leave the library.
 func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResult, error) {
 	return s.ScanMode(ctx, rootDir, false)
 }
@@ -86,6 +92,7 @@ func (s *LocalScanner) ScanMode(ctx context.Context, rootDir string, rebuild boo
 
 	result := &LocalScanResult{rebuild: rebuild}
 	dirs := make(map[string]*dirGroup)
+	mediaSeen := 0
 
 	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -111,6 +118,7 @@ func (s *LocalScanner) ScanMode(ctx context.Context, rootDir string, rebuild boo
 		}
 
 		if domain.IsMedia(name) {
+			mediaSeen++
 			group.mediaFiles = append(group.mediaFiles, info)
 		} else if strings.EqualFold(filepath.Ext(name), ".nfo") {
 			group.nfoFiles = append(group.nfoFiles, path)
@@ -176,7 +184,66 @@ func (s *LocalScanner) ScanMode(ctx context.Context, rootDir string, rebuild boo
 			return nil, err
 		}
 	}
+	removedFiles, removedMovies, err := s.removeStaleLocalFiles(ctx, rootDir, mediaSeen)
+	if err != nil {
+		return nil, err
+	}
+	result.RemovedFiles, result.RemovedMovies = removedFiles, removedMovies
 	return result, nil
+}
+
+// removeStaleLocalFiles deletes local file rows under rootDir whose path no
+// longer exists, then removes movies left without any files. Local sources
+// share one root, so the path scopes the delete to the scanned directory.
+func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string, mediaSeen int) (removedFiles, removedMovies int, err error) {
+	prefix := strings.TrimSuffix(rootDir, string(filepath.Separator)) + string(filepath.Separator)
+	indexed := file.And(
+		file.AccountIDEQ(domain.LocalAccountID),
+		file.RootIDEQ(domain.LocalAccountID),
+		func(selector *sql.Selector) {
+			selector.Where(sql.ExprP("substr("+selector.C(file.FieldPath)+", 1, length(?)) = ?", prefix, prefix))
+		},
+	)
+	// Inspect the disk outside the write transaction: SQLite's writer lock is
+	// taken up front, and slow volumes must not hold it while paths are checked.
+	records, err := s.db.File.Query().Where(indexed).Select(file.FieldID, file.FieldPath).All(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("find local files under %s: %w", rootDir, err)
+	}
+	var missing []int
+	for _, record := range records {
+		// A file that still exists is kept even when this walk could not
+		// identify it, so a temporary NFO or stat failure cannot drop it.
+		info, statErr := os.Stat(record.Path)
+		if os.IsNotExist(statErr) || statErr == nil && info.IsDir() {
+			missing = append(missing, record.ID)
+		}
+	}
+	if len(missing) == 0 {
+		return 0, 0, nil
+	}
+	if mediaSeen == 0 {
+		// No media file anywhere in the walk usually means the volume is not
+		// mounted; deleting every indexed file then would empty the library.
+		return 0, 0, domain.E(domain.KindInvalid, "本地目录为空，已保留现有索引；请确认存储已挂载后重新扫描", nil)
+	}
+	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
+		movieIDs, err := tx.File.Query().Where(file.IDIn(missing...)).QueryMovie().IDs(ctx)
+		if err != nil {
+			return fmt.Errorf("find removed local movie files: %w", err)
+		}
+		removedFiles, err = tx.File.Delete().Where(file.IDIn(missing...)).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("remove missing local file indexes: %w", err)
+		}
+		codes, err := removeUnreferencedMovies(ctx, tx, movieIDs)
+		if err != nil {
+			return err
+		}
+		removedMovies = len(codes)
+		return nil
+	})
+	return removedFiles, removedMovies, err
 }
 
 func isImageFile(name string) bool {

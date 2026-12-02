@@ -434,43 +434,70 @@
   - 测试：`TestPoolKeepsRunningWhenATaskTypeHasNoHandler`（未知 scan 任务失败后 scrape 照常执行，取消返回 nil）、`TestPoolMarksTaskFailedWhenFinishKeepsFailing`（Finish 永久失败时恰好 3 次尝试后 Fail 一次，保留 handler 错误，worker 继续；旧代码会无限重试、测试超时）；`go test ./internal/tasks/ -count=1`、`go test ./internal/app/ -count=1`、`go build ./internal/...`、`go vet`、`gofmt -l` 通过；两轮只读子代理 review 复核，按第二轮意见修正了 ErrPaused 语义与兜底通知。
   - 遗留风险：兜底 `Fail` 本身也因数据库持续不可用而失败时，任务保持 `running`，worker 继续服务其他任务，但该任务及其 resource key 要等下次启动 `Recover` 才能恢复（没有周期性 running 回收；maintenance 只清理 done/failed）。兜底跳过 Finished hook，失败 scrape 的 `movie.scrape_status` 可能停在 pending（仍可重新刮削）。未注册 handler 路径只在"池声明了某 kind 但 Registry 缺 handler"时触发；当前 Pool 与 Queue 共用同一 Registry，app 为两个池都注册了 handler，正常不会命中。DB 中不属于任何池 kind 的历史遗留任务不会被认领，仅留在 queued（保留策略不清理），未做孤儿类型清扫。错误文案为英文原始诊断，会在任务视图直接展示。
 
-- [ ] **BE-L-06｜中｜静默降级** 挂载或来源查询出错时返回 nil，云端影片在前端"消失"
+- [x] **BE-L-06｜中｜静默降级** 挂载或来源查询出错时返回 nil，云端影片在前端"消失"
   - 位置：`internal/library/library.go:398-407`（mountList）、`:428-433`（mergeSources）
   - 依据：`if err != nil { return nil }`
   - 建议：把错误向上返回（列表接口返回 5xx），或至少记 Warn 并在响应中标记数据不完整。
+  - 已处理（2026-12-01）：采用第一方案。`mountList`、`mergeSources`、`cloudSources`、`scope` 改为返回 error（包装为 `load mounted sources` / `load configured sources`）；Movies、BrowseMovies、TopRated、FilterOptions、Movie 详情、PendingCount、MatchingMovies、RescrapeFailed、FailedRescrapeCount 在查询失败时直接返回错误，不再把范围悄悄缩小到本地库导致云端影片消失。API 经统一错误中间件返回 5xx，普通错误使用通用文案，不泄露内部信息。`Source()` 签名没有 error 返回（当前无调用者），失败时记 Warn 并降级为 nil，是唯一保留的容忍路径。
+  - 测试：新增 `TestLibraryReadsSurfaceSourceLookupErrors`（来源查询失败时上述读路径均返回错误，Movie 用 `errors.Is` 校验包装链）与 `TestLibraryReadsSurfaceMountLookupErrors`（`DROP TABLE pan_accounts` 制造挂载查询失败，Movies/Movie 返回的错误包含 `load mounted sources`）。`go test ./internal/... -count=1`、`go build ./internal/...`、`go vet ./internal/...`、`gofmt -l internal/library` 全部通过。
+  - review 确认（2026-12-01）：只读子代理核对全部调用点、正常路径与 API 错误映射，未发现 high/medium 问题。指出的两处 low 已修：`Source()` 注释删去已不成立的 `catalogue.LocalState` 接口描述；Movie 的测试断言改为 `errors.Is` / 错误信息匹配，能区分新旧行为。
+  - 遗留风险：来源或挂载查询失败现在会让依赖云端范围的接口整体报 500，这是本条的预期行为；测试用 `DROP TABLE pan_accounts` 制造 mount 失败，依赖该表没有外键引用。
 
-- [ ] **BE-L-07｜中｜吞错** 订阅游标解码失败时静默重置
+- [x] **BE-L-07｜中｜吞错** 订阅游标解码失败时静默重置
   - 位置：`internal/monitor/schedule.go:27-32`
   - 问题：`_ = json.Unmarshal(...)` 失败后游标归零，会重放基线，导致重复提交或重新走"首次订阅不下载"的逻辑。
   - 建议：返回错误，本轮跳过该订阅。
+  - 已处理（2026-12-01）：`decodeCursor` 改为返回 `(ActorCursor, error)`，空游标仍是正常的未初始化状态。`checkActor` 解码失败时走 `deferCheck`：本轮不检查该订阅、不写游标，记录错误并推迟 1 小时重试，Check 汇总返回该错误。另外两处调用同步收紧：`Update` 恢复订阅时解码失败直接返回错误，不再当作"未初始化"提前重检；`Remove` 迁移作品时任一相关游标损坏会中止删除事务，而不是按空已见集合误删作品。
+  - 测试：新增 `TestActorSubscriptionSkipsCorruptCursor`（损坏游标使 Check 报错、游标原样保留、错误落到订阅行、NextCheckAt 推迟、不产生作品）；`TestActorCursor_Initialization` 增加空游标与损坏游标的解码断言，测试辅助改用 `mustDecodeCursor`。`go test ./internal/monitor ./internal/app -count=1`、`go build ./internal/...`、`go vet ./internal/monitor`、`gofmt -l internal/monitor` 全部通过。简单单点修改（一个辅助函数 + 三处调用），按 D2 免 review。
+  - 遗留风险：损坏游标会让该订阅每小时重试并持续失败，需人工修复或重新关注；`Remove` 现在会因任一相关订阅的损坏游标而失败，这是为避免误删作品的有意取舍。
 
-- [ ] **BE-L-08｜中｜数据残留** 本地扫描只增不删
+- [x] **BE-L-08｜中｜数据残留** 本地扫描只增不删
   - 位置：`internal/library/local.go:84-115`
   - 问题：磁盘上已删除的文件，对应的 file 行永远不会删除；云端 reconcile 有 `removeUnreferencedMovies`，本地没有。
   - 建议：复用云端按 `(account_id, root_id, scan_id)` 清理过期行的逻辑，该索引已存在（`file.go:250-255`）。
+  - 已处理（2026-12-01）：没有照搬 scan_id 方案——本地扫描任务由 `ensureScanTask` 创建，payload 从不设置 `ScanID`（只有云端 walker 生成），照搬会在生产静默失效（首轮 review 发现）。改为按行内保存的绝对路径判断：走查完成后查询扫描根下的本地 file 行（`account_id=root_id=local`，用精确 `substr(path,1,length(?)) = ?` 前缀，避免 LIKE 大小写问题），逐个 `os.Stat`，只删除路径不存在或已变成目录的行，再复用 `removeUnreferencedMovies` 删除无文件的影片；结果写入扫描进度 `RemovedFiles/RemovedMovies`。仍存在但本次无法识别的文件（如临时读不到 NFO）会保留。`os.Stat` 在写事务外执行，避免慢盘长时间占用 SQLite 写锁（第二轮 review 意见）。空目录保护：走查未见到任何媒体文件且存在待删行时返回错误、不删除任何行，防止挂载点未挂载时清空本地库。
+  - 测试：新增 `TestLocalScanRemovesDeletedFilesAndUnreferencedMovies`、`TestLocalScanCleanupStaysWithinScannedRoot`、`TestLocalScanCleanupKeepsMoviesWithCloudFiles`、`TestLocalScanRemovesDeletedLinkedSTRM`、`TestLocalScanEmptyDirectoryWithoutIndexSucceeds`、`TestLocalScanKeepsIndexWhenDirectoryIsEmpty`、`TestLocalScanKeepsRowsForUnidentifiedFilesStillOnDisk`，以及经 `library.Service.Scan` 任务流的 `TestLocalScanRemovesDeletedFilesThroughTheTaskFlow`（断言进度字段）。`go test ./internal/... -count=1`、`go build ./internal/...`、`go vet`、`gofmt` 全部通过。
+  - review 确认（2026-12-01，两轮只读子代理）：第一轮指出初版 scan_id 方案在生产不生效、空目录与"仍存在但未识别"文件存在误删风险，已改为此版；第二轮复核删除谓词、stat 容错、事务与测试，无 high 问题；按意见把 stat 移出写事务、保护改用媒体文件计数、路径变成目录也视为失效，并补齐进度断言与空目录/链接 STRM 用例。
+  - 遗留风险：嵌套挂载点单独未挂载而根内其他目录仍有媒体时，全局保护不会触发，对应行仍会被删除；根目录被合法清空后扫描会持续报错（需恢复文件或移除来源），属安全取舍。Windows 下以不同大小写重配同一目录时旧路径行不会被新前缀匹配（既有 file_id 身份模型问题）。stat 与删除之间文件被重新创建时存在一次"行被删、下次扫描重建"的窗口。
 
-- [ ] **BE-L-09｜中｜业务流程** 失败重刮的父 workflow 只取 `jobs[0].Source`
+- [x] **BE-L-09｜中｜业务流程** 失败重刮的父 workflow 只取 `jobs[0].Source`
   - 位置：`internal/library/movie_actions.go:124`
   - 问题：jobs 跨多个 source 时，父任务的归属会出错。
   - 建议：按 source 分组，每组建一个父任务；或父任务不绑定 source。
+  - 已处理（2026-12-01）：采用第一方案，按 source 分组。`RescrapeFailed` 以 `account_id + "\x00" + directory_id` 为 key 维护父任务表；`rescrapeFailedPage` 在事务内为每个有新创建任务的来源各建一个父 workflow（同页先查共享表、再查页内表避免重复），只给 `plan.Create` 的任务回填各自来源的 `ScanTaskID`；提交成功后才把页内新父任务并入共享表，回滚不会留下失效 ID，跨页复用已提交的父任务。`plan.Reused` 的现有任务保持原父任务不变。删除了只取 `jobs[0].Source` 的单父逻辑。
+  - 测试：扩展 `TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending` 为 4 部失败影片、3 个来源（同一 115 挂载 2 部、本地两个目录各 1 部）：断言生成 3 个 BulkRescrape 父任务、同来源影片共享父任务、不同来源与不同本地目录各自成组、影片状态转 pending、二次执行不重复。`go test ./internal/... -count=1`、`go build ./internal/...`、`go vet`、`gofmt` 全部通过。
+  - review 确认（2026-12-01）：只读子代理复核跨页复用、事务/回滚、`plan.Reused` 语义与下游（ListTasks/Workflows/metadataGroups、重试、前端任务列表），未发现 high/medium 问题；按意见补强测试，覆盖同来源共享与同 account 不同本地目录。前端 `useActiveScan` 只取一个活跃扫描，多来源批量重刮的进度环与完成通知按父任务分别展示（旧实现为单一汇总），属展示层取舍，未改动。
+  - 遗留风险：一次批量重刮可能生成多个父任务，任务列表与通知从 1 条变为每来源 1 条；设置页只显示前 3 条扫描，来源较多时部分父任务需进入完整任务列表查看。任务正确性、重试与计数不受影响。
 
-- [ ] **BE-L-10｜低｜生命周期** `warmMetadata` 在 `context.Background()` 上起 goroutine
+- [x] **BE-L-10｜低｜生命周期** `warmMetadata` 在 `context.Background()` 上起 goroutine
   - 位置：`internal/offline/add.go:39-49`
   - 问题：服务关停时不会等待它，也无法取消。
   - 建议：使用服务根 ctx 并在 Close 时 Wait，或交给已有的任务队列。
+  - 已处理（2026-12-01）：采用第一方案。`offline.Service` 新增服务根 ctx/cancel 与 `sync.WaitGroup`；`warmMetadata` 的 60 秒超时改为基于根 ctx，启动前 `Add`、结束时 `Done`；新增 `Close()` 取消根 ctx 并等待所有预热 goroutine 退出。`app.App.Close` 最先调用 `offline.Close()`——此时 HTTP 服务已关闭、不会再有新的预热请求，随后才关闭 metadata 等服务，保证在途 Resolve 先结束。未采用任务队列方案：预热只是尽力而为的缓存填充，为它建任务会引入不必要的调度与重试语义。
+  - 测试：新增 `TestWarmMetadataCloseCancelsAndWaits`（Resolve 阻塞直到 ctx 取消，Close 返回前预热必须结束）。`go test ./internal/... -count=1`、`go build ./internal/...`、`go vet`、`gofmt` 全部通过。简单生命周期修改（3 个源码文件 + 1 个测试），按 D2 免 review。
+  - 遗留风险：`Close` 依赖调用方在停止接收新请求之后调用（当前 `App.Run` 先 `Shutdown` HTTP 再 `Close`）；若将来有其他入口在关停后继续调用 `AddForAccount`，`WaitGroup.Add` 与 `Wait` 并发属误用，需要额外的关闭态保护。
 
-- [ ] **BE-L-11｜低｜吞错** `distinctMovieNames` 中错误处理不一致
+- [x] **BE-L-11｜低｜吞错** `distinctMovieNames` 中错误处理不一致
   - 位置：`internal/library/library.go:921-933`
   - 问题：maker/series 查询失败返回空列表，同一函数里 actor 查询失败却返回 err。
   - 建议：统一返回 error。
+  - 已处理（2026-12-01）：`distinctMovieNames` 改为返回 `([]FilterOption, error)`，查询失败时包装为 `list <field> filter values` 向上返回；`FilterOptions` 对 maker、series 两次调用都检查错误，与 actor 查询一致。
+  - 测试：新增 `TestFilterOptionsSurfacesMovieQueryErrors`（用 ent 拦截器让 MovieQuery 返回错误，断言 FilterOptions 通过 `errors.Is` 返回该错误）。`go test ./internal/library/ ./internal/app -count=1`、`go build ./internal/...`、`go vet ./internal/library/`、`gofmt` 全部通过。简单单点修改，按 D2 免 review。
+  - 遗留风险：无。筛选值查询失败现在会让筛选接口返回 500，这是本条的预期行为。
 
-- [ ] **BE-L-12｜低｜吞错** 扫描中有多处吞错
+- [x] **BE-L-12｜低｜吞错** 扫描中有多处吞错
   - 位置：`internal/library/scan/walker.go:213`、`:224`、`internal/library/scan/local_ingest.go:328`
   - 问题：
     - checkpoint 用 `_ = json.Unmarshal` 解码，失败时会从头扫描；
     - `err == nil` 的判断把 DB 错误当成"不存在"；
     - `body, _ := os.ReadFile` 读 NFO 失败后当作空内容处理。
   - 建议：区分 NotFound 和其他错误，其他错误上抛或记 Warn。
+  - 已处理（2026-12-01）：
+    - checkpoint 解码抽成 `resumeDirectories`：解析失败记 Warn 并显式返回 nil，从根目录重新扫描；同时消除"半解码列表被当作剩余目录"导致漏扫目录的隐患。
+    - resume 时加载已索引番号的 DB 查询失败改为包装上抛（`load indexed movie codes`），不再当作空集合继续。
+    - `identifyMedia` 读取 `.strm` 内容失败改为返回错误（`read local .strm <path>`），不再静默退化为 hash 身份。审计描述为读 NFO，包内唯一的 `body, _ := os.ReadFile` 实际是读取 `.strm` 媒体文件。
+  - 测试：新增 `TestResumeDirectoriesRestartsOnCorruptCheckpoint`（有效/空/损坏/截断）、`TestWalkSurfacesResumeCodeLookupErrors`（拦截 MovieQuery 返回错误，walk 通过 `errors.Is` 上报）、`TestIdentifyMediaSurfacesSTRMReadErrors`。`go test ./internal/library/... ./internal/app -count=1`、`go build ./internal/...`、`go vet ./internal/library/scan/`、`gofmt` 全部通过。简单单点修改，按 D2 免 review。
+  - 遗留风险：`.strm` 暂时不可读会让整次扫描失败并重试（而不是用 hash 身份入库、之后再产生重复行），这是有意的取舍；checkpoint 损坏时从头扫描仍会多耗一次全量遍历，但不会再漏目录。
 
 #### 性能（DB、索引、全量加载）
 
@@ -1156,20 +1183,29 @@ go mod tidy
   - 测试：`npm run typecheck` 通过；`npm test -- --run` 通过（33 个测试文件、194 项）。videojs 目录在 FE-V-01 的 `ignorePatterns` 内，`fmt:check` 不受影响。
   - 遗留风险：无（纯重命名 + 文案参数化）。`controls.tsx:17` 仍是行内 `import('...')` 类型写法，留给 FE-V-05。
 
-- [ ] **FE-V-04｜低｜重复** error-dialog 中有重复分支和重复 class
+- [x] **FE-V-04｜低｜重复** error-dialog 中有重复分支和重复 class
   - 位置：`web/src/components/videojs/ui/error-dialog.tsx:60-75`、`:83-85`、`:92-94`
   - 问题：Title 和 Description 按 `undecodable` 各写了两个分支；MPV 按钮复制了 Close 按钮那一长串 `!` class。
   - 建议：每个只写一份，用 children 区分；按钮 class 抽成常量。
+  - 已处理（2026-12-01）：Title 与 Description 各合并为一个元素，`undecodable` 时传入自带文案，否则传 `null`。已核对上游是 `children ?? 默认文案`（`@videojs/react` 的 `title.js:13`、`description.js:16`），`null` 与无 children 走同一默认分支，行为不变。两个按钮共用的 class 串抽成模块级常量 `primaryButtonClass`。
+  - 测试：`npm run typecheck` 通过；`npm test -- --run` 通过（33 个测试文件、194 项）。videojs 目录在 FE-V-01 的 `ignorePatterns` 内，`fmt:check` 不受影响。简单等价重构，按 D2 免 review。
+  - 遗留风险：无。
 
-- [ ] **FE-V-05｜低｜过时注释 / 写法**
+- [x] **FE-V-05｜低｜过时注释 / 写法**
   - 位置：`web/src/lib/resolve-class-name.ts:10`、`web/src/components/videojs/video/layout/controls.tsx:17`
   - 问题：注释中提到的 `styles/tailwind.css` 并不存在；`controls.tsx` 用了行内 `import('...')` 类型写法。
   - 建议：更新注释，改用顶部 `import type`。
+  - 已处理（2026-12-01）：`mediaTheme` 注释改为指向实际来源 `web/src/styles/globals.css` 的 `@theme inline`，并注明新增 `media` token 时要同步；原注释"Tests keep it equal…"一并删除，仓库内没有维护该表的测试（已 grep 确认）。`controls.tsx` 增加顶部 `import type { Choice } from '@/components/videojs/ui/choice-submenu'`，`qualityOptions` 改用 `Choice[]`。
+  - 测试：`npm run typecheck` 通过；`npm test -- --run` 通过（33 个测试文件、194 项）。videojs 目录在 FE-V-01 的 `ignorePatterns` 内，`fmt:check` 不受影响。简单单点修改，按 D2 免 review。
+  - 遗留风险：无。
 
-- [ ] **FE-V-06｜低｜无效 CSS（来自上游）** 所有 ui 组件都 import 了 audio 主题
+- [x] **FE-V-06｜低｜无效 CSS（来自上游）** 所有 ui 组件都 import 了 audio 主题
   - 位置：各 `web/src/components/videojs/ui/*.tsx` 第 4 行的 `import '../styles/audio/theme.css'`
   - 问题：样式只对 `data-preset='audio'` 生效，而 skin 固定为 `video`（`skin.tsx:53`）。
   - 建议：保持与上游一致即可，影响很小。
+  - 已处理（2026-12-01，维持现状）：按条目建议不改代码。核实：`ui/` 下 25 个组件的第 4 行 import 了该文件；`styles/audio/theme.css` 的规则全部限定在 `.media-skin:is([data-preset='audio'], [data-preset='live-audio'])`；全前端只有 `video/skin.tsx:53` 写入 `data-preset="video"`，没有调用方覆盖，规则不会命中。删除 import 需改动 25 个 vendor 文件并扩大与上游的差异（与 FE-V-01 的初衷相反），收益仅是少量永不命中的 CSS，故保留。
+  - 测试：未改代码，未运行测试。videojs 目录在 FE-V-01 的 `ignorePatterns` 内，不受格式化影响。
+  - 遗留风险：无。若将来启用 audio preset，这些 import 正好符合上游预期。
 
 ---
 

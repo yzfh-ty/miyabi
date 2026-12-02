@@ -37,9 +37,9 @@ const rescrapeFailedBatchSize = 500
 // maps to an enabled source. Queued movies are reported separately and moved to
 // pending; movies whose files no longer belong to a current source are skipped.
 func (s *Service) RescrapeFailed(ctx context.Context) (created, reused, skipped int, err error) {
-	parentID := 0
+	parents := make(map[string]int)
 	for after := 0; ; {
-		next, pageCreated, pageReused, pageSkipped, err := s.rescrapeFailedPage(ctx, after, &parentID)
+		next, pageCreated, pageReused, pageSkipped, err := s.rescrapeFailedPage(ctx, after, parents)
 		if err != nil {
 			return 0, 0, 0, err
 		}
@@ -70,12 +70,12 @@ func (s *Service) FailedRescrapeCount(ctx context.Context) (int, error) {
 
 // rescrapeFailedPage enqueues one bounded page under the queue lock, then
 // releases it before the next page so workers and writers can make progress.
-func (s *Service) rescrapeFailedPage(ctx context.Context, after int, parentID *int) (next, created, reused, skipped int, err error) {
+func (s *Service) rescrapeFailedPage(ctx context.Context, after int, parents map[string]int) (next, created, reused, skipped int, err error) {
 	if err := s.tasks.Queue().Lock(ctx); err != nil {
 		return 0, 0, 0, 0, err
 	}
 	defer s.tasks.Queue().Unlock()
-	pageParent := 0
+	pageParents := make(map[string]int)
 	err = s.scrapePolicy.WithScrapePolicy(ctx, func() error {
 		sources, err := s.enabledScrapeSources(ctx)
 		if err != nil {
@@ -115,17 +115,24 @@ func (s *Service) rescrapeFailedPage(ctx context.Context, after int, parentID *i
 				return err
 			}
 			if len(plan.Create) > 0 {
-				if *parentID == 0 {
-					parent, err := createRescrapeWorkflow(ctx, tx, jobs[0].Source)
-					if err != nil {
-						return err
-					}
-					pageParent = parent.ID
-				} else {
-					pageParent = *parentID
-				}
+				// One workflow per source: a job's parent must describe the account or
+				// directory the job actually rescrapes.
 				for i := range plan.Create {
-					plan.Create[i].ScanTaskID = pageParent
+					job := &plan.Create[i]
+					key := rescrapeWorkflowKey(job.Source)
+					parentID, ok := parents[key]
+					if !ok {
+						parentID, ok = pageParents[key]
+					}
+					if !ok {
+						parent, err := createRescrapeWorkflow(ctx, tx, job.Source)
+						if err != nil {
+							return err
+						}
+						parentID = parent.ID
+						pageParents[key] = parentID
+					}
+					job.ScanTaskID = parentID
 				}
 			}
 			if err := scan.CreateScrapeTasks(ctx, tx, plan.Create); err != nil {
@@ -150,10 +157,17 @@ func (s *Service) rescrapeFailedPage(ctx context.Context, after int, parentID *i
 			return nil
 		})
 	})
-	if err == nil && pageParent != 0 {
-		*parentID = pageParent
+	if err == nil {
+		for key, id := range pageParents {
+			parents[key] = id
+		}
 	}
 	return next, created, reused, skipped, err
+}
+
+// rescrapeWorkflowKey identifies the source a bulk rescrape workflow belongs to.
+func rescrapeWorkflowKey(source domain.LibrarySource) string {
+	return source.AccountID + "\x00" + source.Directory.ID
 }
 
 // queryFailedMovies loads one page of failed movies with the files needed to
