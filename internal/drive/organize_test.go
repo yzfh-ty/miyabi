@@ -241,3 +241,28 @@ func TestStagingPlanSelectsOnlyCompleteTopLevelVideos(t *testing.T) {
 		t.Fatal("planning changed cloud files")
 	}
 }
+
+func TestCloudOrganizeAvoidsRedundantDirectoryLists(t *testing.T) {
+	d, client, source := organizeDriveFixture(t)
+	plan, err := d.PlanOrganizeOffline(t.Context(), source, "30", "20", "ABP-001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listsByDir := make(map[string]int)
+	baseList := client.list
+	client.list = func(ctx context.Context, token, id string, offset, limit int) (pan.FilePage, error) {
+		listsByDir[id]++
+		return baseList(ctx, token, id, offset, limit)
+	}
+	files, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("OrganizeOffline = %+v, %v", files, err)
+	}
+	destID := files[0].ParentID
+	if listsByDir[destID] != 1 {
+		t.Fatalf("destination %s listed %d times, want 1", destID, listsByDir[destID])
+	}
+	if listsByDir["30"] != 1 {
+		t.Fatalf("staging folder 30 listed %d times, want 1", listsByDir["30"])
+	}
+}

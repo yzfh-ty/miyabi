@@ -203,3 +203,39 @@ func TestLocalWatchReadersRenameAndDisableDoNotBlock(t *testing.T) {
 		t.Fatal("disable retained open state")
 	}
 }
+
+func TestLocalWatchSingleFileUsesDirtyPathsWithoutFullCheck(t *testing.T) {
+	w, err := newLocalWatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	root := t.TempDir()
+	targets := []domain.LocalScanTarget{{Path: root}}
+	if err := w.reconcile(targets); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate completed initial scan clearing fullCheck and snapshots.
+	clear(w.pending)
+	clear(w.dirtyPaths)
+	clear(w.fullCheck)
+	clear(w.snapshots)
+
+	path := filepath.Join(root, "SSIS-001.strm")
+	if err := os.WriteFile(path, []byte("http://example/1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	readWatch(t, w)
+	if w.fullCheck[root] {
+		t.Fatal("single-file write unexpectedly requested fullCheck")
+	}
+	if _, ok := w.dirtyPaths[root][path]; !ok {
+		t.Fatalf("single-file write missing from dirtyPaths: %+v", w.dirtyPaths[root])
+	}
+	if w.stable(root) {
+		t.Fatal("first stability check should capture initial snapshot")
+	}
+	if !w.stable(root) {
+		t.Fatal("unchanged dirty file should be stable on second check")
+	}
+}

@@ -643,3 +643,33 @@ func TestStagingSourcesUsesInjectedEnabledSources(t *testing.T) {
 		t.Fatalf("staging sources = %+v, want injected enabled source", got)
 	}
 }
+
+func TestStagingRemountClearsStaleRejected(t *testing.T) {
+	s, _, files, source, plans := stagingFixture(t)
+	// Simulate a previous mount leaving a permanent rejection with no pending plans.
+	stale := stagingCheckpoint{
+		Source:   source,
+		Rejected: map[string][]download.OrganizeFile{"ABP-001": plans["ABP-001"][:1]},
+	}
+	if err := database.SaveSetting(t.Context(), s.database, stagingCheckpointKey("100"), stale); err != nil {
+		t.Fatal(err)
+	}
+	files["70"] = pan.File{ID: "70", ParentID: "0", Name: "New media", IsDirectory: true}
+	files["71"] = pan.File{ID: "71", ParentID: "0", Name: "New staging", IsDirectory: true}
+	files["72"] = pan.File{ID: "72", ParentID: "71", Name: "ABP-001.mp4", Size: domain.MinVideoSize, Complete: true}
+	if _, err := s.drive.SelectDirectoryForAccount(t.Context(), "100", "70", "71"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatalf("remounted directory blocked by stale rejection: %v", err)
+	}
+	if files["72"].ParentID == "71" || files["72"].Name != "ABP-001.mp4" {
+		t.Fatalf("new mount video was not organized: %+v", files["72"])
+	}
+	if s.database.File.Query().CountX(t.Context()) != 1 {
+		t.Fatalf("expected 1 indexed file on new mount, got %d", s.database.File.Query().CountX(t.Context()))
+	}
+	if _, found, err := database.LoadSetting[stagingCheckpoint](t.Context(), s.database, stagingCheckpointKey("100")); err != nil || found {
+		t.Fatalf("stale checkpoint retained: found=%t err=%v", found, err)
+	}
+}

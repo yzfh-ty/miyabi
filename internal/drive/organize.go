@@ -31,11 +31,13 @@ func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySo
 	if source.DownloadDirectory == nil || source.DownloadDirectory.ID == source.Directory.ID {
 		return nil, ErrSourceChanged
 	}
-	if err := d.ValidateOrganizeTarget(ctx, source.AccountID, source.Directory.ID); err != nil {
+	sess, client, err := d.organizeSession(ctx, source, source.Directory.ID)
+	if err != nil {
 		return nil, err
 	}
-	sess, _, err := d.organizeSession(ctx, source)
-	if err != nil {
+	if err := accountWithTokenError(ctx, sess, func(token string) error {
+		return validateOrganizePair(ctx, client, token, source.OfflineDirectory().ID, source.Directory.ID)
+	}); err != nil {
 		return nil, err
 	}
 
@@ -102,6 +104,18 @@ func validateDirectoryPair(staging, target pan.FilePage, stagingID, targetID str
 	return nil
 }
 
+func validateOrganizePair(ctx context.Context, client Client, token, stagingID, targetID string) error {
+	page, err := client.List(ctx, token, targetID, 0, 1)
+	if err != nil {
+		return err
+	}
+	temp, err := client.List(ctx, token, stagingID, 0, 1)
+	if err != nil {
+		return err
+	}
+	return validateDirectoryPair(temp, page, stagingID, targetID)
+}
+
 // ValidateOrganizeTarget checks distinct, non-overlapping cloud directories.
 // The download directory is the staging directory saved with the media mount.
 func (d *Drive) ValidateOrganizeTarget(ctx context.Context, accountID, targetID string) error {
@@ -109,39 +123,41 @@ func (d *Drive) ValidateOrganizeTarget(ctx context.Context, accountID, targetID 
 	if err != nil {
 		return err
 	}
+	if err := checkOrganizeSession(sess, targetID); err != nil {
+		return err
+	}
+	return accountWithTokenError(ctx, sess, func(token string) error {
+		return validateOrganizePair(ctx, sess.client, token, sess.source.OfflineDirectory().ID, targetID)
+	})
+}
+
+func checkOrganizeSession(sess *accountSession, targetID string) error {
 	if sess.provider != Provider115 {
 		return domain.E(domain.KindInvalid, "整理模式目前仅支持 115", nil)
 	}
 	if sess.source.DownloadDirectory == nil {
 		return domain.E(domain.KindInvalid, "请在源管理中选择临时目录和整理后目录，原文件保留", nil)
 	}
-	source := sess.source.OfflineDirectory().ID
 	if targetID != sess.source.Directory.ID {
 		return ErrSourceChanged
 	}
-	return accountWithTokenError(ctx, sess, func(token string) error {
-		page, err := sess.client.List(ctx, token, targetID, 0, 1)
-		if err != nil {
-			return err
-		}
-		temp, err := sess.client.List(ctx, token, source, 0, 1)
-		if err != nil {
-			return err
-		}
-		return validateDirectoryPair(temp, page, source, targetID)
-	})
+	return nil
 }
+
 func accountWithTokenError(ctx context.Context, sess *accountSession, fn func(string) error) error {
 	_, err := accountWithToken(ctx, sess, func(token string) (struct{}, error) { return struct{}{}, fn(token) })
 	return err
 }
 
-func (d *Drive) organizeSession(ctx context.Context, source domain.LibrarySource) (*accountSession, organizeClient, error) {
+func (d *Drive) organizeSession(ctx context.Context, source domain.LibrarySource, targetID string) (*accountSession, organizeClient, error) {
 	sess, err := d.accountSessionFor(ctx, source.AccountID)
 	if err != nil {
 		return nil, nil, err
 	}
-	if sess.provider != Provider115 || sess.source.Directory.ID != source.Directory.ID ||
+	if err := checkOrganizeSession(sess, targetID); err != nil {
+		return nil, nil, err
+	}
+	if sess.source.Directory.ID != source.Directory.ID ||
 		sess.source.OfflineDirectory().ID != source.OfflineDirectory().ID {
 		return nil, nil, ErrSourceChanged
 	}
@@ -157,15 +173,15 @@ func (d *Drive) organizeSession(ctx context.Context, source domain.LibrarySource
 // PlanOrganizeOffline selects only qualifying videos inside this download's
 // reported output. Subtitle files and small auxiliary videos remain untouched.
 func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySource, fileID, targetID, code string) ([]download.OrganizeFile, error) {
-	if err := d.ValidateOrganizeTarget(ctx, source.AccountID, targetID); err != nil {
-		return nil, err
-	}
-	sess, _, err := d.organizeSession(ctx, source)
+	sess, client, err := d.organizeSession(ctx, source, targetID)
 	if err != nil {
 		return nil, err
 	}
 	return accountWithToken(ctx, sess, func(token string) ([]download.OrganizeFile, error) {
-		info, err := sess.client.Info(ctx, token, fileID)
+		if err := validateOrganizePair(ctx, client, token, sess.source.OfflineDirectory().ID, targetID); err != nil {
+			return nil, err
+		}
+		info, err := client.Info(ctx, token, fileID)
 		if err != nil {
 			return nil, err
 		}
@@ -184,7 +200,7 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 				continue
 			}
 			if err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-				return sess.client.List(ctx, token, entry.ID, offset, 100)
+				return client.List(ctx, token, entry.ID, offset, 100)
 			}, func(page pan.FilePage) (bool, error) {
 				if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
 					return false, ErrSourceChanged
@@ -212,10 +228,7 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 // OrganizeOffline applies a persisted plan. Stable IDs allow a retry to confirm
 // an already moved video without moving or renumbering it again.
 func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource, targetID, code string, plan []download.OrganizeFile) ([]pan.File, error) {
-	if err := d.ValidateOrganizeTarget(ctx, source.AccountID, targetID); err != nil {
-		return nil, err
-	}
-	sess, client, err := d.organizeSession(ctx, source)
+	sess, client, err := d.organizeSession(ctx, source, targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +236,9 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 		return nil, ErrSourceChanged
 	}
 	return accountWithToken(ctx, sess, func(token string) ([]pan.File, error) {
+		if err := validateOrganizePair(ctx, client, token, sess.source.OfflineDirectory().ID, targetID); err != nil {
+			return nil, err
+		}
 		destination := targetID
 		for _, name := range strings.Split(filepath.ToSlash(export.EmbyMovieDir("", code)), "/") {
 			destination, err = ensureOrganizeDirectory(ctx, client, token, destination, name)
@@ -230,13 +246,18 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 				return nil, err
 			}
 		}
+		destNames, err := listOrganizeNames(ctx, client, token, destination)
+		if err != nil {
+			return nil, err
+		}
 		// Check the whole batch before changing names or locations, so an
 		// existing release leaves this download's videos untouched.
 		for _, selected := range plan {
-			if err := checkOrganizeName(ctx, client, token, destination, selected.ID, selected.Name); err != nil {
+			if err := destNames.check(selected.ID, selected.Name); err != nil {
 				return nil, err
 			}
 		}
+		parentNames := make(map[string]organizeNameIndex)
 		var result []pan.File
 		for _, selected := range plan {
 			if err := sess.checkSource(ctx); err != nil {
@@ -247,6 +268,7 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 				return nil, err
 			}
 			if info.ParentID == destination && info.Name == selected.Name {
+				destNames.add(selected.ID, selected.Name)
 				result = append(result, info.File)
 				continue
 			}
@@ -256,31 +278,49 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 			if info.IsDirectory || (!WithinSource(info, source.DownloadSource()) && info.ParentID != destination) {
 				return nil, domain.E(domain.KindConflict, "待整理视频已移出任务目录，保留原文件", nil)
 			}
-			if err := checkOrganizeName(ctx, client, token, destination, selected.ID, selected.Name); err != nil {
+			if err := destNames.check(selected.ID, selected.Name); err != nil {
 				return nil, err
 			}
+			temporary := ".miyabi-" + selected.ID + filepath.Ext(selected.Name)
 			if info.ParentID != destination {
 				// A stable temporary name avoids collisions between original part
 				// names and the final names assigned to other videos in this batch.
-				temporary := ".miyabi-" + selected.ID + filepath.Ext(selected.Name)
-				if err := checkOrganizeName(ctx, client, token, info.ParentID, selected.ID, temporary); err != nil {
+				siblings, ok := parentNames[info.ParentID]
+				if !ok {
+					siblings, err = listOrganizeNames(ctx, client, token, info.ParentID)
+					if err != nil {
+						return nil, err
+					}
+					parentNames[info.ParentID] = siblings
+				}
+				if err := siblings.check(selected.ID, temporary); err != nil {
+					return nil, err
+				}
+				if err := destNames.check(selected.ID, temporary); err != nil {
 					return nil, err
 				}
 				if info.Name != temporary {
 					if err := client.Rename(ctx, token, selected.ID, temporary); err != nil {
 						return nil, err
 					}
+					siblings.remove(selected.ID, info.Name)
+					siblings.add(selected.ID, temporary)
 				}
 				if err := client.Move(ctx, token, selected.ID, destination); err != nil {
 					return nil, err
 				}
-			}
-			if err := checkOrganizeName(ctx, client, token, destination, selected.ID, selected.Name); err != nil {
-				return nil, err
+				siblings.remove(selected.ID, temporary)
+				destNames.add(selected.ID, temporary)
 			}
 			if err := client.Rename(ctx, token, selected.ID, selected.Name); err != nil {
 				return nil, err
 			}
+			if info.ParentID == destination {
+				destNames.remove(selected.ID, info.Name)
+			} else {
+				destNames.remove(selected.ID, temporary)
+			}
+			destNames.add(selected.ID, selected.Name)
 			moved, err := client.Info(ctx, token, selected.ID)
 			if err != nil {
 				return nil, err
@@ -317,15 +357,51 @@ func ensureOrganizeDirectory(ctx context.Context, client organizeClient, token, 
 	return directory.ID, err
 }
 
-func checkOrganizeName(ctx context.Context, client organizeClient, token, parent, fileID, name string) error {
-	return WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+// organizeNameIndex caches directory entries for case-insensitive collision
+// checks without dropping distinct entries whose names differ only by case.
+type organizeNameIndex map[string]map[string]struct{}
+
+func listOrganizeNames(ctx context.Context, client organizeClient, token, parent string) (organizeNameIndex, error) {
+	names := make(organizeNameIndex)
+	err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
 		return client.List(ctx, token, parent, offset, 100)
 	}, func(page pan.FilePage) (bool, error) {
 		for _, entry := range page.Files {
-			if entry.ID != fileID && strings.EqualFold(entry.Name, name) {
-				return false, domain.E(domain.KindConflict, "整理目录存在同名视频，保留文件并提示冲突", nil)
-			}
+			names.add(entry.ID, entry.Name)
 		}
 		return true, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+func (idx organizeNameIndex) add(fileID, name string) {
+	key := strings.ToLower(name)
+	ids := idx[key]
+	if ids == nil {
+		ids = make(map[string]struct{}, 1)
+		idx[key] = ids
+	}
+	ids[fileID] = struct{}{}
+}
+
+func (idx organizeNameIndex) remove(fileID, name string) {
+	key := strings.ToLower(name)
+	if ids := idx[key]; ids != nil {
+		delete(ids, fileID)
+		if len(ids) == 0 {
+			delete(idx, key)
+		}
+	}
+}
+
+func (idx organizeNameIndex) check(fileID, name string) error {
+	for existingID := range idx[strings.ToLower(name)] {
+		if existingID != fileID {
+			return domain.E(domain.KindConflict, "整理目录存在同名视频，保留文件并提示冲突", nil)
+		}
+	}
+	return nil
 }

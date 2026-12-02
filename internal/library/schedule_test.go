@@ -57,4 +57,17 @@ func TestLocalSchedulePersistsAndOnlyQueuesLocalSources(t *testing.T) {
 	if err != nil || !payload.Incremental || payload.Source.AccountID != "local" {
 		t.Fatalf("wrong scan: %+v %v", payload, err)
 	}
+	// Update caches the new config in memory and wakes both schedule and watch loops.
+	updated := LocalScanSchedule{WatchEnabled: true, Enabled: true, IntervalMinutes: 12}
+	if err := schedule.Update(t.Context(), updated); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := schedule.Config(t.Context()); err != nil || got != updated {
+		t.Fatalf("cached config = %+v, %v; want %+v", got, err, updated)
+	}
+	select {
+	case <-schedule.watchWake:
+	default:
+		t.Fatal("Update did not signal watchWake")
+	}
 }

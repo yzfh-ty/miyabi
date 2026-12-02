@@ -33,6 +33,12 @@ func stagingCheckpointKey(accountID string) string {
 	return "offline.staging_index." + accountID
 }
 
+func sameStagingSource(a, b domain.LibrarySource) bool {
+	return a.AccountID == b.AccountID &&
+		a.Directory.ID == b.Directory.ID &&
+		a.OfflineDirectory().ID == b.OfflineDirectory().ID
+}
+
 // organizeStagingSources scans each mounted 115 source's staging directory and
 // organizes any qualifying videos that were placed there outside a tracked
 // offline download. It indexes the moved files directly so a later scrape or
@@ -77,6 +83,22 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 				if len(checkpoint.Plans) > 0 || errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 					return
 				}
+			}
+			if found && len(checkpoint.Plans) == 0 && len(checkpoint.Rejected) > 0 && !sameStagingSource(checkpoint.Source, source) {
+				// Confirm source is still the active mount before discarding
+				// rejections from an older mount directory.
+				if _, err := s.drive.OpenSource(ctx, source); err != nil {
+					if !errors.Is(err, drive.ErrSourceChanged) && !errors.Is(err, pan.ErrUnauthorized) {
+						errs = append(errs, err)
+					}
+					return
+				}
+				if err := database.DeleteSetting(ctx, s.database, stagingCheckpointKey(source.AccountID)); err != nil {
+					errs = append(errs, err)
+					return
+				}
+				checkpoint = stagingCheckpoint{}
+				found = false
 			}
 			plans, err := s.drive.PlanStagingOrganize(ctx, source)
 			if err != nil {
@@ -226,23 +248,8 @@ func (s *Service) indexStagingFiles(ctx context.Context, source domain.LibrarySo
 	}
 	return sess.Commit(ctx, func(tx *ent.Tx) error {
 		for code, videos := range organized {
-			normalized := codeid.Normalize(code)
-			film, err := tx.Movie.Query().Where(movie.CodeEQ(normalized)).Only(ctx)
-			if ent.IsNotFound(err) {
-				film, err = tx.Movie.Create().SetCode(normalized).Save(ctx)
-			}
-			if err != nil {
+			if _, err := upsertOrganizedVideos(ctx, tx, source, code, videos); err != nil {
 				return err
-			}
-			directory := path.Join(source.Directory.Path, filepath.ToSlash(export.EmbyMovieDir("", normalized)))
-			for _, video := range videos {
-				if err := tx.File.Create().SetFileID(video.ID).SetName(video.Name).SetSize(video.Size).
-					SetParentID(video.ParentID).SetPickCode(video.PickCode).SetSha1(video.SHA1).
-					SetUploadTime(video.UploadTime).SetAccountID(source.AccountID).SetRootID(source.Directory.ID).
-					SetPath(path.Join(directory, video.Name)).SetMovieID(film.ID).
-					OnConflictColumns(file.FieldFileID).UpdateNewValues().UpdateMovieID().Exec(ctx); err != nil {
-					return err
-				}
 			}
 		}
 		return nil
@@ -262,25 +269,34 @@ func (s *Service) organizeFailure(ctx context.Context, record *ent.OfflineDownlo
 // indexOrganizedFiles publishes the cloud files and admission state in the same
 // transaction as completion. It creates no scan, scrape, subtitle, or export job.
 func (s *Service) indexOrganizedFiles(ctx context.Context, tx *ent.Tx, record *ent.OfflineDownload, source domain.LibrarySource, videos []pan.File) error {
-	code := codeid.Normalize(record.Code)
-	film, err := tx.Movie.Query().Where(movie.CodeEQ(code)).Only(ctx)
-	if ent.IsNotFound(err) {
-		film, err = tx.Movie.Create().SetCode(code).Save(ctx)
-	}
+	fileIDs, err := upsertOrganizedVideos(ctx, tx, source, record.Code, videos)
 	if err != nil {
 		return err
 	}
-	directory := path.Join(source.Directory.Path, filepath.ToSlash(export.EmbyMovieDir("", code)))
-	record.FileIds = make([]string, len(videos))
+	record.FileIds = fileIDs
+	return nil
+}
+
+func upsertOrganizedVideos(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, code string, videos []pan.File) ([]string, error) {
+	normalized := codeid.Normalize(code)
+	film, err := tx.Movie.Query().Where(movie.CodeEQ(normalized)).Only(ctx)
+	if ent.IsNotFound(err) {
+		film, err = tx.Movie.Create().SetCode(normalized).Save(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	directory := path.Join(source.Directory.Path, filepath.ToSlash(export.EmbyMovieDir("", normalized)))
+	fileIDs := make([]string, len(videos))
 	for i, video := range videos {
-		record.FileIds[i] = video.ID
+		fileIDs[i] = video.ID
 		if err := tx.File.Create().SetFileID(video.ID).SetName(video.Name).SetSize(video.Size).
 			SetParentID(video.ParentID).SetPickCode(video.PickCode).SetSha1(video.SHA1).
 			SetUploadTime(video.UploadTime).SetAccountID(source.AccountID).SetRootID(source.Directory.ID).
 			SetPath(path.Join(directory, video.Name)).SetMovieID(film.ID).
 			OnConflictColumns(file.FieldFileID).UpdateNewValues().UpdateMovieID().Exec(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return fileIDs, nil
 }

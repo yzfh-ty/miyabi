@@ -21,16 +21,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const localWatchDelay = 3 * time.Second
+const (
+	localWatchDelay    = 3 * time.Second
+	maxWatchDirtyPaths = 256
+)
 
 type localWatch struct {
-	dirty     bool
-	open      map[string]int
-	snapshots map[string]string
-	fd        int
-	dirs      map[int]string
-	roots     map[string]domain.LocalScanTarget
-	pending   map[string]time.Time
+	dirty      bool
+	open       map[string]int
+	snapshots  map[string]string
+	dirtyPaths map[string]map[string]struct{}
+	fullCheck  map[string]bool
+	fd         int
+	dirs       map[int]string
+	roots      map[string]domain.LocalScanTarget
+	pending    map[string]time.Time
 }
 
 func newLocalWatch() (*localWatch, error) {
@@ -38,7 +43,16 @@ func newLocalWatch() (*localWatch, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &localWatch{fd: fd, dirs: make(map[int]string), roots: make(map[string]domain.LocalScanTarget), pending: make(map[string]time.Time), open: make(map[string]int), snapshots: make(map[string]string)}, nil
+	return &localWatch{
+		fd:         fd,
+		dirs:       make(map[int]string),
+		roots:      make(map[string]domain.LocalScanTarget),
+		pending:    make(map[string]time.Time),
+		open:       make(map[string]int),
+		snapshots:  make(map[string]string),
+		dirtyPaths: make(map[string]map[string]struct{}),
+		fullCheck:  make(map[string]bool),
+	}, nil
 }
 func (w *localWatch) close() { unix.Close(w.fd) }
 func (w *localWatch) addTree(root string) error {
@@ -58,10 +72,25 @@ func (w *localWatch) addTree(root string) error {
 		return nil
 	})
 }
-func (w *localWatch) mark(path string) {
+func (w *localWatch) mark(path string, full bool) {
 	for root := range w.roots {
 		if withinWatchRoot(root, path) {
 			w.pending[root] = time.Now().Add(localWatchDelay)
+			if full || path == root || w.fullCheck[root] {
+				w.fullCheck[root] = true
+				delete(w.dirtyPaths, root)
+				continue
+			}
+			paths := w.dirtyPaths[root]
+			if paths == nil {
+				paths = make(map[string]struct{})
+				w.dirtyPaths[root] = paths
+			}
+			paths[path] = struct{}{}
+			if len(paths) > maxWatchDirtyPaths {
+				w.fullCheck[root] = true
+				delete(w.dirtyPaths, root)
+			}
 		}
 	}
 }
@@ -107,6 +136,8 @@ func (w *localWatch) reconcile(targets []domain.LocalScanTarget) error {
 			}
 			// Catch files written before watches were installed (including source edits).
 			w.pending[root] = time.Now().Add(localWatchDelay)
+			w.fullCheck[root] = true
+			delete(w.dirtyPaths, root)
 		}
 	}
 	for root := range w.pending {
@@ -130,6 +161,16 @@ func (w *localWatch) reconcile(targets []domain.LocalScanTarget) error {
 	for root := range w.snapshots {
 		if _, ok := next[root]; !ok {
 			delete(w.snapshots, root)
+		}
+	}
+	for root := range w.dirtyPaths {
+		if _, ok := next[root]; !ok {
+			delete(w.dirtyPaths, root)
+		}
+	}
+	for root := range w.fullCheck {
+		if _, ok := next[root]; !ok {
+			delete(w.fullCheck, root)
 		}
 	}
 	w.roots = next
@@ -164,7 +205,7 @@ func (w *localWatch) readEvents() error {
 				clear(w.open)
 				w.dirty = true
 				for root := range w.roots {
-					w.mark(root)
+					w.mark(root, true)
 				}
 				continue
 			}
@@ -191,12 +232,12 @@ func (w *localWatch) readEvents() error {
 						delete(w.dirs, id)
 					}
 				}
-				w.mark(dir)
+				w.mark(dir, true)
 				continue
 			}
 			if mask&unix.IN_ISDIR != 0 {
 				if mask&unix.IN_MOVED_FROM != 0 {
-					w.mark(path)
+					w.mark(path, true)
 					for opened := range w.open {
 						if withinWatchRoot(path, opened) {
 							delete(w.open, opened)
@@ -210,7 +251,7 @@ func (w *localWatch) readEvents() error {
 						clear(w.open)
 						return err
 					}
-					w.mark(path) // A fast-created or moved-in tree may already contain STRMs.
+					w.mark(path, false) // A fast-created or moved-in tree may already contain STRMs.
 				}
 				continue
 			}
@@ -224,7 +265,7 @@ func (w *localWatch) readEvents() error {
 			}
 
 			if domain.IsMedia(name) && mask&(unix.IN_CLOSE_WRITE|unix.IN_MOVED_TO) != 0 {
-				w.mark(path)
+				w.mark(path, false)
 			}
 		}
 	}
@@ -242,23 +283,30 @@ func (s *LocalScanScheduler) Watch(ctx context.Context, logger *slog.Logger) {
 	defer ticker.Stop()
 	var refresh time.Time
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
 		cfg, err := s.Config(ctx)
 		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.watchWake:
+			case <-ticker.C:
+			}
 			continue
 		}
 		if !cfg.WatchEnabled {
 			if len(watcher.roots) > 0 {
-				watcher.reconcile(nil)
+				_ = watcher.reconcile(nil)
 			}
 			refresh = time.Time{}
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.watchWake:
+			}
 			continue
 		}
-		if time.Now().After(refresh) {
+		now := time.Now()
+		if now.After(refresh) {
 			if s.library.localSources != nil {
 				targets, err := s.library.localSources(ctx)
 				if err == nil {
@@ -268,36 +316,52 @@ func (s *LocalScanScheduler) Watch(ctx context.Context, logger *slog.Logger) {
 					logger.WarnContext(ctx, "refresh local directory watches", "error", err)
 				}
 			}
-			refresh = time.Now().Add(5 * time.Second)
+			refresh = now.Add(5 * time.Second)
 		}
 		if err := watcher.readEvents(); err != nil {
 			logger.WarnContext(ctx, "read local directory events", "error", err)
 		}
-		paused, err := tasks.LibraryPaused(ctx, s.library.database)
-		if err != nil || paused {
-			continue
-		}
+		var dueRoots []string
 		for root, due := range watcher.pending {
-			if time.Now().Before(due) {
-				continue
+			if !now.Before(due) {
+				dueRoots = append(dueRoots, root)
 			}
-			target, ok := watcher.roots[root]
-			if !ok {
-				delete(watcher.pending, root)
-				continue
+		}
+		if len(dueRoots) > 0 {
+			paused, err := tasks.LibraryPaused(ctx, s.library.database)
+			if err == nil && !paused {
+				for _, root := range dueRoots {
+					target, ok := watcher.roots[root]
+					if !ok {
+						delete(watcher.pending, root)
+						delete(watcher.dirtyPaths, root)
+						delete(watcher.fullCheck, root)
+						delete(watcher.snapshots, root)
+						continue
+					}
+					if !watcher.stable(root) {
+						watcher.pending[root] = time.Now().Add(localWatchDelay)
+						continue
+					}
+					// Reuse queued work only: a running scan may have passed the new file.
+					source := domain.LibrarySource{AccountID: domain.LocalAccountID, Directory: domain.LibraryDirectory{ID: root, Name: "本地目录", Path: root}}
+					if _, err := s.library.enqueueScanWith(ctx, source, false, target.MetadataOnly, true, task.StatusQueued); err != nil {
+						logger.WarnContext(ctx, "queue watched local scan", "path", root, "error", err)
+						watcher.pending[root] = time.Now().Add(5 * time.Second)
+					} else {
+						delete(watcher.pending, root)
+						delete(watcher.dirtyPaths, root)
+						delete(watcher.fullCheck, root)
+						delete(watcher.snapshots, root)
+					}
+				}
 			}
-			if !watcher.stable(root) {
-				watcher.pending[root] = time.Now().Add(localWatchDelay)
-				continue
-			}
-			// Reuse queued work only: a running scan may have passed the new file.
-			source := domain.LibrarySource{AccountID: domain.LocalAccountID, Directory: domain.LibraryDirectory{ID: root, Name: "本地目录", Path: root}}
-			if _, err := s.library.enqueueScanWith(ctx, source, false, target.MetadataOnly, true, task.StatusQueued); err != nil {
-				logger.WarnContext(ctx, "queue watched local scan", "path", root, "error", err)
-				watcher.pending[root] = time.Now().Add(5 * time.Second)
-			} else {
-				delete(watcher.pending, root)
-			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.watchWake:
+		case <-ticker.C:
 		}
 	}
 }
@@ -305,13 +369,35 @@ func (s *LocalScanScheduler) Watch(ctx context.Context, logger *slog.Logger) {
 // stable protects directory-level move and startup events too. A source is only
 // queued after media facts are unchanged over the debounce window and all
 // observed new media writers have closed their descriptors. Existing readers
-// never block discovery. Files moved in or present at startup use stability facts.
+// never block discovery. Single-file and subtree arrivals only stat changed
+// paths; full-root walks are reserved for initial mount, overflow, or repair.
 func (w *localWatch) stable(root string) bool {
 	for path, count := range w.open {
 		if count > 0 && withinWatchRoot(root, path) {
 			return false
 		}
 	}
+	var (
+		facts []string
+		err   error
+	)
+	dirty := w.dirtyPaths[root]
+	if w.fullCheck[root] || len(dirty) == 0 {
+		facts, err = collectMediaFacts(root)
+	} else {
+		facts, err = collectDirtyMediaFacts(dirty)
+	}
+	if err != nil {
+		return false
+	}
+	sort.Strings(facts)
+	snapshot := strings.Join(facts, "\n")
+	before, exists := w.snapshots[root]
+	w.snapshots[root] = snapshot
+	return exists && before == snapshot
+}
+
+func collectMediaFacts(root string) ([]string, error) {
 	var facts []string
 	err := filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
 		if err != nil {
@@ -327,12 +413,36 @@ func (w *localWatch) stable(root string) bool {
 		facts = append(facts, fmt.Sprintf("%s:%d:%d", path, info.Size(), info.ModTime().UnixNano()))
 		return nil
 	})
-	if err != nil {
-		return false
+	return facts, err
+}
+
+func collectDirtyMediaFacts(paths map[string]struct{}) ([]string, error) {
+	var facts []string
+	for p := range paths {
+		info, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if domain.IsMedia(info.Name()) {
+				facts = append(facts, fmt.Sprintf("%s:%d:%d", p, info.Size(), info.ModTime().UnixNano()))
+			}
+			continue
+		}
+		if info.IsDir() {
+			sub, err := collectMediaFacts(p)
+			if err != nil {
+				return nil, err
+			}
+			facts = append(facts, sub...)
+			continue
+		}
+		if domain.IsMedia(info.Name()) {
+			facts = append(facts, fmt.Sprintf("%s:%d:%d", p, info.Size(), info.ModTime().UnixNano()))
+		}
 	}
-	sort.Strings(facts)
-	snapshot := strings.Join(facts, "\n")
-	before, exists := w.snapshots[root]
-	w.snapshots[root] = snapshot
-	return exists && before == snapshot
+	return facts, nil
 }

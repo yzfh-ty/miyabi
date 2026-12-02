@@ -22,15 +22,31 @@ type LocalScanSchedule struct {
 
 // LocalScanScheduler only schedules enabled local sources, never cloud sources.
 type LocalScanScheduler struct {
-	library *Service
-	mu      sync.Mutex
-	wake    chan struct{}
+	library   *Service
+	mu        sync.Mutex
+	cached    *LocalScanSchedule
+	wake      chan struct{}
+	watchWake chan struct{}
 }
 
 func NewLocalScanScheduler(library *Service) *LocalScanScheduler {
-	return &LocalScanScheduler{library: library, wake: make(chan struct{}, 1)}
+	return &LocalScanScheduler{
+		library:   library,
+		wake:      make(chan struct{}, 1),
+		watchWake: make(chan struct{}, 1),
+	}
 }
+
 func (s *LocalScanScheduler) Config(ctx context.Context) (LocalScanSchedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.configLocked(ctx)
+}
+
+func (s *LocalScanScheduler) configLocked(ctx context.Context) (LocalScanSchedule, error) {
+	if s.cached != nil {
+		return *s.cached, nil
+	}
 	cfg, found, err := database.LoadSetting[struct {
 		LocalScanSchedule
 		WatchEnabled *bool `json:"watch_enabled"`
@@ -43,8 +59,13 @@ func (s *LocalScanScheduler) Config(ctx context.Context) (LocalScanSchedule, err
 	} else {
 		cfg.LocalScanSchedule.WatchEnabled = *cfg.WatchEnabled
 	}
+	if err == nil {
+		loaded := cfg.LocalScanSchedule
+		s.cached = &loaded
+	}
 	return cfg.LocalScanSchedule, err
 }
+
 func (s *LocalScanScheduler) Update(ctx context.Context, cfg LocalScanSchedule) error {
 	if cfg.IntervalMinutes < 1 || cfg.IntervalMinutes > 10080 {
 		return domain.E(domain.KindInvalid, "扫描间隔须为 1 到 10080 分钟", nil)
@@ -54,8 +75,14 @@ func (s *LocalScanScheduler) Update(ctx context.Context, cfg LocalScanSchedule) 
 	if err := database.SaveSetting(ctx, s.library.database, localScheduleKey, cfg); err != nil {
 		return err
 	}
+	saved := cfg
+	s.cached = &saved
 	select {
 	case s.wake <- struct{}{}:
+	default:
+	}
+	select {
+	case s.watchWake <- struct{}{}:
 	default:
 	}
 	return nil
@@ -107,7 +134,7 @@ func (s *LocalScanScheduler) Run(ctx context.Context, logger *slog.Logger) {
 		case <-tick:
 			// Serialize the due check with settings changes, so disabling takes effect.
 			s.mu.Lock()
-			current, loadErr := s.Config(ctx)
+			current, loadErr := s.configLocked(ctx)
 			if loadErr == nil && current.Enabled && current == cfg {
 				if err := s.scan(ctx); err != nil {
 					logger.ErrorContext(ctx, "queue scheduled local scan", "error", err)
