@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"entgo.io/ent/dialect/sql"
@@ -32,15 +33,14 @@ type LocalScanResult struct {
 	PendingMovieIDs []int `json:"-"`
 	NewMovieIDs     []int `json:"-"`
 	rebuild         bool
+	pending         map[int]struct{}
 }
 
 func (r *LocalScanResult) addPending(movieID int) {
-	for _, existing := range r.PendingMovieIDs {
-		if existing == movieID {
-			return
-		}
+	if r.pending == nil {
+		r.pending = make(map[int]struct{})
 	}
-	r.PendingMovieIDs = append(r.PendingMovieIDs, movieID)
+	r.pending[movieID] = struct{}{}
 }
 
 // LocalScanner scans a local directory structure containing .strm and video files.
@@ -190,6 +190,13 @@ func (s *LocalScanner) ScanMode(ctx context.Context, rootDir string, rebuild boo
 		return nil, err
 	}
 	result.RemovedFiles, result.RemovedMovies = removedFiles, removedMovies
+	// Publish the deduplicated IDs in a stable order: directories are visited
+	// through a map, so the insertion order is not deterministic.
+	result.PendingMovieIDs = make([]int, 0, len(result.pending))
+	for movieID := range result.pending {
+		result.PendingMovieIDs = append(result.PendingMovieIDs, movieID)
+	}
+	slices.Sort(result.PendingMovieIDs)
 	return result, nil
 }
 
@@ -419,9 +426,50 @@ func findMatchingSubtitles(stem string, subFiles []string) []string {
 	return matches
 }
 
+// localSubtitleIndex answers indexLocalSubtitle's duplicate checks from one
+// query per batch. Rows created by the same transaction are added as they
+// appear, so later files in the batch still see them.
+type localSubtitleIndex struct {
+	paths  map[localSubtitlePath]bool
+	tracks map[localSubtitleTrack]bool
+}
+
+type localSubtitlePath struct {
+	movieID int
+	path    string
+}
+
+type localSubtitleTrack struct {
+	movieID  int
+	language string
+	version  string
+	format   string
+}
+
+func loadLocalSubtitleIndex(ctx context.Context, tx *ent.Tx, movieIDs []int) (*localSubtitleIndex, error) {
+	index := &localSubtitleIndex{
+		paths:  make(map[localSubtitlePath]bool),
+		tracks: make(map[localSubtitleTrack]bool),
+	}
+	if len(movieIDs) == 0 {
+		return index, nil
+	}
+	records, err := tx.Subtitle.Query().Where(subtitle.MovieIDIn(movieIDs...)).All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load local subtitles: %w", err)
+	}
+	for _, record := range records {
+		index.paths[localSubtitlePath{record.MovieID, record.StoragePath}] = true
+		if record.SourceURL != "" {
+			index.tracks[localSubtitleTrack{record.MovieID, record.Language, record.VersionTag, record.Format}] = true
+		}
+	}
+	return index, nil
+}
+
 // indexLocalSubtitle records a subtitle already beside a local .strm. A copy
 // exported for a downloaded track of the same kind is not a second track.
-func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, movieID int, subPath string) error {
+func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, index *localSubtitleIndex, movieID int, subPath string) error {
 	name := filepath.Base(subPath)
 	format := subtitlemeta.Format(filepath.Ext(name))
 	if format == "" {
@@ -429,14 +477,16 @@ func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, movieID int, subPath st
 	}
 	language := string(subtitlemeta.DetectLanguage(name, ""))
 	version := string(subtitlemeta.DetectVersion(name))
-	exists, err := tx.Subtitle.Query().Where(subtitle.MovieIDEQ(movieID), subtitle.Or(
-		subtitle.StoragePathEQ(subPath),
-		subtitle.And(subtitle.SourceURLNEQ(""), subtitle.LanguageEQ(language), subtitle.VersionTagEQ(version), subtitle.FormatEQ(format)),
-	)).Exist(ctx)
-	if err != nil || exists {
+	pathKey := localSubtitlePath{movieID, subPath}
+	trackKey := localSubtitleTrack{movieID, language, version, format}
+	if index.paths[pathKey] || index.tracks[trackKey] {
+		return nil
+	}
+	if err := tx.Subtitle.Create().SetMovieID(movieID).SetName(name).SetFormat(format).
+		SetLanguage(language).SetVersionTag(version).
+		SetSource("local").SetStoragePath(subPath).Exec(ctx); err != nil {
 		return err
 	}
-	return tx.Subtitle.Create().SetMovieID(movieID).SetName(name).SetFormat(format).
-		SetLanguage(language).SetVersionTag(version).
-		SetSource("local").SetStoragePath(subPath).Exec(ctx)
+	index.paths[pathKey] = true
+	return nil
 }

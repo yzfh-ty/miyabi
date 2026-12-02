@@ -634,27 +634,54 @@
   - 测试：新增 `TestDataCleanupReadsArtworkReferencesInBatches`（填充 500 条影片/任务，让带图片引用的最后一条落在第 501 行，断言两段查询的后续分页引用在 `ClearCache` 后都保留）；现有 `TestDataCleanupPreservesAllLibraryAndUnfinishedTaskReferences`、`TestDataCleanupRetainsArtworkWhenCoverFinishesBetweenReferenceQueries` 等通过。`go test ./internal/maintenance/ -count=1`、`go test ./internal/... -count=1` 全量通过，`go build ./internal/...`、`go vet ./internal/maintenance/`、`gofmt` 通过。
   - 遗留风险：retained 集合本身仍随影片总数线性增长（`Prune`/`Stats` 需要完整集合判断缓存文件是否仍被引用），分页只降低峰值行切片与单次结果集大小；两段查询之间没有事务级快照，仍依赖 artwork 锁与“先任务后影片”的读取顺序保证不误删。
 
-- [ ] **BE-L-26｜低｜N+1** 两处在循环中执行 `.Exist`
-  - 位置：`internal/library/scan/reconcile.go:325-353`、`internal/library/scan/local.go:278`
+- [x] **BE-L-26｜低｜N+1** 两处在循环中执行 `.Exist`
+  - 位置：`internal/library/scan/reconcile.go:52-100`、`:305-330`、`internal/library/scan/local.go:338-398`、`internal/library/scan/local_ingest.go:281`
   - 建议：先用 `CodeIn(...)` 查出存在集合，再在内存中判断。
+  - 已处理（2026-12-02）：
+    - 导出清理：新增 `recreatedMovieCodes`，用 `movie.CodeIn(chunk...).Select(movie.FieldCode)` 按 500 个番号分批查出仍存在的集合（分批同时规避 SQLite 绑定变量上限）；`cleanupReassignedExports` 与 `cleanupRemovedExports` 中逐项 `.Exist` 改为内存判断。`EmbyDir` 或代码列表为空时不发查询；查询失败时不再逐项删目录，`RemovedCodes`/`ObsoleteCodes` 保持原样等待重试。
+    - 本地字幕：新增 `localSubtitleIndex`，`ingestBatch` 在事务内按候选影片 ID 一次 `Subtitle.MovieIDIn(...)` 预取已有字幕的 storage_path 与“已导出轨道”键；`indexLocalSubtitle` 改为内存判重，并登记本事务内新建的行，同一批后续文件仍能命中。
+  - 测试：新增 `TestExportCleanupChecksRecreatedMoviesInOneQuery`（reassigned/removed 两个场景各 2 个番号，断言只发 1 次 Movie 查询，且重建影片的导出保留、被删影片的导出移除）；新增 `TestLocalScannerIndexesSubtitlesWithOneBatchQuery`（一批 3 个字幕文件只发 1 次 Subtitle 查询，并写入 3 行）与 `TestLocalScannerSkipsSubtitleCoveredByExportedTrack`（source_url 非空 + language/version/format 相同的已导出轨道不重复入库）。现有 `TestDrainRemovedExportsPreservesRecreatedMovie`、`TestReconcileHoldsSourceLockOnlyForDatabaseCommit`、`TestLocalScannerBatchesQueriesAndPreservesRemoteFileIdentity`、`TestLocalBatchCommitRollbackAndCancellation` 等通过。`go test ./internal/library/scan/ -count=1`、`go test ./internal/... -count=1` 全量通过，`go build ./internal/...`、`go vet ./internal/library/scan/`、`gofmt` 通过；子代理只读 review 复核语义与测试有效性。
+  - 遗留风险：目录删除仍逐项执行（`os.RemoveAll` + 通知），本次只去掉逐项存在性查询；检查按 500 分批、与逐项删除交错进行，若检查后有并发扫描重建影片，窗口比原逐项查询略大，最坏误删一次导出（后续扫描会重建），未引入新故障类别。本地字幕预取基于事务首次读取的快照，事务内新建的行由索引自身登记；当前没有其他写路径创建 Subtitle。
 
-- [ ] **BE-L-27｜低｜算法** `addPending` 线性查重，遍历 map 的顺序不稳定
-  - 位置：`internal/library/scan/local.go:30-37`
+- [x] **BE-L-27｜低｜算法** `addPending` 线性查重，遍历 map 的顺序不稳定
+  - 位置：`internal/library/scan/local.go:24-41`、`:185-192`
   - 建议：用 `map[string]struct{}` 去重，遍历前对 key 排序。
+  - 已处理（2026-12-02）：
+    - `LocalScanResult` 增加未导出的 `pending map[int]struct{}`（ID 是 int，故用 int 键而非建议中的 string）；`addPending` 由线性遍历切片改为 O(1) 集合写入。
+    - `Scan` 结束前把集合导出为 `PendingMovieIDs` 并按 ID 排序。目录遍历使用的是 `dirs` map，原插入顺序不确定；排序后下游 `applyLocalMetadataMode` 收到的待处理顺序稳定。
+  - 测试：新增 `TestLocalScannerDeduplicatesPendingMoviesInSortedOrder`（6 部影片按与文件名相反的顺序创建，扫描后断言待处理 ID 去重且升序；若改回切片插入顺序会确定性失败，若漏掉排序则 6 个 ID 随机有序的概率仅 1/720）。`go test ./internal/library/scan/ -count=1`、`go test ./internal/... -count=1` 全量通过，`go build ./internal/...`、`go vet ./internal/library/scan/`、`gofmt` 通过。
+  - 遗留风险：只稳定了 `PendingMovieIDs` 的顺序；扫描仍按 `dirs` map 的随机顺序处理目录，任务入队与 Emby 通知的先后顺序不变（无正确性影响）。
 
-- [ ] **BE-L-28｜低｜缺失索引** BrowseMovies 的筛选列没有索引
-  - 位置：`internal/ent/schema/movie.go:130-136`、`internal/library/library.go:807-834`
+- [x] **BE-L-28｜低｜缺失索引** BrowseMovies 的筛选列没有索引
+  - 位置：`internal/ent/schema/movie.go:81-92`、`internal/ent/migrate/schema.go:278-292`、`internal/database/movie_indexes_test.go`
   - 问题：按 scrape_status、maker_name、series_name 筛选，这几列都没有索引。
   - 建议：按实际筛选频率补加索引。
+  - 已处理（2026-12-02）：
+    - `Movie.Indexes` 增加 `scrape_status`、`maker_name`、`series_name` 三个单列索引并重新生成 ent 代码（只有 `internal/ent/migrate/schema.go` 变化）；现有数据库启动时由 `Schema.Create` 的增量迁移自动补建，无需手工迁移。
+    - 未做复合索引：三个筛选条件（等值 / IN）与三种排序（created_at、release_date、rating10）组合会膨胀出 9 个索引，收益不确定；按审计建议只补筛选列。
+  - 测试：新增 `TestMovieFilterIndexesSurviveReopen`：删除三个索引后重开数据库，断言增量迁移自动重建；插入 5 部影片后用 EXPLAIN 确认 `scrape_status=`、`maker_name IN`、`series_name IN` 分别命中三个索引。`go test ./internal/database/ -count=1`、`go test ./internal/... -count=1` 全量通过，`go build ./internal/...`、`go vet ./internal/database/ ./internal/ent/...`、`gofmt` 通过。
+  - 遗留风险：`scrape_status` 只有 3 个取值，单列索引选择性低；实际 BrowseMovies 查询含 `HasFilesWith` EXISTS 与排序，SQLite 可能选择排序索引或 files 表驱动，本次只保证筛选列有可用索引。三个索引会增加少量写入开销，大库升级后首次启动多一次 `CREATE INDEX` 耗时。
 
-- [ ] **BE-L-29｜低｜冗余索引** task 的 `(type,status)` 是 `(type,status,retry_at)` 的前缀
+- [x] **BE-L-29｜低｜冗余索引** task 的 `(type,status)` 是 `(type,status,retry_at)` 的前缀
   - 位置：`internal/ent/schema/task.go:43-47`
   - 建议：删除 `(type,status)` 之前，先用 `database/task_indexes_test.go` 的 EXPLAIN 测试确认执行计划不变。单列 `(type)` 有注释说明用途，保留。
+  - 已处理（2026-12-02）：按建议先验证后决策，结论为**保留**，schema 与生成代码最终无改动。
+    - 临时移除 `index.Fields("type", "status")` 并重新生成 ent 代码后实测：单类型 claim `WHERE type IN (?) AND status=? ORDER BY id LIMIT 1` 的计划由 `SEARCH tasks USING INDEX task_type_status (type=? AND status=?)` 退化为 `SEARCH tasks USING INDEX task_type (type=?)`。虽然仍无 TEMP B-TREE，但丢失 status 约束，需要沿 id 顺序扫描该类型的全部状态（含 done/failed 历史）才能找到 queued，领取热路径会随历史增长变慢。
+    - 根因：SQLite 复合索引尾部含隐式 rowid（即 id），`(type,status)` 在固定 type+status 内天然按 id 有序，可直接满足 claim 的 `ORDER BY id`；`(type,status,retry_at)` 先按 retry_at 排序，无法提供同样顺序，因此它不是可替代的前缀。
+    - 多类型 claim（`type IN (?,?)`）原本就需要 TEMP B-TREE；删除短索引后改走 `task_type_status_retry_at (type=? AND status=?)` 再排序，成本相当。Recover 与 active 查询原本就走长索引，不受影响。
+  - 测试：用临时 EXPLAIN 探针（已移出仓库）对删除前后做 7 类查询对照：单/多类型 claim、scan/batch history、NextRetry、Recover、active；仅单类型 claim 的执行计划退化。恢复原 schema 后 `go test ./internal/database/ -run 'TestTaskQueueIndexesAndRecordsSurviveReopen|TestTaskWorkflowIndexSurvivesReopen' -count=1`、`go test ./internal/... -count=1` 全量通过，`go build ./internal/...`、`go vet ./internal/database/ ./internal/ent/...`、`gofmt` 通过。
+  - 遗留风险：`(type,status)` 与 `(type,status,retry_at)` 高度重叠，每次 task 写入需维护两个近似索引，存在一定写放大；若将来 claim 改为按 `(retry_at,id)` 排序并接受队列语义变化，可重新评估合并。当前以领取热路径的选择性优先。
 
-- [ ] **BE-L-30｜低｜轮询** Emby 通知每 3 秒轮询一次 DB
-  - 位置：`internal/emby/notifications.go:75-92`
+- [x] **BE-L-30｜低｜轮询** Emby 通知每 3 秒轮询一次 DB
+  - 位置：`internal/emby/notifications.go:16-72`、`:103-186`、`internal/emby/notifications_test.go:153-283`
   - 问题：next_attempt_at 有索引，实际影响很小。
   - 建议：改为由 Bus 唤醒，并保留一个较长的兜底间隔。
+  - 已处理（2026-12-02）：
+    - `NotifyUpdated` 入队成功后非阻塞唤醒 worker；`enqueueNotification` 改为返回是否实际入队（配置未就绪、空路径、目录外不唤醒）。`NotifyUpdatedTx` 用 `tx.OnCommit` 把唤醒推迟到事务真正提交之后——WAL 下其他连接看不到未提交行，提交前唤醒会空转并错过本次投递；回滚不会触发唤醒。`RetryPending` 复用同一 `wake()`。
+    - worker 收到唤醒后等待 200ms 合并窗口再 flush，保留“一次扫描的多个目录合并为一个 Emby 请求”的批量语义；兜底 ticker 由 3s 放宽到 30s，仅用于计划中的重试（15s 起退避）和其他进程写入的行。
+    - 只读 review 发现单事务通知超过 50 条时，容量 1 的唤醒通道会把同批唤醒合并，完整页之后剩余行只能按 50 条/30s 排空（大库重导可能延迟数分钟）。已修复：`flushNotifications` 取到满页（`notificationPageSize=50`）时在结束处再次 `wake()`，连续排空积压，不必等待兜底 ticker。
+  - 测试：新增 `TestNotifyUpdatedTxWakesAfterCommitOnly`（不用 worker，直接断言入队/回滚后无唤醒 token、提交后有 token）、`TestNotificationTransactionDeliversAfterCommit`（提交后 2s 内送达且队列清空）、`TestNotificationBacklogDrainsWithoutWaitingForFallback`（60 条积压 3s 内排空；若去掉满页自唤醒，剩余 10 条需等 30s ticker，测试确定性失败）。既有 `TestEmbyService_NotifyUpdatedBatch`（3 条去重为 2 个目录并合并为一次请求）与 `TestNotificationsPersistFailureBackoffAndRecoverAfterRestart`（`RetryPending` 后 3s 内重投）通过；新用例 `-count=10` 稳定。`go test ./internal/... -count=1` 全量通过，`go build ./internal/...`、`go vet ./internal/emby/`、`gofmt` 通过。
+  - 遗留风险：进程重启时上次未投递的行最坏等待 30s 兜底（保存配置/手动重试会立即唤醒）；首次失败重试按 30s ticker 粒度执行，实际在失败后 15-30s；200ms 合并窗口短于原 3s，跨窗口的离散更新会拆成多次 Emby 请求；满页且恰好无剩余时会多一次 200ms 后的空查询。
 
 #### 网盘客户端与重试限流
 
