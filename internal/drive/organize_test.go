@@ -287,20 +287,51 @@ func TestStagingPlanSelectsCompleteVideosIncludingSubdirectoriesAndSkipsReserved
 		t.Fatal("planning changed cloud files")
 	}
 	// CleanupStagingContainer must refuse to delete a folder still containing a qualifying video
-	// or an incomplete file.
+	// or an incomplete video upload, while ignoring incomplete flags on non-video junk files.
 	if err := d.CleanupStagingContainer(t.Context(), source, "70"); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists := client.files["70"]; !exists {
 		t.Fatal("staging folder with remaining video was deleted")
 	}
-	client.files["80"] = pan.File{ID: "80", ParentID: "10", Name: "Partial", IsDirectory: true}
-	client.files["81"] = pan.File{ID: "81", ParentID: "80", Name: "still-downloading.bin", Size: 1024, Complete: false}
+	client.files["80"] = pan.File{ID: "80", ParentID: "10", Name: "PartialVideo", IsDirectory: true}
+	client.files["81"] = pan.File{ID: "81", ParentID: "80", Name: "still-downloading.mp4", Size: 1024, Complete: false}
 	if err := d.CleanupStagingContainer(t.Context(), source, "80"); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists := client.files["80"]; !exists {
-		t.Fatal("staging folder with incomplete file was deleted")
+		t.Fatal("staging folder with incomplete video was deleted")
+	}
+	// Non-video junk with Complete=false must not block CleanupStagingContainer.
+	client.files["82"] = pan.File{ID: "82", ParentID: "10", Name: "JunkOnly", IsDirectory: true}
+	client.files["83"] = pan.File{ID: "83", ParentID: "82", Name: "spam.txt", Size: 0, Complete: false}
+	if err := d.CleanupStagingContainer(t.Context(), source, "82"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.files["82"]; exists {
+		t.Fatal("staging folder with only non-video junk was not deleted")
+	}
+	// CleanupOrganizedTask trusts that 115 finished the download and deletes leftover ad clips
+	// even if Complete=false, as well as single leftover non-qualifying files.
+	if err := d.CleanupOrganizedTask(t.Context(), source, "80"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.files["80"]; exists {
+		t.Fatal("organized offline task folder with leftover small ad video was not deleted")
+	}
+	client.files["84"] = pan.File{ID: "84", ParentID: "10", Name: "leftover-ad.mp4", Size: 1024, Complete: false}
+	if err := d.CleanupOrganizedTask(t.Context(), source, "84"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.files["84"]; exists {
+		t.Fatal("organized offline task leftover small file was not deleted")
+	}
+	// CleanupOrganizedTask must still never delete a remaining qualifying video.
+	if err := d.CleanupOrganizedTask(t.Context(), source, "70"); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.files["70"]; !exists {
+		t.Fatal("CleanupOrganizedTask deleted a folder still containing a qualifying video")
 	}
 }
 

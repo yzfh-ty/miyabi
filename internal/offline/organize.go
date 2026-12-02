@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"path"
 	"path/filepath"
+	"slices"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/database"
@@ -25,9 +26,10 @@ import (
 // Successful files leave the plan only after indexing. Permanently rejected
 // identities remain recorded so later discovery cannot silently renumber them.
 type stagingCheckpoint struct {
-	Source   domain.LibrarySource               `json:"source"`
-	Plans    map[string][]download.OrganizeFile `json:"plans"`
-	Rejected map[string][]download.OrganizeFile `json:"rejected,omitempty"`
+	Source         domain.LibrarySource               `json:"source"`
+	Plans          map[string][]download.OrganizeFile `json:"plans"`
+	Rejected       map[string][]download.OrganizeFile `json:"rejected,omitempty"`
+	PendingCleanup []string                           `json:"pending_cleanup,omitempty"`
 }
 
 func stagingCheckpointKey(accountID string) string {
@@ -74,6 +76,7 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 			if active {
 				return
 			}
+			s.cleanupOrganizedTasks(ctx, source)
 			if found && len(checkpoint.Plans) > 0 {
 				checkpoint, err = s.resumeStagingPlans(ctx, checkpoint)
 				if err != nil {
@@ -85,9 +88,9 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 					return
 				}
 			}
-			if found && len(checkpoint.Plans) == 0 && len(checkpoint.Rejected) > 0 && !sameStagingSource(checkpoint.Source, source) {
+			if found && len(checkpoint.Plans) == 0 && (len(checkpoint.Rejected) > 0 || len(checkpoint.PendingCleanup) > 0) && !sameStagingSource(checkpoint.Source, source) {
 				// Confirm source is still the active mount before discarding
-				// rejections from an older mount directory.
+				// rejections or pending cleanups from an older mount directory.
 				if _, err := s.drive.OpenSource(ctx, source); err != nil {
 					if !errors.Is(err, drive.ErrSourceChanged) && !errors.Is(err, pan.ErrUnauthorized) {
 						errs = append(errs, err)
@@ -100,6 +103,15 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 				}
 				checkpoint = stagingCheckpoint{}
 				found = false
+			}
+			if found && len(checkpoint.Plans) == 0 && len(checkpoint.PendingCleanup) > 0 {
+				checkpoint, err = s.drainPendingCleanups(ctx, checkpoint)
+				if err != nil {
+					if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
+						return
+					}
+					errs = append(errs, err)
+				}
 			}
 			skipDirs, err := s.reservedStagingDirIDs(ctx, source)
 			if err != nil {
@@ -144,7 +156,7 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 			if len(plans) == 0 {
 				return
 			}
-			checkpoint = stagingCheckpoint{Source: source, Plans: plans, Rejected: checkpoint.Rejected}
+			checkpoint = stagingCheckpoint{Source: source, Plans: plans, Rejected: checkpoint.Rejected, PendingCleanup: checkpoint.PendingCleanup}
 			if err := database.SaveSetting(ctx, s.database, stagingCheckpointKey(source.AccountID), checkpoint); err != nil {
 				errs = append(errs, err)
 				return
@@ -215,17 +227,9 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 		}
 		s.tasks.NotifyLibraryChanged()
 	}
-	var saveErr error
-	next := stagingCheckpoint{Source: source, Plans: remaining, Rejected: rejected}
-	if len(remaining) == 0 && len(rejected) == 0 {
-		saveErr = database.DeleteSetting(ctx, s.database, stagingCheckpointKey(source.AccountID))
-	} else {
-		saveErr = database.SaveSetting(ctx, s.database, stagingCheckpointKey(source.AccountID), next)
-	}
-	if saveErr != nil {
-		return checkpoint, errors.Join(append(errs, saveErr)...)
-	}
 	// Clean up emptied staging subdirectories whose files are all confirmed.
+	// Persist pending container IDs before deleting so transient 115 failures or
+	// restarts retry on the next pass instead of leaving junk behind.
 	blockedContainers := make(map[string]bool)
 	for _, group := range remaining {
 		for _, item := range group {
@@ -241,15 +245,129 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 			}
 		}
 	}
-	for containerID := range movedContainers {
-		if blockedContainers[containerID] {
-			continue
-		}
-		if cleanupErr := s.drive.CleanupStagingContainer(ctx, source, containerID); cleanupErr != nil {
-			slog.WarnContext(ctx, "cleanup periodic 115 staging folder", "account_id", source.AccountID, "container_id", containerID, "error", cleanupErr)
+	cleanupSet := make(map[string]bool, len(checkpoint.PendingCleanup)+len(movedContainers))
+	for _, containerID := range checkpoint.PendingCleanup {
+		if containerID != "" && !blockedContainers[containerID] {
+			cleanupSet[containerID] = true
 		}
 	}
+	for containerID := range movedContainers {
+		if containerID != "" && !blockedContainers[containerID] {
+			cleanupSet[containerID] = true
+		}
+	}
+	pendingCleanups := make([]string, 0, len(cleanupSet))
+	for containerID := range cleanupSet {
+		pendingCleanups = append(pendingCleanups, containerID)
+	}
+	slices.Sort(pendingCleanups)
+
+	next := stagingCheckpoint{Source: source, Plans: remaining, Rejected: rejected, PendingCleanup: pendingCleanups}
+	if err := s.saveStagingCheckpoint(ctx, next); err != nil {
+		return checkpoint, errors.Join(append(errs, err)...)
+	}
+	if len(pendingCleanups) > 0 {
+		drained, drainErr := s.drainPendingCleanups(ctx, next)
+		if drainErr != nil && !errors.Is(drainErr, drive.ErrSourceChanged) && !errors.Is(drainErr, pan.ErrUnauthorized) {
+			slog.WarnContext(ctx, "drain periodic 115 staging cleanups", "account_id", source.AccountID, "error", drainErr)
+		}
+		next = drained
+	}
 	return next, errors.Join(errs...)
+}
+
+func (s *Service) saveStagingCheckpoint(ctx context.Context, checkpoint stagingCheckpoint) error {
+	if len(checkpoint.Plans) == 0 && len(checkpoint.Rejected) == 0 && len(checkpoint.PendingCleanup) == 0 {
+		return database.DeleteSetting(ctx, s.database, stagingCheckpointKey(checkpoint.Source.AccountID))
+	}
+	return database.SaveSetting(ctx, s.database, stagingCheckpointKey(checkpoint.Source.AccountID), checkpoint)
+}
+
+func (s *Service) drainPendingCleanups(ctx context.Context, checkpoint stagingCheckpoint) (stagingCheckpoint, error) {
+	if len(checkpoint.PendingCleanup) == 0 {
+		return checkpoint, nil
+	}
+	var stillPending []string
+	var stopErr error
+	for i, containerID := range checkpoint.PendingCleanup {
+		if cleanupErr := s.drive.CleanupStagingContainer(ctx, checkpoint.Source, containerID); cleanupErr != nil {
+			if errors.Is(cleanupErr, drive.ErrSourceChanged) || errors.Is(cleanupErr, pan.ErrUnauthorized) {
+				stillPending = append(stillPending, checkpoint.PendingCleanup[i:]...)
+				stopErr = cleanupErr
+				break
+			}
+			slog.WarnContext(ctx, "cleanup periodic 115 staging folder", "account_id", checkpoint.Source.AccountID, "container_id", containerID, "error", cleanupErr)
+			stillPending = append(stillPending, containerID)
+		}
+	}
+	next := checkpoint
+	next.PendingCleanup = stillPending
+	if len(stillPending) != len(checkpoint.PendingCleanup) {
+		if err := s.saveStagingCheckpoint(ctx, next); err != nil {
+			return checkpoint, errors.Join(stopErr, err)
+		}
+	}
+	return next, stopErr
+}
+
+func (s *Service) markStagingCleaned(ctx context.Context, taskID int) error {
+	rec, err := s.database.OfflineDownload.Get(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if rec.Recovery == nil || rec.Recovery.StagingCleaned {
+		return nil
+	}
+	state := *rec.Recovery
+	state.StagingCleaned = true
+	return s.database.OfflineDownload.UpdateOneID(taskID).SetRecovery(&state).Exec(ctx)
+}
+
+// cleanupOrganizedTasks sweeps completed, already-organized offline downloads
+// whose staging folder cleanup previously failed or predated automatic cleanup.
+func (s *Service) cleanupOrganizedTasks(ctx context.Context, source domain.LibrarySource) {
+	records, err := s.database.OfflineDownload.Query().
+		Where(
+			offlinedownload.AccountIDEQ(source.AccountID),
+			offlinedownload.DirectoryIDEQ(source.OfflineDirectory().ID),
+			offlinedownload.StatusEQ(offlinedownload.StatusDone),
+			offlinedownload.FileIDNEQ(""),
+		).
+		All(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "list organized offline tasks for staging cleanup", "account_id", source.AccountID, "error", err)
+		return
+	}
+	for _, rec := range records {
+		if rec.Recovery == nil || !rec.Recovery.Organized || rec.Recovery.StagingCleaned {
+			continue
+		}
+		unlock, err := s.lockTask(ctx, rec.ID)
+		if err != nil {
+			return
+		}
+		stop := func() bool {
+			defer unlock()
+			current, err := s.database.OfflineDownload.Get(ctx, rec.ID)
+			if err != nil || current.Recovery == nil || !current.Recovery.Organized || current.Recovery.StagingCleaned || current.FileID == "" {
+				return false
+			}
+			if cleanupErr := s.drive.CleanupOrganizedTask(ctx, source, current.FileID); cleanupErr != nil {
+				if errors.Is(cleanupErr, drive.ErrSourceChanged) || errors.Is(cleanupErr, pan.ErrUnauthorized) {
+					return true
+				}
+				slog.WarnContext(ctx, "retry cleanup organized 115 staging folder", "account_id", source.AccountID, "task_id", current.ID, "file_id", current.FileID, "error", cleanupErr)
+				return false
+			}
+			if err := s.markStagingCleaned(ctx, current.ID); err != nil {
+				slog.WarnContext(ctx, "mark organized 115 staging folder cleaned", "task_id", current.ID, "error", err)
+			}
+			return false
+		}()
+		if stop {
+			return
+		}
+	}
 }
 
 // reservedStagingDirIDs returns cloud file/folder IDs owned by tracked offline

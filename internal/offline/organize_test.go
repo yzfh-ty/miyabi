@@ -730,3 +730,101 @@ func TestStagingSubdirectoryOrganizesAndCleansUpEmptyFolder(t *testing.T) {
 		t.Fatalf("expected only 1 indexed video file, got %d", s.database.File.Query().CountX(t.Context()))
 	}
 }
+
+func TestOrganizedOfflineTaskRetriesStagingCleanupOnFailure(t *testing.T) {
+	s, client, files, _ := cloudOfflineFixture(t)
+	// Simulate 115 reporting fta=0 on leftover ad/txt junk inside a completed offline task.
+	ad := files["43"]
+	ad.Complete = false
+	files["43"] = ad
+	files["45"] = pan.File{ID: "45", ParentID: "30", Name: "readme.url", Size: 0, Complete: false}
+
+	baseDelete := client.deleteFiles
+	failDelete := true
+	client.deleteFiles = func(ctx context.Context, token, parentID string, fileIDs ...string) error {
+		if failDelete {
+			return errors.New("115 rate limit")
+		}
+		return baseDelete(ctx, token, parentID, fileIDs...)
+	}
+
+	item, err := s.AddForAccount(t.Context(), "100", "ABP-001", offlineHashA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{{Hash: offlineHashA, Status: pan.OfflineStatusDone, FileID: "30", Progress: 100}}}, nil
+	}
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	record := s.database.OfflineDownload.GetX(t.Context(), item.TaskID)
+	if !record.Recovery.Organized || record.Recovery.StagingCleaned {
+		t.Fatalf("expected organized=true staging_cleaned=false after delete failure: %+v", record.Recovery)
+	}
+	if _, exists := files["30"]; !exists {
+		t.Fatal("folder 30 vanished despite simulated delete failure")
+	}
+
+	// Once 115 recovers, the periodic staging pass retries cleanup even with no new videos to move.
+	failDelete = false
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatalf("OrganizeStaging cleanup retry failed: %v", err)
+	}
+	if _, exists := files["30"]; exists {
+		t.Fatal("organized offline task folder 30 was not cleaned up on retry")
+	}
+	if _, exists := files["43"]; exists {
+		t.Fatal("leftover ad file 43 still exists after retry cleanup")
+	}
+	if _, exists := files["45"]; exists {
+		t.Fatal("leftover spam file 45 still exists after retry cleanup")
+	}
+	record = s.database.OfflineDownload.GetX(t.Context(), item.TaskID)
+	if !record.Recovery.StagingCleaned {
+		t.Fatal("StagingCleaned was not persisted after successful retry cleanup")
+	}
+}
+
+func TestPeriodicStagingCleanupRetriesFailedContainerDeletion(t *testing.T) {
+	s, client, files, _ := cloudOfflineFixture(t)
+	delete(files, "30")
+	delete(files, "41")
+	delete(files, "42")
+	delete(files, "43")
+	delete(files, "44")
+	files["80"] = pan.File{ID: "80", ParentID: "10", Name: "SSIS-900", IsDirectory: true}
+	files["81"] = pan.File{ID: "81", ParentID: "80", Name: "movie.mp4", Size: domain.MinVideoSize, Complete: true}
+	files["82"] = pan.File{ID: "82", ParentID: "80", Name: "spam.txt", Size: 0, Complete: false}
+
+	baseDelete := client.deleteFiles
+	failDelete := true
+	client.deleteFiles = func(ctx context.Context, token, parentID string, fileIDs ...string) error {
+		if failDelete {
+			return errors.New("temporary 115 delete error")
+		}
+		return baseDelete(ctx, token, parentID, fileIDs...)
+	}
+
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatalf("initial OrganizeStaging failed: %v", err)
+	}
+	if _, exists := files["80"]; !exists {
+		t.Fatal("folder 80 vanished despite simulated delete failure")
+	}
+	cp, found, err := database.LoadSetting[stagingCheckpoint](t.Context(), s.database, stagingCheckpointKey("100"))
+	if err != nil || !found || len(cp.PendingCleanup) != 1 || cp.PendingCleanup[0] != "80" {
+		t.Fatalf("expected pending cleanup for 80, got found=%t cp=%+v err=%v", found, cp, err)
+	}
+
+	failDelete = false
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatalf("retry OrganizeStaging failed: %v", err)
+	}
+	if _, exists := files["80"]; exists {
+		t.Fatal("pending staging folder 80 was not deleted on retry")
+	}
+	if _, found, err := database.LoadSetting[stagingCheckpoint](t.Context(), s.database, stagingCheckpointKey("100")); err != nil || found {
+		t.Fatalf("expected checkpoint cleared after cleanup retry, got found=%t err=%v", found, err)
+	}
+}

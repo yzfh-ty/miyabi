@@ -489,12 +489,26 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 	})
 }
 
-// CleanupStagingContainer removes a staging subdirectory after all qualifying
-// videos inside it have been moved out, cleaning up empty torrent folders and
-// small leftover auxiliary files. It never touches the staging root itself and
-// leaves the folder intact if any qualifying video or in-progress upload remains.
+// CleanupOrganizedTask removes a completed, organized offline download's
+// remaining staging folder or leftover non-qualifying file. Because 115 has
+// already finished the download and its qualifying videos have been moved out,
+// leftover ads, text/html spam, and nested subfolders are deleted immediately
+// without being blocked by incomplete flags on junk files. It never deletes
+// the staging root itself or any remaining qualifying video.
+func (d *Drive) CleanupOrganizedTask(ctx context.Context, source domain.LibrarySource, taskFileID string) error {
+	return d.cleanupStagingEntry(ctx, source, taskFileID, true)
+}
+
+// CleanupStagingContainer removes an untracked staging subdirectory (or
+// leftover non-qualifying file) after all qualifying videos inside it have been
+// moved out. It never touches the staging root itself and leaves the entry
+// intact if any qualifying video or in-progress video upload remains.
 func (d *Drive) CleanupStagingContainer(ctx context.Context, source domain.LibrarySource, containerID string) error {
-	if source.DownloadDirectory == nil || containerID == "" || containerID == "0" || containerID == source.OfflineDirectory().ID {
+	return d.cleanupStagingEntry(ctx, source, containerID, false)
+}
+
+func (d *Drive) cleanupStagingEntry(ctx context.Context, source domain.LibrarySource, entryID string, trustTaskComplete bool) error {
+	if source.DownloadDirectory == nil || entryID == "" || entryID == "0" || entryID == source.OfflineDirectory().ID {
 		return nil
 	}
 	sess, client, err := d.organizeSession(ctx, source, source.Directory.ID)
@@ -510,48 +524,62 @@ func (d *Drive) CleanupStagingContainer(ctx context.Context, source domain.Libra
 		if err := validateOrganizePair(ctx, client, token, staging.Directory.ID, source.Directory.ID); err != nil {
 			return err
 		}
-		info, err := client.Info(ctx, token, containerID)
+		info, err := client.Info(ctx, token, entryID)
 		if errors.Is(err, pan.ErrNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if !info.IsDirectory || info.ID == staging.Directory.ID || !WithinSource(info, staging) {
+		if info.ID == staging.Directory.ID || !WithinSource(info, staging) {
 			return nil
 		}
-		queue := []string{info.ID}
-		visited := map[string]bool{info.ID: true}
-		for next := 0; next < len(queue); next++ {
-			dirID := queue[next]
-			keep := false
-			err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-				return client.List(ctx, token, dirID, offset, 100)
-			}, func(page pan.FilePage) (bool, error) {
-				if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
-					return false, ErrSourceChanged
-				}
-				for _, entry := range page.Files {
-					if entry.IsDirectory {
-						if !visited[entry.ID] {
-							visited[entry.ID] = true
-							queue = append(queue, entry.ID)
-						}
-						continue
-					}
-					// Keep the folder if any qualifying video or incomplete upload/download remains.
-					if !entry.Complete || (domain.IsVideo(entry.Name) && entry.Size >= domain.MinVideoSize) {
-						keep = true
-						return false, nil
-					}
-				}
-				return true, nil
-			})
-			if err != nil {
-				return err
+		shouldKeepFile := func(entry pan.File) bool {
+			if !domain.IsVideo(entry.Name) {
+				return false
 			}
-			if keep {
+			if entry.Size >= domain.MinVideoSize {
+				return true
+			}
+			return !trustTaskComplete && !entry.Complete
+		}
+		if !info.IsDirectory {
+			if shouldKeepFile(info.File) {
 				return nil
+			}
+		} else {
+			queue := []string{info.ID}
+			visited := map[string]bool{info.ID: true}
+			for next := 0; next < len(queue); next++ {
+				dirID := queue[next]
+				keep := false
+				err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+					return client.List(ctx, token, dirID, offset, 100)
+				}, func(page pan.FilePage) (bool, error) {
+					if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
+						return false, ErrSourceChanged
+					}
+					for _, entry := range page.Files {
+						if entry.IsDirectory {
+							if !visited[entry.ID] {
+								visited[entry.ID] = true
+								queue = append(queue, entry.ID)
+							}
+							continue
+						}
+						if shouldKeepFile(entry) {
+							keep = true
+							return false, nil
+						}
+					}
+					return true, nil
+				})
+				if err != nil {
+					return err
+				}
+				if keep {
+					return nil
+				}
 			}
 		}
 		if err := sess.checkSource(); err != nil {
@@ -561,7 +589,7 @@ func (d *Drive) CleanupStagingContainer(ctx context.Context, source domain.Libra
 		if err != nil {
 			return err
 		}
-		if !ok || currentMount.DownloadDirectory == nil || currentMount.OfflineDirectory().ID != staging.Directory.ID {
+		if !ok || currentMount.DownloadDirectory == nil || currentMount.Directory.ID != source.Directory.ID || currentMount.OfflineDirectory().ID != staging.Directory.ID {
 			return ErrSourceChanged
 		}
 		return deleter.Delete(ctx, token, info.ParentID, info.ID)

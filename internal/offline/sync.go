@@ -186,7 +186,17 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 	if record.Status == offlinedownload.StatusCancelled || record.Status == offlinedownload.StatusFailed {
 		return nil
 	}
-	if record.Recovery != nil && (record.Recovery.Action != "" || record.Recovery.Organized) {
+	if record.Recovery != nil && record.Recovery.Action != "" {
+		return nil
+	}
+	if record.Recovery != nil && record.Recovery.Organized {
+		if !record.Recovery.StagingCleaned && record.FileID != "" && record.DirectoryID == sess.Source().OfflineDirectory().ID {
+			if cleanupErr := service.drive.CleanupOrganizedTask(ctx, sess.Source(), record.FileID); cleanupErr != nil {
+				slog.WarnContext(ctx, "retry cleanup organized 115 staging folder", "account_id", record.AccountID, "file_id", record.FileID, "error", cleanupErr)
+			} else if err := service.markStagingCleaned(ctx, record.ID); err != nil {
+				slog.WarnContext(ctx, "mark organized 115 staging folder cleaned", "task_id", record.ID, "error", err)
+			}
+		}
 		return nil
 	}
 	// A saved remote completion is authoritative while its location is pending.
@@ -323,8 +333,10 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		}
 	}
 	if record.Recovery != nil && record.Recovery.Organized && remote.FileID != "" {
-		if cleanupErr := service.drive.CleanupStagingContainer(ctx, sess.Source(), remote.FileID); cleanupErr != nil {
+		if cleanupErr := service.drive.CleanupOrganizedTask(ctx, sess.Source(), remote.FileID); cleanupErr != nil {
 			slog.WarnContext(ctx, "cleanup organized 115 staging folder", "account_id", record.AccountID, "file_id", remote.FileID, "error", cleanupErr)
+		} else if err := service.markStagingCleaned(ctx, record.ID); err != nil {
+			slog.WarnContext(ctx, "mark organized 115 staging folder cleaned", "task_id", record.ID, "error", err)
 		}
 	}
 	return nil

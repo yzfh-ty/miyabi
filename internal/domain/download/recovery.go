@@ -39,6 +39,7 @@ type Recovery struct {
 	OrganizeTargetID  string             `json:"organize_target_id,omitempty"`
 	OrganizeFiles     []OrganizeFile     `json:"organize_files,omitempty"`
 	Organized         bool               `json:"organized,omitempty"`
+	StagingCleaned    bool               `json:"staging_cleaned,omitempty"`
 	OrganizeError     string             `json:"organize_error,omitempty"`
 	Preferences       magnet.Preferences `json:"preferences"`
 	Attempts          []Attempt          `json:"attempts"`
