@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -55,6 +54,7 @@ func actorSourceUpdateHandler(manager ActorManager) gin.HandlerFunc {
 func actorListHandler(manager ActorManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, ok := bindQuery[struct {
+			Query  string `form:"q"`
 			Page   int    `form:"page,default=1" binding:"min=1"`
 			Limit  int    `form:"limit,default=24" binding:"min=1,max=100"`
 			Follow string `form:"follow" binding:"omitempty,oneof=followed unfollowed"`
@@ -68,7 +68,7 @@ func actorListHandler(manager ActorManager) gin.HandlerFunc {
 			following = &value
 		}
 		result, err := manager.Catalog(c.Request.Context(), actors.CatalogFilter{
-			Query:     c.Query("q"),
+			Query:     query.Query,
 			Following: following,
 			Page:      query.Page,
 			Limit:     query.Limit,
@@ -95,10 +95,6 @@ func actorDetailHandler(manager ActorManager, library LibraryManager) gin.Handle
 		}
 		detail, err := manager.Detail(c.Request.Context(), uri.ID)
 		if err != nil {
-			if errors.Is(err, actors.ErrNotFound) {
-				c.Error(domain.E(domain.KindNotFound, "演员不存在", nil))
-				return
-			}
 			c.Error(err)
 			return
 		}
@@ -143,7 +139,7 @@ func actorAvatarHandler(manager ActorManager) gin.HandlerFunc {
 
 func writeActorImage(c *gin.Context, data []byte, err error) {
 	if err != nil {
-		if errors.Is(err, actors.ErrNotFound) {
+		if domain.IsKind(err, domain.KindNotFound) {
 			// Cache misses briefly: the avatar lookup itself is not cached, so a
 			// no-store 404 would make every pagination retry the upstream search.
 			c.Header("Cache-Control", "private, max-age=300")

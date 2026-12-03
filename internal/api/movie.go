@@ -89,21 +89,29 @@ func libraryTopRatedHandler(library LibraryManager) gin.HandlerFunc {
 func libraryBrowseHandler(library LibraryManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, ok := bindQuery[struct {
-			Page  int `form:"page,default=1" binding:"min=1"`
-			Limit int `form:"limit,default=20" binding:"min=1,max=100"`
+			Query        string   `form:"q"`
+			Sort         string   `form:"sort,default=recent"`
+			Source       string   `form:"source"`
+			ScrapeStatus string   `form:"status"`
+			HighRated    bool     `form:"high"`
+			ActorNames   []string `form:"actor"`
+			MakerNames   []string `form:"maker"`
+			SeriesNames  []string `form:"series"`
+			Page         int      `form:"page,default=1" binding:"min=1"`
+			Limit        int      `form:"limit,default=20" binding:"min=1,max=100"`
 		}](c)
 		if !ok {
 			return
 		}
 		filter := lib.BrowseFilter{
-			Query:        c.Query("q"),
-			Sort:         c.DefaultQuery("sort", "recent"),
-			Source:       c.Query("source"),
-			ScrapeStatus: c.Query("status"),
-			HighRated:    c.Query("high") == "true" || c.Query("high") == "1",
-			ActorNames:   c.QueryArray("actor"),
-			MakerNames:   c.QueryArray("maker"),
-			SeriesNames:  c.QueryArray("series"),
+			Query:        query.Query,
+			Sort:         query.Sort,
+			Source:       query.Source,
+			ScrapeStatus: query.ScrapeStatus,
+			HighRated:    query.HighRated,
+			ActorNames:   query.ActorNames,
+			MakerNames:   query.MakerNames,
+			SeriesNames:  query.SeriesNames,
 			Page:         query.Page,
 			Limit:        query.Limit,
 		}
@@ -131,13 +139,7 @@ func libraryMovieHandler(library LibraryManager, discover CatalogueManager) gin.
 		if err == nil {
 			// Recommendations come from the saved metadata and the local library,
 			// matching the discover detail without a catalogue request.
-			actors, related, recErr := discover.LocalRecommendations(c.Request.Context(), domain.MovieMetadata{Detail: detail.MovieDetail})
-			if recErr != nil {
-				c.Error(recErr)
-			} else {
-				detail.ActorMovies = actors
-				detail.RelatedMovies = related
-			}
+			discover.AttachRecommendations(c.Request.Context(), domain.MovieMetadata{Detail: detail.MovieDetail}, &detail.MovieDetail)
 		}
 		respond(c, detail, err)
 	}
@@ -210,11 +212,9 @@ func libraryMoviesHandler(library LibraryManager) gin.HandlerFunc {
 
 func libraryScanHandler(library LibraryManager, emby EmbyManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if emby != nil {
-			if err := emby.RetryPending(c.Request.Context()); err != nil {
-				c.Error(err)
-				return
-			}
+		if err := emby.RetryPending(c.Request.Context()); err != nil {
+			c.Error(err)
+			return
 		}
 		task, err := library.StartScan(c.Request.Context())
 		accepted(c, task, err)

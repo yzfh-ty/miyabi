@@ -1,6 +1,7 @@
 package api
 
 import (
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -52,27 +53,7 @@ func mpvLinkHandler(play PlayManager, relay STRMRelay, subtitles SubtitleManager
 			return
 		}
 		base := requestBase(c)
-		relayURL := ""
-		if !file.Local {
-			relayURL = withToken(base+"/api/strm/play/"+file.FileID, token)
-		}
-		var videoURL string
-		if file.Local {
-			// Local files are served from disk.
-			videoURL = withToken(base+"/api/play-local/"+file.FileID, token)
-		} else if file.Provider == "guangya" {
-			// Guangya VOD URLs are temporary direct mp4 links; give MPV the
-			// signed URL instead of adding a token-protected relay hop.
-			if direct, err := relay.StreamURL(c.Request.Context(), file.FileID, mpvUserAgent); err == nil && direct != "" {
-				videoURL = direct
-			} else {
-				videoURL = withToken(base+"/api/strm/play/"+file.FileID, token)
-			}
-		} else {
-			// 115 keeps the stable relay so its short-lived signed URL is
-			// resolved by the server at playback time.
-			videoURL = withToken(base+"/api/strm/play/"+file.FileID, token)
-		}
+		videoURL, relayURL := relay.MPVTargets(c.Request.Context(), file.FileID, file.Provider, file.Local, base, token, mpvUserAgent)
 		link := "miyabi-mpv://play?u=" + url.QueryEscape(videoURL)
 
 		tracks, err := subtitles.List(c.Request.Context(), query.MovieID)
@@ -109,7 +90,7 @@ func subtitleFileHandler(subtitles SubtitleManager, token string, gate AccessGat
 			return
 		}
 		c.Header("Content-Type", "text/plain; charset=utf-8")
-		c.Header("Content-Disposition", `inline; filename="`+text.Name+`"`)
+		c.Header("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": text.Name}))
 		c.Header("Cache-Control", "no-store")
 		c.String(http.StatusOK, text.Text)
 	}

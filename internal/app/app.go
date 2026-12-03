@@ -109,7 +109,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, fmt.Errorf("initialize drive service: %w", err)
 	}
 	cleanup = append(cleanup, driveSvc.Close)
-	sourceSvc := source.New(store.Client, driveSvc)
+	sourceSvc := source.New(store.Client, driveSvc, logger)
 
 	images, err := mediaimage.NewCache(cfg.DataDir)
 	if err != nil {
@@ -125,6 +125,9 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		Sources:       sourceSvc.LibrarySources,
 		LocalSources:  sourceSvc.LocalTargets,
 	})
+	// Saving sources queues an incremental scan from the source service, which
+	// is constructed first because the library reads its source list.
+	sourceSvc.SetSyncScheduler(libSvc)
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, err
@@ -184,6 +187,10 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, err
 	}
 	cleanup = append(cleanup, metadataSvc.Close)
+	// Discover details compose multi-source metadata with catalogue data and
+	// local recommendations; metadata is built after the catalogue because its
+	// JavDB provider consumes catalogue magnets.
+	catalogueSvc.SetMetadataResolver(metadataSvc)
 
 	offlineSvc := offline.New(store.Client, catalogueSvc, driveSvc, taskSvc, libSvc, metadataSvc, offlineSubmitTimeout, sourceSvc.LibrarySources)
 	gfriendsClient := gfriends.New(cfg.DataDir, &http.Client{

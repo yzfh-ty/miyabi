@@ -207,10 +207,7 @@ func TestOfflineStartedSubmissionKeepsOriginalSourceAfterCancellation(t *testing
 	for _, action := range []string{"disconnect", "directory"} {
 		t.Run(action, func(t *testing.T) {
 			service, client := offlineAddFixture(t)
-			source, _, err := service.drive.Mount(t.Context(), "100")
-			if err != nil {
-				t.Fatal(err)
-			}
+			source := firstMountedSource(t, service.drive)
 			started := make(chan context.Context, 1)
 			hold, release := panTestGate(t)
 			client.addOffline = func(ctx context.Context, _, _, directory string) (string, error) {
@@ -390,7 +387,7 @@ func TestOfflineDuplicateHistoryPreservesRedownloadBehavior(t *testing.T) {
 func TestOfflinePlayableProcessingStillDeduplicatesUntilWorkflowFinishes(t *testing.T) {
 	service, client := offlineAddFixture(t)
 	ctx := t.Context()
-	source := *service.drive.Source()
+	source := firstMountedSource(t, service.drive)
 	sess, err := service.drive.OpenSource(ctx, source)
 	if err != nil {
 		t.Fatal(err)

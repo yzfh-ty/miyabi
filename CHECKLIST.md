@@ -761,29 +761,62 @@
 
 #### 过度设计与冗余
 
-- [ ] **BE-L-37｜低｜冗余串行化** 扫描池大小已经是 1，Scan 内部还多了一把全局锁
+- [x] **BE-L-37｜低｜冗余串行化** 扫描池大小已经是 1，Scan 内部还多了一把全局锁
   - 位置：`internal/library/library.go:285-305`、`internal/app/task_workers.go:12-16`
   - 建议：二者保留其一。
+  - 已处理（2026-12-02）：
+    - 保留 KindScan 单 worker 池作为唯一串行化点：生产的 `Scan` 只通过 `tasks.KindScan` handler 调用（`internal/app/app.go:240`），由池大小为 1 的 worker 串行执行，内部 `scanLock` 属于重复保护。
+    - `library.Service` 删除 `scanLock syncx.ContextLock` 字段与 `Scan` 内的 Lock/Unlock，并删除不再使用的 `syncx` import；`Scan` 注释明确“由单 worker KindScan 池串行化，禁止并发调用”。
+    - `internal/app/task_workers.go` 注释补充该池大小为 1 同时承担扫描串行化职责，避免后续误调大小。
+    - `internal/library/local_test.go` 删除仅用于验证锁等待可取消的场景（锁已不存在），并清理不再使用的 `context`/`errors` import。
+  - 测试：`go test ./internal/library/... ./internal/app/... -count=1` 与全量 `go test ./internal/... -count=1` 通过；`go vet`、`gofmt`、`git diff --check` 通过。
+  - 遗留风险：串行化现在完全依赖装配层（KindScan 池大小 1）；若未来把该池调大或在池外并发调用 `library.Scan`，扫描会并行并破坏“同一时间只写库/导出”的既有假设（已由 `Scan` 注释标明）。
 
-- [ ] **BE-L-38｜低｜仅测试使用** 三个导出函数只有测试调用（已 grep 确认）
+- [x] **BE-L-38｜低｜仅测试使用** 三个导出函数只有测试调用（已 grep 确认）
   - 位置：`internal/library/scan/persist.go:18-24`（ProcessScanPage）、`internal/library/scan/reconcile.go:28-31`（ReconcileScan）、`internal/drive/drive.go:204-210`（Drive.Source，内部用 `context.Background()`）
   - 建议：前两个移到 `_test.go` 或 testutil；Drive.Source 直接删除。
+  - 已处理（2026-12-02）：
+    - 删除 `Drive.Source`：其唯一用途是测试，且内部使用 `context.Background()`，会绕过调用方取消。在 `internal/library/fixture_test.go` 与 `internal/offline/fixture_test.go` 各新增 `firstMountedSource(t, *drive.Drive)`，通过 `Mounts(t.Context())` 取第一个挂载源；两个包的 17 处测试调用全部替换，语义与原 `mounts[0]` 一致。
+    - `ProcessScanPage` 与 `ReconcileScan` 保留：调用方位于 `internal/library`、`internal/offline` 的测试包，不在 `scan` 包内；Go 的 `_test.go` 符号对跨包测试不可见。若迁到独立 testutil 包，必须导出 `scanRun`/`Scanner` 内部字段，或复制事务逻辑，属于过度改造（A7/D4）。两者仍只是 6 行事务包装，作为跨包测试 seam 保留。
+  - 测试：`go test ./internal/drive/... ./internal/library/... ./internal/offline/... -count=1` 与全量 `go test ./internal/... -count=1` 通过；`go vet`、`gofmt`、`git diff --check` 通过。
+  - 遗留风险：`scan` 包仍有两个仅测试使用的导出阶段 helper；若未来要彻底移除，需要把 `internal/library`/`internal/offline` 的相关集成测试改为通过 `Scanner.Run` 驱动或引入专门的测试支撑包。`Drive.Source` 无生产调用，删除无行为影响。
 
-- [ ] **BE-L-39｜低｜重复实现** `Movies()` 与 `BrowseMovies` 大体重复
+- [x] **BE-L-39｜低｜重复实现** `Movies()` 与 `BrowseMovies` 大体重复
   - 位置：`internal/library/library.go:530-574`、`:785+`；调用方 `internal/api/movie.go:206`
   - 建议：让 `Movies` 以默认参数调用 `BrowseMovies`。
+  - 已处理（2026-12-02）：
+    - `Movies` 改为 `s.BrowseMovies(ctx, BrowseFilter{Page: page, Limit: limit})`，删除重复的挂载解析、计数、查询、标记与分页逻辑，同时移除不再使用的 `entgo.io/ent/dialect/sql` import。
+    - 行为对齐 `BrowseMovies`：页码 <1 归 1，超过末页夹到末页，`limit` 夹在 1-100。`/api/library/movies` 的请求绑定本来就限制 `page>=1`、`1<=limit<=100`，正常请求无变化；只有越界 `page` 从“返回空列表、Page 保持请求值”变为“返回末页、Page 为末页”。
+    - 总数从 `COUNT(DISTINCT file.movie_id)` 改为与 browse 相同的 `Movie.HasFilesWith(scope)` 计数；两种写法统计的都是“在挂载源内有文件的影片”，结果一致。
+  - 测试：更新 `TestLibraryPagesContainTwentyDistinctMoviesAndTheRemainder`（越界页改为断言夹到末页）、`TestLibraryListingReusesTheRecentTotalCount`（两次列表的 File 查询 3→2，计数改走 Movie 查询）与 `TestLibraryPageLoadsCardMetadataWithScopedCounts`（Movie 查询 1→2、File 查询 2→1）；`go test ./internal/library/... ./internal/api/... ./internal/app/... -count=1` 与全量 `go test ./internal/... -count=1` 通过；`go vet`、`gofmt`、`git diff --check` 通过。
+  - 遗留风险：`/api/library/movies?page=越界` 现在返回末页内容而非空列表；若有调用方依赖原“越界为空”语义需要适配。计数查询从 file 表改为 movie 表，执行计划不同，但 `/api/library/browse` 已在用同一查询。
 
-- [ ] **BE-L-40｜低｜手写实现** 分批时手写 min，同文件其他地方已经在用内置 `min`
-  - 位置：`internal/library/scan/enqueue.go`（分批循环）
-  - 建议：改为 `end := min(start+batch, len(x))`。
+ - [x] **BE-L-40｜低｜手写实现** 分批时手写 min，同文件其他地方已经在用内置 `min`
+   - 位置：`internal/library/scan/enqueue.go`（分批循环）
+   - 建议：改为 `end := min(start+batch, len(x))`。
+   - 已处理（2026-12-02）：
+     - `PlanScrapes` 与 `CreateScrapeTasks` 两处分批循环均改为 `end := min(start+scrapeEnqueueBatchSize, len(keys/jobs))`，删除后面的 `if end > len(...)` 夹取；与同包 `walker.go`、`identity.go`、`persist.go`、`reconcile.go` 的写法一致（`go.mod` 为 go 1.27，内置 `min` 可用）。
+     - 纯等价改写，批次边界与切片的 `[start:end]` 范围不变，无行为差异。
+   - 测试：`gofmt -l` 无输出、`go vet ./internal/library/scan/...` 通过、`go test ./internal/library/scan/... -count=1` 通过。
+   - 遗留风险：无。
 
-- [ ] **BE-L-41｜低｜锁粒度 / 增长** 改写 playlist 时持有服务级全局锁；session.resources 只增不减
+- [x] **BE-L-41｜低｜锁粒度 / 增长** 改写 playlist 时持有服务级全局锁；session.resources 只增不减
   - 位置：`internal/playback/proxy.go:165-172`、`internal/app/app.go:114`
   - 建议：锁改为 session 级；resources 按 URL 去重或替换。
+  - 已处理（2026-12-02）：
+    - `playSession` 新增 per-session `mu`，保护 `resources`/`byURL`；`register` 自身加锁。`Service.resource` 只在 `Service.mu` 下查会话 map，释放后再在 session 锁下按索引取资源，两把锁不嵌套。
+    - `Stream` 改写 playlist 时不再持有 `Service.mu`（`internal/playback/proxy.go`）：大 playlist 的解析与 URL 注册只阻塞同一会话的请求，其他会话的创建、查询、释放不受影响；保留 best-effort 的 `session.ctx.Err()` 检查。
+    - `resources` 按 URL 去重（`byURL`）在审计基线上已存在，本次未改；仍只增不减，但会话 8 小时 TTL 后整体释放，live HLS 滚动窗口内新增条目量级可控。替换/淘汰会让已签发的流链接失效，需要额外的失效语义，未做。
+  - 测试：新增 `TestRegisterDeduplicatesConcurrentPlaylistRewrites`（8 个 goroutine 并发改写同一 playlist，断言 URL 去重后 `resources`/`byURL` 各 2 条；缺锁时会重复 append 或并发 map 写崩溃）；`gofmt -l` 无输出、`go vet ./internal/playback/` 通过、`go test ./internal/playback/... -count=1` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`-race` 因本机 CGO 关闭未执行；Release 与正在改写 playlist 的请求之间仍有 best-effort 窗口（返回的 playlist 链接可能随会话结束而 404，旧实现同样存在）；单个 8 小时会话内 `resources` 仍会随 live HLS 的新 segment URL 增长，未加淘汰。
 
-- [ ] **BE-L-42｜低｜无意义接口** 光鸭客户端的 `Close` 是空实现
+- [x] **BE-L-42｜低｜无意义接口** 光鸭客户端的 `Close` 是空实现
   - 位置：`internal/guangya/client.go`（Close）
   - 建议：在其中调用 `CloseIdleConnections()`，或者不实现这个接口。
+  - 已处理（2026-12-02）：`Close` 改为对 API 与 media 两个 `http.Client` 调用 `CloseIdleConnections()`，与 `pan.Client.Close` 一致；保留 `drive.Client` 的接口方法，不做接口拆分。
+  - 说明：API 客户端使用 `netx.ThrottleTransport`，它没有实现 `CloseIdleConnections`，所以 `c.http.CloseIdleConnections()` 目前是 no-op；media 客户端持有独立的 `*http.Transport` 克隆，会真正关闭空闲连接。未给 `ThrottleTransport` 转发 `CloseIdleConnections`：其 Base 是共享的 `http.DefaultTransport`，关闭会影响进程内其他默认客户端。
+  - 测试：新增 `TestCloseClosesIdleMediaConnections`（httptest 服务端 `ConnState` 观察到 media 空闲连接被关闭；空实现时 2s 超时失败），`-count=10` 稳定；`gofmt -l` 无输出、`go vet ./internal/guangya/` 通过、`go test ./internal/guangya/... -count=1` 通过。
+  - 遗留风险：API 客户端的空闲连接仍由共享的 `http.DefaultTransport` 管理，`Close` 对其无效；若要真正释放，需要给每个光鸭客户端使用独立的 `http.DefaultTransport` 克隆，属于额外的行为变更，未做。
 
 ---
 
@@ -791,32 +824,49 @@
 
 #### 安全与健壮性
 
-- [ ] **BE-I-01｜中｜安全** JWT 密钥和 STRM token 只由访问密码派生
+- [x] **BE-I-01｜中｜安全** JWT 密钥和 STRM token 只由访问密码派生
   - 位置：`internal/config/config.go:215-225`、`internal/api/access_gate.go:15`、`:28-36`、`internal/export/media.go:79`、`:86`
   - 问题：两者都是 `HMAC(公开常量盐, 密码)`。STRM token 以明文写入 .strm 文件，能读到 Emby 目录或某个 cookie 的人可以离线暴力破解访问密码。不改密码就无法吊销。
   - 建议：首次启动生成 32 字节随机 secret，存入 settings 表或数据目录，JWT 和 STRM token 都由它派生。
+  - 结论（2026-12-02）：按现状接受，不修改。评估认为当前部署形态下风险可接受；原问题与建议保留，若威胁模型变化（.strm 文件或 Emby 目录可能外泄、需要独立吊销 token）再按原建议引入随机 secret。
 
-- [ ] **BE-I-02｜中｜DoS** 没有请求体大小限制
+- [x] **BE-I-02｜中｜DoS** 没有请求体大小限制
   - 位置：`internal/api/router.go:58-64`、`internal/api/helpers.go:12-18`、`internal/app/app.go:266-271`
   - 问题：未鉴权的 `POST /api/auth/login` 直接 `ShouldBindJSON`；`http.Server` 只设置了 `ReadHeaderTimeout`。
   - 依据：全仓库搜不到 `MaxBytesReader` ✔已复核
   - 建议：加全局中间件 `c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)`。媒体流都是 GET/HEAD，不受影响。
+  - 已处理（2026-12-02）：`NewRouter` 全局注册 `requestBodyLimitMiddleware(maxRequestBodySize)`，用 `http.MaxBytesReader` 把请求体限制为 1 MiB，覆盖所有路由（含未鉴权的 `/api/auth/login`）。
+  - 说明：超限请求在 JSON 绑定时返回 400，内存占用在读取阶段即被限制；`internal/api` 没有 multipart/文件上传路由，所有绑定体都是元数据类 JSON，1 MiB 足够。媒体与字幕流都是 GET/HEAD，不受影响。
+  - 测试：新增 `TestLoginRejectsOversizedRequestBody`（`/api/auth/login` 发送超过 1 MiB 的 JSON，断言返回 400），`-count=10` 稳定；`gofmt -l` 无输出、`go vet ./internal/api/` 通过、`go test ./internal/api/... -count=1` 通过。
+  - 遗留风险：上限固定为常量，未做成配置；请求体读取仍没有时间限制（慢速发送请求体的 slowloris 不在本项范围）；未来若新增 multipart 上传，需要单独放宽或绕过该中间件。
 
-- [ ] **BE-I-03｜中｜可观测性** 入口不打印错误
+- [x] **BE-I-03｜中｜可观测性** 入口不打印错误
   - 位置：`cmd/cmd.go:22-24`、`:27-34`、`:48-56`
   - 问题：usage 提示、`MIYABI_LOG_LEVEL` 或 `MIYABI_TRUSTED_PROXIES` 非法、单实例获取失败、日志打开失败等情况，都会静默 `exit 1`。
   - 依据：`if run(ctx, os.Args[1:]) != nil { os.Exit(1) }` ✔已复核
   - 建议：`if err := run(...); err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }`
+  - 已处理（2026-12-02）：`main` 改为 `if err := run(...); err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }`；日志初始化前的 usage、配置校验、单实例获取、日志打开等失败都会输出到 stderr。
+  - 说明：日志初始化后的错误原本已由 `run` 的 defer 写入结构化日志（stdout + 文件），现在同时以纯文本打印到 stderr，两条输出流目的地不同。
+  - 测试：新增 `TestMainPrintsRunError`（重新执行测试二进制触发 `main`，传入不支持的测试参数，断言退出码 1 且 stderr 含 usage 提示），`-count=5` 稳定；`gofmt -l` 无输出、`go vet ./cmd/` 通过、`go test ./cmd/... -count=1` 通过。
+  - 遗留风险：早期错误只写 stderr、不进日志文件（此时日志文件尚未打开，符合预期）；若数据目录不可写导致 `logging.Open` 失败，该错误同样只在 stderr 可见。
 
-- [ ] **BE-I-04｜低｜安全** SSRF 校验与代理判断不在同一次读取
+- [x] **BE-I-04｜低｜安全** SSRF 校验与代理判断不在同一次读取
   - 位置：`internal/netx/ssrf.go:153-155`
   - 问题：Dial 阶段用 `proxyManager.Resolve() != nil` 判断，与 `transport.Proxy` 不是同一次读取；代理恰好在两者之间切换时，直连请求会绕过校验。只有管理员能改代理，窗口很小。
   - 建议：在 Proxy 回调中通过 ctx 标记"本请求走代理"，Dial 读这个标记。
+  - 已处理（2026-12-02）：新增 `netx.SafeTransport`（内嵌 `*http.Transport`），`RoundTrip` 每请求只 `Resolve()` 一次，把结果作为 `proxyDecision` 写入请求 ctx；Proxy 回调与 `DialContext` 都只读这一份快照。代理回调仍对目标做 `ValidateSafeURL`；`DialContext` 仅在快照为"代理"时跳过代理地址校验。
+  - 说明：没有照建议直接在 `transport.Proxy` 里写 ctx——Go 的 `transportRequest.ctx` 在调用 Proxy 之前就已派生，Proxy 内修改请求 ctx 传不到 Dial，因此快照放在外层 `RoundTrip`。`NewSafeTransport` 返回 `*SafeTransport`；无快照（直接使用内嵌 transport）一律按直连校验，两个回调结论一致；`NewSafeTransport(nil)` 仍保持 `Proxy == nil`。
+  - 测试：新增 `TestSafeTransportValidatesDirectDialWithoutProxySnapshot`（manager 启用代理但 ctx 无快照时，直连回环地址仍被拒）、`TestSafeTransportDialsProxyWhenSnapshotIsProxied`（快照为代理时允许拨代理地址）、`TestSafeTransportProxyUsesRequestSnapshot`（Proxy 回调优先取快照，无快照视为直连），`-count=10` 稳定；`gofmt -l` 无输出、`go vet ./internal/netx/ ./internal/actors/` 通过、`go test ./internal/netx/... ./internal/actors/... -count=1` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`SafeTransport` 是自定义 `RoundTripper`，`http.Client` 不会走 `knownRoundTripperImpl` 的 Timeout 快路径，带超时请求会多用 legacy 计时 goroutine（功能无影响）；`resp.Request` 指向 `WithContext` 副本；零值 `SafeTransport{}` 不可用。直接使用内嵌 `*http.Transport` 会忽略代理并按直连校验，代理场景必须经 `SafeTransport` / `NewSafeDownloadClient`。
 
-- [ ] **BE-I-05｜低｜安全** 手写的私网段表有遗漏
+- [x] **BE-I-05｜低｜安全** 手写的私网段表有遗漏
   - 位置：`internal/netx/ssrf.go:24-58`
   - 问题：没有覆盖组播 224.0.0.0/4 和 NAT64 64:ff9b::/96。
   - 建议：改用 `netip.Addr` 加 `IsMulticast()`，再配一个 `[]netip.Prefix` 表。
+  - 已处理（2026-12-02）：`IsPrivateOrLoopbackIP` 增加 `ip.IsMulticast()`（覆盖 IPv4 224.0.0.0/4 与 IPv6 ff00::/8）；用 `netip.AddrFromSlice().Unmap()` 检查 NAT64 前缀表 `64:ff9b::/96` 与 RFC 8215 本地前缀 `64:ff9b:1::/48`。
+  - 说明：未按建议把整个函数重写为 `[]netip.Prefix` 表——现有 `net.IP` 分类（IsPrivate/IsLinkLocal/IsUnspecified）与 v4 特判已覆盖其余范围，整体重写会扩大行为变化面（A7/D4）；只补缺失的两类。
+  - 测试：`TestIsPrivateOrLoopbackIP` 增加 224.0.0.1、239.255.255.250、ff05::1:3、64:ff9b::10.0.0.1、64:ff9b::808:808、64:ff9b:1::1 与公共 IPv6 2606:4700:4700::1111 用例；`go test ./internal/netx/ -run TestIsPrivateOrLoopbackIP -count=10` 稳定。
+  - 遗留风险：NAT64 前缀整体阻断（包括嵌入公网 IPv4 的地址），DNS64/NAT64 纯 IPv6 网络下公网下载会被拒，属安全取舍；网络自定义 NAT64 前缀无法穷举；`ff02::1` 原本已被 `IsLinkLocalMulticast` 覆盖。
 
 - [ ] **BE-I-06｜低｜安全** 无条件信任 `X-Forwarded-Proto`
   - 位置：`internal/api/auth.go:229`、`internal/api/mpv_link.go:91`
@@ -824,59 +874,111 @@
 
 #### gin 用法与 handler
 
-- [ ] **BE-I-07｜中｜分层** 发现页和影片详情的业务逻辑写在 handler 里
+- [x] **BE-I-07｜中｜分层** 发现页和影片详情的业务逻辑写在 handler 里
   - 位置：`internal/api/discover.go:347-385`、`internal/api/movie.go:122-144`
   - 问题：番号规范化、metadata 与 catalogue 二选一、合并推荐都在 handler 中，推荐的获取方式写了两遍。
   - 建议：下沉到 catalogue 服务，例如 `DetailWithRecommendations(ctx, id, code)`。
+  - 已处理（2026-12-02）：新增 `catalogue.Service.DetailWithRecommendations(ctx, id, code)`，把番号规范化（显式 code 优先、回退路径 id）、有效番号走 `ResolveExcept(..., "javdb")`、无效番号回退 `MovieDetail`、`ProjectMetadataDetail` 投影与本地推荐合并全部下沉；发现详情 handler 只剩绑定与 `respond`。
+  - 说明：catalogue 在 app 装配中先于 metadata 构造（metadata 的 JavDB provider 依赖 catalogue），因此用 `SetMetadataResolver` 在 `app.New` 中一次性注入，约定仅启动期调用；catalogue 只新增 `MetadataResolver` 接口，不引入 import 环。
+  - 库详情路径：新增 `catalogue.AttachRecommendations(ctx, meta, *domain.MovieDetail)`，handler 只保留 `library.Movie` 调用与该附加调用；推荐查询失败由 catalogue 记 warn 并保持原列表，响应仍是 200，与旧 `c.Error` 行为等价。`api.MetadataManager` 删除不再使用的 `ResolveExcept`。
+  - 测试：新增 `TestDetailWithRecommendationsUsesMetadataAndLocalRecommendations`（resolver 入参、JavDB 排除、投影与推荐）、`TestDetailWithRecommendationsPropagatesResolverErrors`、`TestDetailWithRecommendationsKeepsDetailWhenRecommendationsFail`（推荐失败 best-effort）、`TestDetailWithRecommendationsFallsBackToCatalogueForInvalidCodes`，`-count=10` 稳定；新增 API 接线测试 `TestDiscoverMovieHandlerPassesPathAndQueryCode`（防 id/code 参数顺序写反）；golden `discover_movie` 通过；`gofmt -l` 无输出、`go vet ./internal/catalogue/ ./internal/api/ ./internal/app/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`SetMetadataResolver` 无并发保护，依赖启动期一次性调用；app 装配本身没有单独测试，误删该行会让有效番号详情返回 500；`AttachRecommendations` 的 meta 与 detail 由调用方保证来自同一影片；推荐失败不再进入请求日志的 error 标记，改为 `slog.WarnContext`。
 
-- [ ] **BE-I-08｜中｜分层** 图片缩略图缓存的读、缩放、写都在 handler 中同步执行
+- [x] **BE-I-08｜中｜分层** 图片缩略图缓存的读、缩放、写都在 handler 中同步执行
   - 位置：`internal/api/discover.go:428-458`
   - 问题：写入错误被 `_ =` 吞掉。
   - 建议：移到 `mediaimage.Cache.Thumbnail(ctx, url, w, fetch)`。
+  - 已处理（2026-12-02）：新增 `image.Cache.Thumbnail(ctx, source, width, fetch)` 与 `image.FetchMedia`，统一处理缓存读取、抓取、缩放与写入；`imageHandler` 只剩参数绑定与响应。
+  - 说明：缓存写入失败由静默吞错改为 `slog.WarnContext`，仍返回已缩放的字节（缓存是加速层，写入失败不应让图片请求失败）；width<=0 直接抓取原图、不写缓存；命中/未命中/窄图/无法解码的响应头与 Content-Type 与旧实现一致。
+  - 测试：新增 `TestCacheThumbnailCachesResizedImages`（首次抓取并写缓存、二次命中不再抓取）、`TestCacheThumbnailKeepsNarrowImagesUncached`（窄图保留原图且不写缓存）、`TestCacheThumbnailWithoutWidthFetchesOriginal`（width=0 不缓存、抓取错误透传）、`TestCacheThumbnailServesResizedImageWhenCacheWriteFails`（写缓存失败仍返回缩放结果），`-count=10` 稳定；既有 `TestImageHandlerCachesThumbnails` 继续覆盖 handler 端到端；`gofmt -l` 无输出、`go vet ./internal/image/ ./internal/api/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：同一 URL 的并发未命中仍各自抓取与缩放（`Cache.Write` 只按目标文件合并写，旧实现同样如此）；持续写失败时每次未命中都会告警一次；缓存键版本仍为 `thumbnail:v1`。
 
-- [ ] **BE-I-09｜中｜分层** 来源设置 handler 自己做 List、Replace、diff 和触发同步
+- [x] **BE-I-09｜中｜分层** 来源设置 handler 自己做 List、Replace、diff 和触发同步
   - 位置：`internal/api/source.go:522-557`
   - 问题：List 和 Replace 不在同一事务；日志用全局 slog，没用注入的 logger。
   - 建议：让 `source.Service.Replace` 返回 changed 标志，由服务层触发同步。
+  - 已处理（2026-12-02）：`source.Service.Replace` 改为返回 `([]Source, changed bool, error)`；before 列表读取、`scanTargetsChanged` 比较与整表 delete/create 在同一 `ent.WithTx` 事务内完成（SQLite `_txlock=immediate` 下 BEGIN 即持写锁，消除旧 List/Replace 之间的竞态）；commit 后 changed 时由服务层触发 `StartIncrementalSync`。
+  - 说明：`source.New` 注入 `*slog.Logger`（nil 回退 `slog.Default`），同步入队失败的 warn 从 handler 移入服务层；`SyncScheduler` 通过 `SetSyncScheduler` 在 app 启动期注入（source 先于 library 构造）。`sourceUpdateHandler` 现在只绑定 JSON 并响应，router 不再传入 Library，`internal/api/source.go` 不再使用 `slog`/`maps`。
+  - 行为变化：before 列表读取失败现在会中止保存并返回错误，而不是继续覆盖保存并强制同步；这是"同一事务内计算 diff"的必然结果（SQLite 单写锁下读失败通常意味着库不可用）。
+  - 测试：`TestReplaceReportsAndQueuesScanTargetChanges` 覆盖首次保存、仅改名、禁用、修改路径、新增来源、纯重排（不同步）与校验失败（不同步）；`TestReplaceKeepsSavedSourcesWhenSyncEnqueueFails` 验证入队失败只记日志、保存与 changed 不受影响；API 冒烟测试断言响应来自 Replace 返回值且请求体已透传；`gofmt -l` 无输出、`go vet ./internal/source/ ./internal/api/ ./internal/app/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`SetSyncScheduler` 无并发保护，未注入时会静默跳过同步（约定启动期注入，app 已注入）；before 读取失败即无法保存，历史上损坏的 config 行不能再靠整表覆盖修复；未单独模拟事务内写失败回滚。
 
-- [ ] **BE-I-10｜低｜分层** .strm 读取解析、光鸭特判、URL 拼接写在 handler 中
+- [x] **BE-I-10｜低｜分层** .strm 读取解析、光鸭特判、URL 拼接写在 handler 中
   - 位置：`internal/api/playback.go:635-649`、`internal/api/mpv_link.go:110-162`
   - 建议：下沉到 playback 或 strm 服务。
+  - 已处理（2026-12-02）：`.strm` 读取、首个非空行提取与 http/https 校验下沉为 `playback.Service.LocalStream(ctx, fileID) (path, target, err)`；handler 只负责 302 或打开 `path` 交给 `http.ServeContent`。
+  - mpv 链接：新增 `strm.Relay.MPVTargets(ctx, fileID, provider, local, base, token, userAgent)`，统一选择本地 `/api/play-local`、光鸭直链（失败或空值回退中继）与 115 中继 URL，并完成 token 拼接；handler 只拼 `miyabi-mpv://` 深链与字幕 URL。
+  - 说明：`requestBase` 仍留在 API（依赖请求头）；字幕 URL 继续使用 API 的 `withToken`；`PlayManager` 以 `LocalStream` 替换 `LocateLocalFile`，`STRMRelay` 增加 `MPVTargets`，测试桩同步；`firstNonBlankLine` 复用 playback 既有实现，未新增副本。
+  - 测试：新增 `TestLocalStreamResolvesSTRMWrapper`（有效、大写 `.STRM`、纯空白、非法 scheme 与普通文件透传）、`TestMPVTargets`（本地/115/光鸭直链/空直链回退/缺失文件回退/token 转义）、`TestPlayLocalRedirectsSTRMTarget`（302 分支），`-count=10` 稳定；`gofmt -l` 无输出、`go vet ./internal/playback/ ./internal/strm/ ./internal/api/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：strm 服务现在硬编码 `/api/play-local`、`/api/strm/play` 两个路由前缀，路由改名需跨包同步；`strm.tokenURL` 与 API 的 `withToken` 是同一实现的副本；光鸭直链仍是 `StreamURL` 解析出的临时 URL，过期后外部播放器需重新获取链接。
 
-- [ ] **BE-I-11｜低｜重复** `actors.ErrNotFound` 转 `KindNotFound` 的逻辑写了 3 处
+- [x] **BE-I-11｜低｜重复** `actors.ErrNotFound` 转 `KindNotFound` 的逻辑写了 3 处
   - 位置：`internal/api/actors.go:98-100`、`:146-152`、`internal/app/followed_actor.go:22-23`
   - 建议：在 actors 包中直接定义为 `domain.E(domain.KindNotFound, "演员不存在", nil)`。
+  - 已处理（2026-12-02）：`actors.ErrNotFound` 改为 `domain.E(domain.KindNotFound, "演员不存在", nil)`，直接携带 404 分类与用户文案；`actorDetailHandler` 删除转换分支、直接 `c.Error(err)`，`followedActor` 直接返回错误。
+  - 说明：`writeActorImage` 的缓存 404 特判改用 `domain.IsKind(err, domain.KindNotFound)`；`ErrNotFound.Error()` 从 `"actor not found"` 变为 `"演员不存在"`，内部仅用 `errors.Is` 匹配，不受影响。
+  - 测试：新增 `TestErrNotFoundIsDomainNotFound`（kind 与公开文案），既有 avatar 404 缓存头测试与 actors 集成测试通过；`gofmt -l` 无输出、`go vet ./internal/actors/ ./internal/api/ ./internal/app/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`writeActorImage` 的判定从精确 sentinel 放宽到 kind 级，今后取图路径返回的其它 NotFound 也会得到 `private, max-age=300` 的空 404。
 
-- [ ] **BE-I-12｜低｜参数绑定** bindQuery 与手工解析混用
+- [x] **BE-I-12｜低｜参数绑定** bindQuery 与手工解析混用
   - 位置：`internal/api/movie.go:91-109`（`high` 手写 `"true"||"1"`）、`internal/api/actors.go:71`、`internal/api/data.go:31-36`（ETag 拼接的是未经限制的 limit）、`internal/api/offline.go:22`
   - 建议：统一放进 bindQuery 结构体，使用 `binding:"omitempty,min=1,max=2000"`。
+  - 已处理（2026-12-02）：四处手工解析统一进 `bindQuery` 结构体：
+    - `libraryBrowseHandler` 绑定 `q/sort/source/status/high/actor/maker/series`，默认 `sort=recent`、`page=1`、`limit=20`；`high` 用 bool 绑定（`true`/`1`），数组参数直接绑定 `[]string`。
+    - 演员列表绑定 `q`；日志 `limit` 绑定为 `default=500,min=1,max=2000`，ETag 改用受限后的值；离线活动绑定 `code/account_id`。
+  - 行为变化：日志 `limit` 非法、0 或超过 2000 现在返回 400（此前非法值回退 500、上限不受限）；`high` 传非法布尔值现在返回 400（此前静默为 false）。前端只发送合法值与重复数组参数，不受影响。
+  - 测试：新增 `TestLibraryBrowseBindsFilters`（全部查询参数与数组绑定）、`TestLibraryBrowseAppliesDefaults`、`TestDataLogsHandlerBoundsLimit`（默认/2000/2001/0/非数字），`-count=10` 稳定；`gofmt -l` 无输出、`go vet ./internal/api/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`sort`/`status` 仍是无校验的自由字符串（与旧行为一致）；`high` 从"仅 true/1 为真"收紧为 `strconv.ParseBool` 语义（同时接受 `t`/`TRUE` 等），若外部脚本依赖旧的宽松行为需注意。
 
-- [ ] **BE-I-13｜低｜响应一致性** 错误和空响应的格式不统一
+- [x] **BE-I-13｜低｜响应一致性** 错误和空响应的格式不统一
   - 位置：`internal/api/auth.go:89-94`、`:104-108`、`internal/api/error.go:140`、`internal/api/helpers.go:62-68`
   - 问题：
     - 只有鉴权中间件返回 `code: "UNAUTHORIZED"`；
     - recovery 返回英文的 "internal server error"；
     - `respond(c, nil, err)` 成功时返回 200 和 `null`，而删除字幕返回 `{"deleted":true}`。
   - 建议：统一走 `c.Error` 加 errorMiddleware；无内容的成功响应统一为 `204`。
+  - 已处理（2026-12-02）：
+    - 鉴权错误统一走 `c.Error` + `c.Abort`，新增 `unauthorizedError`（`DomainKind=KindUnauthorized`、`Code()="UNAUTHORIZED"`），`errorMiddleware` 支持 `codedError` 接口写入 `code`；前端 401 + `UNAUTHORIZED` 的登录跳转行为不变。
+    - recovery panic 响应改为 `{"error":"内部服务错误"}`，与 errorMiddleware 的 KindUnexpected 文案一致。
+    - `respondWithStatus` 在成功且 value 为 nil 时返回 204（显式 `WriteHeaderNow`）；字幕删除、播放会话释放由 `{"deleted":true}` / `{"released":true}` 改为 204。历史清空返回 `{"removed":n}`、缓存清理返回 `DataInfo`，属有内容响应，保持 200。
+    - 前端 `request<T>` 对 204 返回 `undefined`，相关 `apiDelete`/`apiPost` 类型改为 `void`。
+  - 测试：新增 `TestContentlessMutationsReturnNoContent`（播放释放/字幕删除 204）、`TestRecoveryUsesStandardErrorBody`、helpers 的 nil→204 用例；`discover_viewed` 成功改为断言 204；前端新增 204 分支测试、viewed mock 改为真实 204；`npm run typecheck`、`npm run lint`、`npm test`（195 个测试）与全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：204 无 body 改变了几处 API 契约，外部调用方若读取 `{"deleted":true}` / `{"released":true}` 需适配；`abortAccessUnauthorized` 依赖 errorMiddleware（NewRouter 固定安装）；`respond(c, nil, nil)` 统一 204 后无法再显式返回 200 `null`；`respondWithStatus` 的 nil 分支忽略传入的 2xx 状态。
 
-- [ ] **BE-I-14｜低｜过度防御** 三处判空永远为真
+- [x] **BE-I-14｜低｜过度防御** 三处判空永远为真
   - 位置：`internal/api/movie.go:213`、`internal/api/router.go:48-50`、`:109`
   - 问题：`emby`、`Logger`、`Logs` 在 `app/app.go:241`、`:255`、`:257` 一定会注入。
   - 建议：删除这些判空。
+  - 已处理（2026-12-02）：删除 `libraryScanHandler` 的 `emby != nil` 判空、`NewRouter` 的 `Logger == nil` 回退与 `Logs != nil` 路由条件；`/api/settings/logs` 现在固定注册。
+  - 说明：生产装配 `app.New` 始终注入三者；测试中仅 3 处 `NewRouter` 未传 Logger（`auth_test`、`discover_detail_test`、`removed_routes_test`），已补齐 discard logger。`Dependencies.Logger` 现在隐式必需，nil 会在 `NewRouter` 构造时直接 panic，契约更明确。
+  - 测试：`removed_routes_test` 增加 `GET /api/settings/logs` 必须注册的断言；既有 `emby_scan_retry_test` 覆盖手动扫描前重试 Emby；`gofmt -l` 无输出、`go vet ./internal/api/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`Logger`/`Emby`/`Logs` 从"可降级"变为隐式必需，未来新增装配路径漏传会在运行时 panic（Logger/Emby）或调用 `/api/settings/logs` 时 panic（Logs），而不是静默降级。
 
-- [ ] **BE-I-15｜低｜冗余** `ent.IsNotFound` 特判写了两遍
+- [x] **BE-I-15｜低｜冗余** `ent.IsNotFound` 特判写了两遍
   - 位置：`internal/api/error.go:353-364`、`:386-393`
   - 建议：让 `mapErrorStatus` 同时返回消息。
+  - 已处理（2026-12-02）：`mapErrorStatus` 改为返回 `(status, kind, message)`；bare `ent.NotFound` 的 404 状态与"资源不存在"文案在同一处判定，errorMiddleware 直接使用返回值，删除重复的 `ent.IsNotFound` 特判。
+  - 说明：域内自带 NotFound 分类的错误仍保留自定义文案；`requestDiagnosticsMiddleware` 只取 kind。`ent` 依赖保留在 `mapErrorStatus` 一处。
+  - 测试：既有 errorMiddleware 用例通过（bare ent not found → 404「资源不存在」、自定义 NotFound 文案保留、其它 kind 映射不变）；`gofmt -l` 无输出、`go vet ./internal/api/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：无。
 
-- [ ] **BE-I-16｜低｜响应头** `Content-Disposition` 直接拼接文件名
-  - 位置：`internal/api/mpv_link.go:112`
+- [x] **BE-I-16｜低｜响应头** `Content-Disposition` 直接拼接文件名
+  - 位置：`internal/api/mpv_link.go:92`
   - 问题：中文或带引号的文件名会出错。
   - 建议：改用 `mime.FormatMediaType("inline", map[string]string{"filename": name})`。
+  - 已处理（2026-12-03）：`subtitleFileHandler` 改用 `mime.FormatMediaType("inline", map[string]string{"filename": text.Name})` 生成 `Content-Disposition`；中文等非 ASCII 文件名按 RFC 2231 编码为 `filename*=utf-8''…`，引号/反斜杠按 quoted-string 转义。
+  - 说明：`mpv_bridge.go:23` 的同类拼接使用常量文件名（`install-mpv-bridge.ps1` 等），无用户输入，未改动。
+  - 测试：新增 `TestSubtitleFileEncodesContentDispositionFilename`（中文+引号、纯 ASCII 含引号两种文件名，经 `mime.ParseMediaType` 解析后与原文一致）；`gofmt -l` 无输出、`go vet ./internal/api/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：极旧的播放器/浏览器可能不识别 RFC 2231 的 `filename*`，仅影响下载文件名的显示，不影响内容与播放。
 
-- [ ] **BE-I-17｜低｜自研轮子** 手写了完整的 HS256 JWT，限流器也偏复杂
+- [x] **BE-I-17｜低｜自研轮子** 手写了完整的 HS256 JWT，限流器也偏复杂
   - 位置：`internal/api/jwt.go`（119 行）、`internal/api/rate_limiter.go`（149 行）
   - 问题：单管理员场景下 iss/sub 从不校验。
   - 建议：可简化为 `HMAC(secret, exp)` 的签名 cookie。限流的"失败锁定"语义 x/time/rate 无法直接替代，可以保留但精简。
+  - 已处理（2026-12-03）：`jwt.go` 改用 `github.com/golang-jwt/jwt/v5` 的 HS256 签名/校验（`WithValidMethods(HS256)`、`WithExpirationRequired()`、60s `WithLeeway`），保留 `signToken`/`verifyToken` 接口与 `ErrInvalidToken`/`ErrTokenExpired` 映射；旧 cookie 兼容（签名输入不变），升级无需重新登录。
+  - 接受现状：限流器保持原样——失败锁定语义没有合适替代轮子：`x/time/rate` 是令牌桶，不支持失败次数累计、24h 封禁与成功清零；`internal/ttlcache` 是单值固定 TTL，不支持按记录过期、pending 防并发放行与"最早过期优先"淘汰。149 行中四块行为各有测试钉住，改动即行为变化，精简收益为负。
+  - 测试：新增 `TestJWT_LegacyTokenRemainsValid`（按旧实现逐字节复刻签名输入，迁移后旧 token 仍通过）；既有 jwt/access_gate/auth/cookie_auth/rate_limiter 用例通过；`gofmt -l` 无输出、`go vet ./internal/api/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：新增 `github.com/golang-jwt/jwt/v5 v5.4.0` 依赖；缺失 `exp` 的 token（需持有 secret 才能构造）错误类型由 `ErrTokenExpired` 变为 `ErrInvalidToken`，对外 401 文案不变；header 的 `typ` 不再强制校验（无实际影响）。
 
 #### 启动装配与生命周期
 

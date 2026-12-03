@@ -46,9 +46,6 @@ type Dependencies struct {
 func NewRouter(deps Dependencies) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
-	if deps.Logger == nil {
-		deps.Logger = slog.Default()
-	}
 
 	if err := router.SetTrustedProxies(deps.TrustedProxies); err != nil {
 		// Config validation should prevent this; fall back to trusting no proxy.
@@ -62,6 +59,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		recoveryMiddleware(deps.Logger),
 		errorMiddleware(deps.Logger),
 		securityHeadersMiddleware(),
+		requestBodyLimitMiddleware(maxRequestBodySize),
 	)
 
 	loginLimiter := newLoginRateLimiter(5, 5*time.Minute, 24*time.Hour)
@@ -107,9 +105,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	settingsAPI.PUT("/actor-sources", actorSourceUpdateHandler(deps.Actors))
 	settingsAPI.GET("/system", dataInfoHandler(deps.Maintenance))
 	settingsAPI.DELETE("/cache", dataClearCacheHandler(deps.Maintenance))
-	if deps.Logs != nil {
-		settingsAPI.GET("/logs", dataLogsHandler(deps.Logs))
-	}
+	settingsAPI.GET("/logs", dataLogsHandler(deps.Logs))
 	settingsAPI.GET("/network", networkHandler(deps.Network))
 	settingsAPI.PUT("/network", networkUpdateHandler(deps.Network))
 	settingsAPI.GET("/emby", embyConfigHandler(deps.Emby))
@@ -122,7 +118,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	settingsAPI.GET("/subscription", subscriptionSettingsGetHandler(deps.Monitor))
 	settingsAPI.PUT("/subscription", subscriptionSettingsUpdateHandler(deps.Monitor))
 	settingsAPI.GET("/sources", sourceListHandler(deps.Sources))
-	settingsAPI.PUT("/sources", sourceUpdateHandler(deps.Sources, deps.Library))
+	settingsAPI.PUT("/sources", sourceUpdateHandler(deps.Sources))
 
 	// MPV bridge installer scripts, downloaded from the Outputs settings page.
 	protected.GET("/mpv-bridge/install.ps1", noStore(), mpvBridgeScriptHandler(mpvBridgeInstall, "install-mpv-bridge.ps1"))
@@ -194,7 +190,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/discover/viewed", noStore(), discoverViewedHandler(deps.Library))
 	protected.POST("/discover/viewed", discoverAddViewedHandler(deps.Library))
 	protected.GET("/discover/tags", discoverTagsHandler(deps.Catalogue))
-	protected.GET("/discover/movies/:id", discoverMovieHandler(deps.Catalogue, deps.Metadata))
+	protected.GET("/discover/movies/:id", discoverMovieHandler(deps.Catalogue))
 	protected.GET("/discover/movies/:id/magnets", discoverMagnetsHandler(deps.Catalogue))
 	protected.POST("/discover/movies/:id/offline", offlineAddHandler(deps.Offline))
 	protected.GET("/image", imageHandler(deps.Catalogue, deps.Images))
@@ -270,6 +266,19 @@ func installFrontend(router *gin.Engine, frontend fs.FS) {
 
 		serveIndex(c)
 	})
+}
+
+// maxRequestBodySize bounds JSON request bodies. Media streams are GET/HEAD and
+// are unaffected; every other route binds small metadata payloads.
+const maxRequestBodySize = 1 << 20
+
+func requestBodyLimitMiddleware(max int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, max)
+		}
+		c.Next()
+	}
 }
 
 func securityHeadersMiddleware() gin.HandlerFunc {
