@@ -22,9 +22,9 @@ func TestCookieAccountAndFilePage(t *testing.T) {
 			if r.URL.Query().Get("ac") != "nav" {
 				t.Fatal("wrong profile endpoint")
 			}
-		case "webapi.115.com":
+		case "proapi.115.com":
 			q := r.URL.Query()
-			if r.URL.Path != "/files" || q.Get("cid") != "20" || q.Get("offset") != "100" || q.Get("limit") != "100" {
+			if r.URL.Path != "/android/2.0/ufile/files" || q.Get("cid") != "20" || q.Get("offset") != "100" || q.Get("limit") != "100" {
 				t.Fatal("wrong listing request")
 			}
 		default:
@@ -37,10 +37,18 @@ func TestCookieAccountAndFilePage(t *testing.T) {
 	if err != nil || a.ID != "9007199254740993" || a.Name != "fixture" {
 		t.Fatal("profile decoding failed", err)
 	}
-	body = `{"state":true,"count":"105","path":[{"cid":0,"name":"根目录"},{"cid":"20","name":"媒体"}],"data":[{"cid":"30","pid":"20","n":"子目录"},{"fid":"40","cid":20,"n":"电影","s":"42","pc":"pick","sha":"sha","sta":1,"tp":"1234"}]}`
+	body = `{"state":1,"cid":"20","count":"105","path":[{"cid":0,"name":"根目录"},{"cid":"20","name":"媒体"}],"data":[{"fid":"30","pid":"20","fc":"0","fn":"子目录"},{"fid":"40","pid":"20","fc":"1","fn":"电影","fs":"42","pc":"pick","sha1":"sha","fta":1,"upt":"1234"}]}`
 	page, err := client.CookieOperations().List(t.Context(), cookie, "20", 100, 100)
 	if err != nil || !page.HasMore || page.Total != 105 || len(page.Files) != 2 || !page.Files[0].IsDirectory || page.Files[0].ID != "30" || page.Files[1].IsDirectory || !page.Files[1].Complete || page.Files[1].UploadTime != 1234 || page.Files[1].Size != 42 || page.Files[1].PickCode != "pick" || len(page.Path) != 2 {
 		t.Fatal("file page mapping failed", err)
+	}
+	body = `{"state":1,"cid":"20","count":-1,"path":[{"cid":"20"}],"data":[]}`
+	if _, err = client.CookieOperations().List(t.Context(), cookie, "20", 100, 100); err == nil {
+		t.Fatal("accepted negative count")
+	}
+	body = `{"state":true,"cid":"20","count":1,"path":[{"cid":"20"}],"data":[{"fid":"40","pid":"99","fc":"1"}]}`
+	if _, err = client.CookieOperations().List(t.Context(), cookie, "20", 100, 100); err == nil {
+		t.Fatal("accepted entry outside requested directory")
 	}
 	body = `{"state":true,"count":0,"path":[{"cid":0}],"data":[]}`
 	if _, err = client.CookieOperations().List(t.Context(), cookie, "20", 100, 100); err == nil {

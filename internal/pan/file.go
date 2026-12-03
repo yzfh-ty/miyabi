@@ -41,28 +41,32 @@ type FilePage struct {
 	HasMore bool
 }
 
+type fileListWire struct {
+	CID   json.Number `json:"cid"`
+	Count json.Number `json:"count"`
+	Data  []struct {
+		ID       string      `json:"fid"`
+		ParentID string      `json:"pid"`
+		Name     string      `json:"fn"`
+		Category string      `json:"fc"`
+		Size     json.Number `json:"fs"`
+		PickCode string      `json:"pc"`
+		SHA1     string      `json:"sha1"`
+		Upload   json.Number `json:"upt"`
+		Status   json.Number `json:"fta"`
+	} `json:"data"`
+	Path []struct {
+		ID   json.Number `json:"cid"`
+		Name string      `json:"name"`
+	} `json:"path"`
+}
+
 func (client *Client) List(ctx context.Context, accessToken, directoryID string, offset, limit int) (FilePage, error) {
-	type fileListWire struct {
+	type openFileList struct {
 		apiResponse
-		CID   json.Number `json:"cid"`
-		Count json.Number `json:"count"`
-		Data  []struct {
-			ID       string      `json:"fid"`
-			ParentID string      `json:"pid"`
-			Name     string      `json:"fn"`
-			Category string      `json:"fc"`
-			Size     json.Number `json:"fs"`
-			PickCode string      `json:"pc"`
-			SHA1     string      `json:"sha1"`
-			Upload   json.Number `json:"upt"`
-			Status   json.Number `json:"fta"`
-		} `json:"data"`
-		Path []struct {
-			ID   json.Number `json:"cid"`
-			Name string      `json:"name"`
-		} `json:"path"`
+		fileListWire
 	}
-	result, err := apiRequest[fileListWire](
+	result, err := apiRequest[openFileList](
 		client,
 		client.http.R().SetContext(ctx).SetAuthToken(accessToken).SetQueryParams(map[string]string{
 			"cid": directoryID, "offset": strconv.Itoa(offset), "limit": strconv.Itoa(limit),
@@ -75,6 +79,10 @@ func (client *Client) List(ctx context.Context, accessToken, directoryID string,
 	if err != nil {
 		return FilePage{}, err
 	}
+	return result.page(directoryID, offset)
+}
+
+func (result fileListWire) page(directoryID string, offset int) (FilePage, error) {
 	if result.CID.String() != directoryID || len(result.Path) == 0 || result.Path[len(result.Path)-1].ID.String() != directoryID {
 		return FilePage{}, fmt.Errorf("115 returned a different directory than requested")
 	}

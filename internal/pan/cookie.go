@@ -111,39 +111,19 @@ func (client *CookieClient) Account(ctx context.Context, cookie string) (Account
 
 func (client *CookieClient) List(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
 	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
-	var result struct {
-		Count json.Number `json:"count"`
-		Path  []struct {
-			ID   json.Number `json:"cid"`
-			Name string      `json:"name"`
-		} `json:"path"`
-		Data []cookieFile `json:"data"`
-	}
-	if err := client.client.cookieGET(ctx, cookie, "https://webapi.115.com/files?"+params.Encode(), &result); err != nil {
+	var result fileListWire
+	if err := client.client.cookieGET(ctx, cookie, apiURL+"/android/2.0/ufile/files?"+params.Encode(), &result); err != nil {
 		return FilePage{}, err
 	}
-	if len(result.Path) == 0 || result.Path[len(result.Path)-1].ID.String() != directoryID {
-		return FilePage{}, errors.New("115 returned a different directory than requested")
-	}
-	total, err := strconv.Atoi(result.Count.String())
-	if err != nil || total < 0 || result.Data == nil {
+	if result.Count == "" || strings.HasPrefix(result.Count.String(), "-") || result.Data == nil {
 		return FilePage{}, errors.New("invalid 115 file page")
 	}
-	page := FilePage{Files: make([]File, 0, len(result.Data)), Total: total, HasMore: offset+len(result.Data) < total}
-	for _, dir := range result.Path {
-		page.Path = append(page.Path, Directory{ID: dir.ID.String(), Name: dir.Name})
-	}
 	for _, entry := range result.Data {
-		file, err := entry.file()
-		if err != nil {
-			return FilePage{}, err
-		}
-		if file.ParentID != directoryID {
+		if entry.ID == "" || entry.ParentID != directoryID {
 			return FilePage{}, errors.New("invalid 115 directory entry")
 		}
-		page.Files = append(page.Files, file)
 	}
-	return page, nil
+	return result.page(directoryID, offset)
 }
 
 type cookieFile struct {

@@ -212,10 +212,10 @@ func TestCookieFileInfoRetainsMountAncestry(t *testing.T) {
 			}
 			body = `{"state":true,"data":[{"fid":"41","cid":"21","n":"video.mkv","sta":1,"pc":"p","s":4096,"tp":123}]}`
 		case 1:
-			if r.URL.Path != "/files" || r.URL.Query().Get("cid") != "21" {
+			if r.URL.Path != "/android/2.0/ufile/files" || r.URL.Query().Get("cid") != "21" {
 				t.Fatal("wrong ancestor query")
 			}
-			body = `{"state":true,"count":1,"path":[{"cid":"0"},{"cid":"20"},{"cid":"21"}],"data":[{"fid":"41","cid":"21"}]}`
+			body = `{"state":true,"cid":"21","count":1,"path":[{"cid":"0"},{"cid":"20"},{"cid":"21"}],"data":[{"fid":"41","pid":"21","fc":"1"}]}`
 		default:
 			body = `{"state":false,"errno":990001}`
 		}
