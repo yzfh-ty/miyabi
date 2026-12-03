@@ -346,9 +346,20 @@ function PanSourceCard({
             {profile ? <PanSpaceBlocks space={profile.space} /> : null}
 
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-xs text-muted-foreground">
-                {status.data?.directory?.path ?? '未绑定目录'}
-              </span>
+              <dl className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
+                {provider === '115' && (
+                  <>
+                    <dt className="text-muted-foreground">临时目录</dt>
+                    <dd className="truncate" title={status.data?.download_directory?.path}>
+                      {status.data?.download_directory?.path ?? '未绑定'}
+                    </dd>
+                  </>
+                )}
+                <dt className="text-muted-foreground">{provider === '115' ? '整理后目录' : '媒体目录'}</dt>
+                <dd className="truncate" title={status.data?.directory?.path}>
+                  {status.data?.directory?.path ?? '未绑定'}
+                </dd>
+              </dl>
               <PanDirectoryDialog
                 accountID={accountID}
                 provider={provider}
