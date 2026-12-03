@@ -20,7 +20,6 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/export"
-	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -462,7 +461,7 @@ func (s *Service) indexStagingFiles(ctx context.Context, libSource domain.Librar
 			}
 			movies = append(movies, film)
 		}
-		n, err := enqueueOrganizedScrapes(ctx, tx, libSource, movies)
+		n, err := s.enqueueOrganizedScrapes(ctx, tx, libSource, movies)
 		if err != nil {
 			return err
 		}
@@ -486,49 +485,26 @@ func (s *Service) organizeFailure(ctx context.Context, record *ent.OfflineDownlo
 }
 
 // indexOrganizedFiles publishes the cloud files and admission state in the same
-// transaction as completion. When the cloud source explicitly enables scraping,
-// a pending movie is enqueued for metadata scrape and .strm export.
+// transaction as completion and queues metadata scrape / .strm export.
 func (s *Service) indexOrganizedFiles(ctx context.Context, tx *ent.Tx, record *ent.OfflineDownload, libSource domain.LibrarySource, videos []pan.File) (int, error) {
 	film, fileIDs, err := upsertOrganizedVideos(ctx, tx, libSource, record.Code, videos)
 	if err != nil {
 		return 0, err
 	}
 	record.FileIds = fileIDs
-	return enqueueOrganizedScrapes(ctx, tx, libSource, []*ent.Movie{film})
+	return s.enqueueOrganizedScrapes(ctx, tx, libSource, []*ent.Movie{film})
 }
 
-func enqueueOrganizedScrapes(ctx context.Context, tx *ent.Tx, libSource domain.LibrarySource, movies []*ent.Movie) (int, error) {
-	if len(movies) == 0 {
+type organizedScraper interface {
+	EnqueueOrganizedScrapes(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, movies []*ent.Movie) (int, error)
+}
+
+func (s *Service) enqueueOrganizedScrapes(ctx context.Context, tx *ent.Tx, libSource domain.LibrarySource, movies []*ent.Movie) (int, error) {
+	scraper, ok := s.library.(organizedScraper)
+	if !ok || len(movies) == 0 {
 		return 0, nil
 	}
-	organizedSource := libSource
-	organizedSource.DownloadDirectory = nil
-	jobs := make([]scan.ScrapeJob, 0, len(movies))
-	for _, film := range movies {
-		if film == nil {
-			continue
-		}
-		jobs = append(jobs, scan.ScrapeJob{
-			MovieID:    film.ID,
-			Code:       film.Code,
-			ManualCode: film.ManualCode,
-			Source:     organizedSource,
-		})
-	}
-	if len(jobs) == 0 {
-		return 0, nil
-	}
-	plan, err := scan.PlanScrapes(ctx, tx, jobs, scan.ScanScrapePolicy)
-	if err != nil {
-		return 0, err
-	}
-	if len(plan.Create) == 0 {
-		return 0, nil
-	}
-	if err := scan.CreateScrapeTasks(ctx, tx, plan.Create); err != nil {
-		return 0, err
-	}
-	return len(plan.Create), nil
+	return scraper.EnqueueOrganizedScrapes(ctx, tx, libSource, movies)
 }
 
 func upsertOrganizedVideos(ctx context.Context, tx *ent.Tx, libSource domain.LibrarySource, code string, videos []pan.File) (*ent.Movie, []string, error) {
