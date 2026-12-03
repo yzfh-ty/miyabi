@@ -132,3 +132,26 @@ func TestManagerLifecyclePersistsAndHotRebinds(t *testing.T) {
 		t.Fatalf("persisted setting not restored: %+v", restored)
 	}
 }
+
+func TestManagerReadsAndValidatesEnvListen(t *testing.T) {
+	t.Setenv("MIYABI_EMBY_PROXY_LISTEN", " :8095 ")
+	mgr, err := NewManager(t.Context(), ManagerOptions{MainListen: ":8080"})
+	if err != nil {
+		t.Fatalf("valid env listen failed: %v", err)
+	}
+	defer mgr.Close()
+	st, _ := mgr.Status(t.Context())
+	if !st.Enabled || st.Listen != ":8095" {
+		t.Fatalf("env listen status = %+v", st)
+	}
+
+	t.Setenv("MIYABI_EMBY_PROXY_LISTEN", "not-a-listen-addr")
+	if _, err := NewManager(t.Context(), ManagerOptions{MainListen: ":8080"}); err == nil {
+		t.Fatal("invalid MIYABI_EMBY_PROXY_LISTEN was accepted")
+	}
+
+	t.Setenv("MIYABI_EMBY_PROXY_LISTEN", ":8080")
+	if _, err := NewManager(t.Context(), ManagerOptions{MainListen: ":8080"}); err == nil {
+		t.Fatal("duplicate MIYABI_EMBY_PROXY_LISTEN and MainListen was accepted")
+	}
+}

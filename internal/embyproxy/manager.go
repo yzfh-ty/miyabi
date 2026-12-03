@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -125,9 +126,13 @@ func NewManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	if listenFn == nil {
 		listenFn = net.Listen
 	}
+	envListen := strings.TrimSpace(opts.EnvListen)
+	if envListen == "" {
+		envListen = strings.TrimSpace(os.Getenv("MIYABI_EMBY_PROXY_LISTEN"))
+	}
 	initial := Settings{
-		Enabled:     strings.TrimSpace(opts.EnvListen) != "",
-		Listen:      strings.TrimSpace(opts.EnvListen),
+		Enabled:     envListen != "",
+		Listen:      envListen,
 		ForceDirect: boolPtr(true),
 		DisableCORS: boolPtr(true),
 	}

@@ -249,7 +249,6 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	embyProxyMgr, err := embyproxy.NewManager(ctx, embyproxy.ManagerOptions{
 		DB:         store.Client,
 		MainListen: cfg.Listen,
-		EnvListen:  cfg.EmbyProxyListen,
 		EmbyConfig: embySvc.Config,
 		Relay:      strmRelay,
 		Logger:     logger,

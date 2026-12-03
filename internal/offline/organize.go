@@ -3,6 +3,7 @@ package offline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
+	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/pan"
@@ -98,7 +100,7 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 					}
 					return
 				}
-				if err := database.DeleteSetting(ctx, s.database, stagingCheckpointKey(source.AccountID)); err != nil {
+				if err := deleteSetting(ctx, s.database, stagingCheckpointKey(source.AccountID)); err != nil {
 					errs = append(errs, err)
 					return
 				}
@@ -279,9 +281,16 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 
 func (s *Service) saveStagingCheckpoint(ctx context.Context, checkpoint stagingCheckpoint) error {
 	if len(checkpoint.Plans) == 0 && len(checkpoint.Rejected) == 0 && len(checkpoint.PendingCleanup) == 0 {
-		return database.DeleteSetting(ctx, s.database, stagingCheckpointKey(checkpoint.Source.AccountID))
+		return deleteSetting(ctx, s.database, stagingCheckpointKey(checkpoint.Source.AccountID))
 	}
 	return database.SaveSetting(ctx, s.database, stagingCheckpointKey(checkpoint.Source.AccountID), checkpoint)
+}
+
+func deleteSetting(ctx context.Context, client *ent.Client, key string) error {
+	if _, err := client.Setting.Delete().Where(setting.Key(key)).Exec(ctx); err != nil {
+		return fmt.Errorf("delete setting %s: %w", key, err)
+	}
+	return nil
 }
 
 func (s *Service) drainPendingCleanups(ctx context.Context, checkpoint stagingCheckpoint) (stagingCheckpoint, error) {

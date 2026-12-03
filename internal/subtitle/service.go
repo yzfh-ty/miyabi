@@ -140,14 +140,6 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 	if err != nil && !ent.IsNotFound(err) {
 		return Track{}, fmt.Errorf("check movie subtitles: %w", err)
 	}
-	if existing != nil && existing.SourceURL == "" && chinese(kind.Language) && !localChineseSubtitle(existing.StoragePath, existing.Format) && validSubtitle(existing.StoragePath, existing.Format) {
-		// Legacy local indexing defaulted unlabelled tracks to Chinese. Keep the
-		// original file and reclassify the row so it cannot block a real Chinese track.
-		if err := s.db.Subtitle.UpdateOne(existing).SetLanguage("").Exec(ctx); err != nil {
-			return Track{}, err
-		}
-		existing = nil
-	}
 	if existing != nil && validSubtitle(existing.StoragePath, existing.Format) {
 		if existing.SourceURL == "" {
 			return Track{}, domain.E(domain.KindConflict, "影片目录中已有相同语言、版本和格式的本地字幕", nil)

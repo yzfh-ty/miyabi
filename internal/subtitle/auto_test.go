@@ -127,18 +127,6 @@ func TestAutoRepairsMissingSubtitleRecord(t *testing.T) {
 	}
 }
 
-func TestAutoDoesNotTrustUnlabelledEnglishLocalTrack(t *testing.T) {
-	f := newSubtitleFixture(t, map[string]string{"/cn.srt": simplifiedSRT}, cnCandidate("/cn.srt", subtitlemeta.LangSimplifiedChinese))
-	dir := exportFixture(t, f, "ABP-123.strm")
-	path := filepath.Join(dir, "ABP-123.srt")
-	os.WriteFile(path, []byte("1\n00:00:01,000 --> 00:00:02,000\nHello world\n"), 0o600)
-	f.db.Subtitle.Create().SetMovieID(f.movieID).SetName(filepath.Base(path)).SetLanguage("zh-CN").SetFormat("srt").SetVersionTag("standard").SetSource("local").SetStoragePath(path).SaveX(t.Context())
-	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
-	if err != nil || result.Status != "downloaded" {
-		t.Fatalf("English falsely counted as Chinese: %+v %v", result, err)
-	}
-}
-
 func TestUntaggedJapaneseIsNotChinese(t *testing.T) {
 	if hasChineseText("今日は良い天気です") {
 		t.Fatal("Japanese counted as Chinese")
