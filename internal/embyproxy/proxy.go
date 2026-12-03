@@ -37,9 +37,6 @@ var (
 // ConfigProvider returns the current Emby integration settings.
 type ConfigProvider func(context.Context) (emby.Config, error)
 
-// LocalRootsProvider lists enabled local media root directories that may hold .strm files.
-type LocalRootsProvider func(context.Context) ([]string, error)
-
 // STRMRelay resolves Miyabi file IDs to short-lived direct cloud media URLs.
 type STRMRelay interface {
 	StreamURL(ctx context.Context, fileID, userAgent string) (string, error)
@@ -53,10 +50,9 @@ type Behavior struct {
 
 // Options configures an Emby reverse proxy instance.
 type Options struct {
-	Config     ConfigProvider
-	LocalRoots LocalRootsProvider
-	Relay      STRMRelay
-	Logger     *slog.Logger
+	Config ConfigProvider
+	Relay  STRMRelay
+	Logger *slog.Logger
 	// Behavior optionally provides dynamic toggles; when nil both default to true.
 	Behavior func() Behavior
 	// Transport optionally overrides the HTTP transport used to talk to Emby (primarily for tests).
@@ -66,7 +62,6 @@ type Options struct {
 // Proxy serves as an Emby reverse proxy with in-process 302 STRM redirection.
 type Proxy struct {
 	config     ConfigProvider
-	localRoots LocalRootsProvider
 	relay      STRMRelay
 	logger     *slog.Logger
 	behavior   func() Behavior
@@ -105,7 +100,6 @@ func New(opts Options) *Proxy {
 	}
 	return &Proxy{
 		config:     opts.Config,
-		localRoots: opts.LocalRoots,
 		relay:      opts.Relay,
 		logger:     logger,
 		behavior:   opts.Behavior,
@@ -273,7 +267,7 @@ func (p *Proxy) resolveRedirectURL(ctx context.Context, cfg emby.Config, itemID,
 		if strmDiskPath == "" {
 			strmDiskPath = item.Path
 		}
-		if content, readOK := p.readSTRMTarget(ctx, cfg, strmDiskPath); readOK {
+		if content, readOK := p.readSTRMTarget(cfg, strmDiskPath); readOK {
 			rawTarget = content
 		}
 	}

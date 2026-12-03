@@ -159,9 +159,6 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 	if err := d.saveAccountMount(ctx, accountID, record, downloadDirectory); err != nil {
 		return domain.LibraryDirectory{}, err
 	}
-	if paired {
-		return directory, nil
-	}
 	// The library queues its scan from this event; a stored mount alone is silent.
 	// The mount above is already persisted, so a failure here is surfaced to the
 	// caller without rolling that change back.

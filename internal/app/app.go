@@ -233,7 +233,6 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	libSvc.SetMediaNotifier(embySvc)
 	subtitleSvc := subtitle.NewService(store.Client, subtitle.NewFinder(networkSvc.ProxyManager()),
 		filepath.Join(cfg.DataDir, "subtitles"), func() string { return exportMgr.Config().EmbyDir }, embySvc)
-	subtitleSvc.ConfigureLocalRoots(sourceSvc.LocalRoots)
 	scrapeSvc := scrape.New(store.Client, driveSvc, metadataSvc, images, taskSvc, scrape.Dependencies{
 		ExportManager: exportMgr, MediaNotifier: embySvc, Subtitles: subtitleSvc, Merger: actorsSvc,
 	})
@@ -252,7 +251,6 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		MainListen: cfg.Listen,
 		EnvListen:  cfg.EmbyProxyListen,
 		EmbyConfig: embySvc.Config,
-		LocalRoots: sourceSvc.LocalRoots,
 		Relay:      strmRelay,
 		Logger:     logger,
 	})

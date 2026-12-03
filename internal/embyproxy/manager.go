@@ -84,15 +84,14 @@ func (s *Settings) Normalize(mainListen string) error {
 
 // ManagerOptions wires the runtime manager for the built-in Emby 302 reverse proxy.
 type ManagerOptions struct {
-	DB          *ent.Client
-	MainListen  string
-	EnvListen   string
-	EmbyConfig  ConfigProvider
-	LocalRoots  LocalRootsProvider
-	Relay       STRMRelay
-	Logger      *slog.Logger
-	Transport   http.RoundTripper
-	ListenFunc  func(network, address string) (net.Listener, error)
+	DB         *ent.Client
+	MainListen string
+	EnvListen  string
+	EmbyConfig ConfigProvider
+	Relay      STRMRelay
+	Logger     *slog.Logger
+	Transport  http.RoundTripper
+	ListenFunc func(network, address string) (net.Listener, error)
 }
 
 // Manager persists Emby proxy settings and manages hot start/stop/rebind of its HTTP server.
@@ -157,12 +156,11 @@ func NewManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		settings:   initial,
 	}
 	m.proxy = New(Options{
-		Config:     m.effectiveEmbyConfig,
-		LocalRoots: opts.LocalRoots,
-		Relay:      opts.Relay,
-		Logger:     logger,
-		Transport:  opts.Transport,
-		Behavior:   m.behavior,
+		Config:    m.effectiveEmbyConfig,
+		Relay:     opts.Relay,
+		Logger:    logger,
+		Transport: opts.Transport,
+		Behavior:  m.behavior,
 	})
 	return m, nil
 }

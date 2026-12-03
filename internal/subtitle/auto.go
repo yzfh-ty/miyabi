@@ -45,7 +45,7 @@ func (s *Service) AutoStatus(ctx context.Context, id int) (AutoResult, error) {
 func (s *Service) QueueLocal(ctx context.Context, id int, rebuild bool) error {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	if err := database.QueueSubtitleEvent(ctx, s.db, id, rebuild); err != nil {
+	if err := queueSubtitleEvent(ctx, s.db, id, rebuild); err != nil {
 		return err
 	}
 	select {
@@ -53,6 +53,25 @@ func (s *Service) QueueLocal(ctx context.Context, id int, rebuild bool) error {
 	default:
 	}
 	return nil
+}
+
+func queueSubtitleEvent(ctx context.Context, db *ent.Client, id int, rebuild bool) error {
+	if !rebuild {
+		previous, _, err := database.LoadSetting[struct {
+			CheckedAt time.Time `json:"checked_at"`
+		}](ctx, db, autoKey(id))
+		if err != nil {
+			return err
+		}
+		if !previous.CheckedAt.IsZero() {
+			return nil
+		}
+		exists, err := db.Setting.Query().Where(setting.Key(fmt.Sprintf("subtitle.pending.%d", id))).Exist(ctx)
+		if err != nil || exists {
+			return err
+		}
+	}
+	return database.SaveSetting(ctx, db, fmt.Sprintf("subtitle.pending.%d", id), time.Now().UnixNano())
 }
 
 // RunLocalAuto only consumes persisted import/rebuild events. The timer resumes

@@ -11,9 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
-	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/nfo"
 )
@@ -49,59 +47,8 @@ func subtitlePartNumber(name string) int {
 	return 0
 }
 
-// ConfigureLocalRoots limits writes to enabled local sources, using container paths.
-func (s *Service) ConfigureLocalRoots(roots func(context.Context) ([]string, error)) {
-	s.localRoots = roots
-}
-
-func (s *Service) targets(ctx context.Context, movieID int, code string) ([]subtitlemeta.Target, error) {
-	if s.localRoots != nil {
-		roots, err := s.localRoots(ctx)
-		if err != nil {
-			return nil, err
-		}
-		records, err := s.db.File.Query().Where(file.MovieIDEQ(movieID), file.AccountIDEQ(domain.LocalAccountID)).All(ctx)
-		if err != nil {
-			return nil, err
-		}
-		var paths []string
-		for _, record := range records {
-			path, err := filepath.EvalSymlinks(record.Path)
-			if err != nil {
-				continue
-			}
-			for _, root := range roots {
-				real, err := filepath.EvalSymlinks(root)
-				if err != nil {
-					continue
-				}
-				rel, err := filepath.Rel(real, path)
-				if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-					paths = append(paths, path)
-					break
-				}
-			}
-		}
-		if len(paths) > 0 {
-			sort.Strings(paths)
-			out := make([]subtitlemeta.Target, len(paths))
-			for i, p := range paths {
-				out[i] = subtitlemeta.Target{
-					Dir:  filepath.Dir(p),
-					Stem: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)),
-					Code: code,
-				}
-			}
-			return out, nil
-		}
-		if len(records) > 0 {
-			return nil, nil
-		}
-	}
-	if exported := s.exportMovieTargets(code); len(exported) > 0 {
-		return exported, nil
-	}
-	return nil, nil
+func (s *Service) targets(_ context.Context, _ int, code string) ([]subtitlemeta.Target, error) {
+	return s.exportMovieTargets(code), nil
 }
 
 // exportMovieTargets returns all exported .strm targets under EmbyMovieDir(code),

@@ -222,22 +222,10 @@ func extractAuthQueryPair(rawURL string, r *http.Request) string {
 	return ""
 }
 
-// readSTRMTarget maps an Emby .strm path back to an allowed local directory
-// and reads its first non-empty line. Paths outside configured roots are rejected.
-func (p *Proxy) readSTRMTarget(ctx context.Context, cfg emby.Config, embyPath string) (string, bool) {
-	if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(embyPath)), ".strm") {
-		return "", false
-	}
-	var roots []string
-	if cfg.LocalDir != "" {
-		roots = append(roots, cfg.LocalDir)
-	}
-	if p.localRoots != nil {
-		if extra, err := p.localRoots(ctx); err == nil {
-			roots = append(roots, extra...)
-		}
-	}
-	if len(roots) == 0 {
+// readSTRMTarget maps an Emby .strm path back to Miyabi's Emby export directory
+// and reads its first non-empty line. Paths outside cfg.LocalDir are rejected.
+func (p *Proxy) readSTRMTarget(cfg emby.Config, embyPath string) (string, bool) {
+	if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(embyPath)), ".strm") || cfg.LocalDir == "" {
 		return "", false
 	}
 
@@ -249,7 +237,7 @@ func (p *Proxy) readSTRMTarget(ctx context.Context, cfg emby.Config, embyPath st
 
 	for _, candidate := range candidates {
 		clean := filepath.Clean(candidate)
-		if !withinAnyRoot(clean, roots) {
+		if !withinRoot(clean, cfg.LocalDir) {
 			continue
 		}
 		f, err := os.Open(clean)
@@ -294,15 +282,6 @@ func mapEmbyPathToLocal(embyPath, mediaPath, localDir string) (string, bool) {
 		return "", false
 	}
 	return joined, true
-}
-
-func withinAnyRoot(target string, roots []string) bool {
-	for _, root := range roots {
-		if withinRoot(target, root) {
-			return true
-		}
-	}
-	return false
 }
 
 func withinRoot(target, root string) bool {

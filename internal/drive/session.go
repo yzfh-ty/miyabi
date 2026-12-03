@@ -77,11 +77,6 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	}, nil
 }
 
-// OpenLibrarySource opens the media mount for a separately requested scan or scrape.
-func (d *Drive) OpenLibrarySource(ctx context.Context, source domain.LibrarySource) (Session, error) {
-	return d.OpenSource(ctx, source)
-}
-
 // OpenOfflineSource keeps pre-existing single-directory downloads bound to
 // their original directory after the account is configured with two directories.
 func (d *Drive) OpenOfflineSource(ctx context.Context, source domain.LibrarySource, directoryID string) (Session, error) {

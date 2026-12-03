@@ -180,15 +180,15 @@ func TestCloudOrganizeFiltersNamesAndResumes(t *testing.T) {
 	}
 }
 
-func TestCloudDirectoriesPersistWithoutAutomaticScan(t *testing.T) {
+func TestCloudDirectoriesPersistAndPublishMount(t *testing.T) {
 	d, client, source := organizeDriveFixture(t)
-	published := false
-	d.SetMountListener(func(context.Context, MountEvent) error { published = true; return nil })
+	published := 0
+	d.SetMountListener(func(context.Context, MountEvent) error { published++; return nil })
 	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", "10"); err != nil {
 		t.Fatal(err)
 	}
-	if published {
-		t.Fatal("paired mount automatically scheduled a media scan")
+	if published != 1 {
+		t.Fatalf("paired mount publish count = %d, want 1", published)
 	}
 	status, err := d.AccountStatusFor(t.Context(), "100")
 	if err != nil || status.Directory.ID != "20" || status.DownloadDirectory.ID != "10" {
@@ -205,6 +205,7 @@ func TestCloudDirectoriesPersistWithoutAutomaticScan(t *testing.T) {
 	if err := old.Commit(t.Context(), func(*ent.Tx) error { t.Error("stale session committed"); return nil }); !errors.Is(err, ErrSourceChanged) {
 		t.Fatalf("stale staging source: %v", err)
 	}
+	beforeInvalid := published
 	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", "20"); err == nil {
 		t.Fatal("equal directories were accepted")
 	}
@@ -218,8 +219,8 @@ func TestCloudDirectoriesPersistWithoutAutomaticScan(t *testing.T) {
 		}
 	}
 	current, _, _ = d.Mount(t.Context(), "100")
-	if current.OfflineDirectory().ID != "50" || published {
-		t.Fatal("missing staging directory changed the mount or scheduled a scan")
+	if current.OfflineDirectory().ID != "50" || published != beforeInvalid {
+		t.Fatal("missing staging directory changed the mount or published an extra mount event")
 	}
 }
 

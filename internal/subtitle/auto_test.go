@@ -10,26 +10,25 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 )
 
-func localFixture(t *testing.T, f subtitleFixture, count int) string {
+func exportFixture(t *testing.T, f subtitleFixture, names ...string) string {
 	t.Helper()
-	root := t.TempDir()
-	f.service.ConfigureLocalRoots(func(context.Context) ([]string, error) { return []string{root}, nil })
-	for i := range count {
-		name := "ABP-123.LTX.strm"
-		if i > 0 {
-			name = "ABP-123-cd2.strm"
-		}
-		path := filepath.Join(root, name)
-		if err := os.WriteFile(path, []byte("http://moviepilot/original"), 0600); err != nil {
+	if len(names) == 0 {
+		names = []string{"ABP-123.strm"}
+	}
+	dir := filepath.Join(f.export, "ABP", "ABP-123")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("http://miyabi:8080/api/strm/play/"+name), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		f.db.File.Create().SetFileID(name).SetName(name).SetSize(1).SetAccountID(domain.LocalAccountID).SetRootID("local").SetPath(path).SetMovieID(f.movieID).SaveX(t.Context())
 	}
-	return root
+	return dir
 }
 func cnCandidate(path string, lang subtitlemeta.Language) Candidate {
 	return Candidate{Provider: "test", Name: "ABP-123", URL: publicHost + path, Format: "srt", Language: lang}
@@ -42,7 +41,7 @@ func TestAutoChinesePrefersSimplifiedThenTraditional(t *testing.T) {
 				candidates = append(candidates, cnCandidate("/cn.srt", subtitlemeta.LangSimplifiedChinese))
 			}
 			f := newSubtitleFixture(t, map[string]string{"/cn.srt": simplifiedSRT, "/tw.srt": traditionalSRT}, candidates...)
-			root := localFixture(t, f, 1)
+			dir := exportFixture(t, f, "ABP-123.strm")
 			result, err := f.service.EnsureChinese(t.Context(), f.movieID)
 			if err != nil || result.Status != "downloaded" {
 				t.Fatalf("%+v %v", result, err)
@@ -51,11 +50,11 @@ func TestAutoChinesePrefersSimplifiedThenTraditional(t *testing.T) {
 			if onlyTW {
 				lang = "zh-TW"
 			}
-			if !validSubtitle(filepath.Join(root, "ABP-123.LTX."+lang+".srt"), "srt") {
-				t.Fatal("subtitle not saved beside original STRM")
+			if !validSubtitle(filepath.Join(dir, "ABP-123."+lang+".srt"), "srt") {
+				t.Fatal("subtitle not saved beside exported STRM")
 			}
-			body, _ := os.ReadFile(filepath.Join(root, "ABP-123.LTX.strm"))
-			if string(body) != "http://moviepilot/original" {
+			body, _ := os.ReadFile(filepath.Join(dir, "ABP-123.strm"))
+			if string(body) != "http://miyabi:8080/api/strm/play/ABP-123.strm" {
 				t.Fatal("STRM changed")
 			}
 			result, err = f.service.EnsureChinese(t.Context(), f.movieID)
@@ -67,14 +66,14 @@ func TestAutoChinesePrefersSimplifiedThenTraditional(t *testing.T) {
 }
 func TestAutoChineseKeepsExistingAndSkipsParts(t *testing.T) {
 	f := newSubtitleFixture(t, nil)
-	root := localFixture(t, f, 1)
-	os.WriteFile(filepath.Join(root, "ABP-123.LTX.zh-TW.srt"), []byte(traditionalSRT), 0600)
+	dir := exportFixture(t, f, "ABP-123.strm")
+	os.WriteFile(filepath.Join(dir, "ABP-123.zh-TW.srt"), []byte(traditionalSRT), 0o600)
 	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
 	if err != nil || result.Status != "existing" {
 		t.Fatalf("existing: %+v %v", result, err)
 	}
 	f2 := newSubtitleFixture(t, nil, cnCandidate("/cn.srt", subtitlemeta.LangSimplifiedChinese))
-	localFixture(t, f2, 2)
+	exportFixture(t, f2, "ABP-123-cd1.strm", "ABP-123-cd2.strm")
 	result, err = f2.service.EnsureChinese(t.Context(), f2.movieID)
 	if err != nil || result.Status != "skipped" {
 		t.Fatalf("parts: %+v %v", result, err)
@@ -88,7 +87,7 @@ func (brokenProvider) Search(context.Context, string) ([]Candidate, error) {
 }
 func TestAutoChineseRecordsNetworkFailure(t *testing.T) {
 	f := newSubtitleFixture(t, nil)
-	localFixture(t, f, 1)
+	exportFixture(t, f, "ABP-123.strm")
 	f.service.finder.providers = []Provider{brokenProvider{}}
 	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
 	if err == nil || result.Status != "error" {
@@ -117,8 +116,8 @@ func TestCatDownloadAllowsOnlyProviderSRT(t *testing.T) {
 
 func TestAutoRepairsMissingSubtitleRecord(t *testing.T) {
 	f := newSubtitleFixture(t, map[string]string{"/cn.srt": simplifiedSRT}, cnCandidate("/cn.srt", subtitlemeta.LangSimplifiedChinese))
-	root := localFixture(t, f, 1)
-	f.db.Subtitle.Create().SetMovieID(f.movieID).SetName("missing.zh-CN.srt").SetLanguage("zh-CN").SetFormat("srt").SetVersionTag("standard").SetSource("local").SetStoragePath(filepath.Join(root, "missing.srt")).SaveX(t.Context())
+	dir := exportFixture(t, f, "ABP-123.strm")
+	f.db.Subtitle.Create().SetMovieID(f.movieID).SetName("missing.zh-CN.srt").SetLanguage("zh-CN").SetFormat("srt").SetVersionTag("standard").SetSource("local").SetStoragePath(filepath.Join(dir, "missing.srt")).SaveX(t.Context())
 	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
 	if err != nil || result.Status != "downloaded" {
 		t.Fatalf("repair: %+v %v", result, err)
@@ -130,9 +129,9 @@ func TestAutoRepairsMissingSubtitleRecord(t *testing.T) {
 
 func TestAutoDoesNotTrustUnlabelledEnglishLocalTrack(t *testing.T) {
 	f := newSubtitleFixture(t, map[string]string{"/cn.srt": simplifiedSRT}, cnCandidate("/cn.srt", subtitlemeta.LangSimplifiedChinese))
-	root := localFixture(t, f, 1)
-	path := filepath.Join(root, "ABP-123.LTX.srt")
-	os.WriteFile(path, []byte("1\n00:00:01,000 --> 00:00:02,000\nHello world\n"), 0600)
+	dir := exportFixture(t, f, "ABP-123.strm")
+	path := filepath.Join(dir, "ABP-123.srt")
+	os.WriteFile(path, []byte("1\n00:00:01,000 --> 00:00:02,000\nHello world\n"), 0o600)
 	f.db.Subtitle.Create().SetMovieID(f.movieID).SetName(filepath.Base(path)).SetLanguage("zh-CN").SetFormat("srt").SetVersionTag("standard").SetSource("local").SetStoragePath(path).SaveX(t.Context())
 	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
 	if err != nil || result.Status != "downloaded" {
@@ -151,7 +150,7 @@ func TestUntaggedJapaneseIsNotChinese(t *testing.T) {
 
 func TestSubtitleEventsDoNotSearchPeriodically(t *testing.T) {
 	f := newSubtitleFixture(t, nil)
-	localFixture(t, f, 1)
+	exportFixture(t, f, "ABP-123.strm")
 	f.db.Movie.UpdateOneID(f.movieID).SetScrapeStatus("done").ExecX(t.Context())
 	if err := f.service.checkLocal(t.Context()); err != nil {
 		t.Fatal(err)
@@ -192,25 +191,16 @@ func TestAutoChineseMultiPartDownloadsMatchingPartSubtitles(t *testing.T) {
 	cd1 := Candidate{Provider: "test", Name: "ABP-123-cd1", URL: publicHost + "/cd1.srt", Format: "srt", Language: subtitlemeta.LangSimplifiedChinese}
 	cd2 := Candidate{Provider: "test", Name: "ABP-123-cd2", URL: publicHost + "/cd2.srt", Format: "srt", Language: subtitlemeta.LangTraditionalChinese}
 	f := newSubtitleFixture(t, map[string]string{"/cd1.srt": simplifiedSRT, "/cd2.srt": traditionalSRT}, cd1, cd2)
-	root := t.TempDir()
-	f.service.ConfigureLocalRoots(func(context.Context) ([]string, error) { return []string{root}, nil })
-	for _, name := range []string{"ABP-123-cd1.strm", "ABP-123-cd2.strm"} {
-		path := filepath.Join(root, name)
-		if err := os.WriteFile(path, []byte("http://mediawarp/play/"+name), 0600); err != nil {
-			t.Fatal(err)
-		}
-		f.db.File.Create().SetFileID(name).SetName(name).SetSize(1).SetAccountID(domain.LocalAccountID).
-			SetRootID("local").SetPath(path).SetMovieID(f.movieID).SaveX(t.Context())
-	}
+	dir := exportFixture(t, f, "ABP-123-cd1.strm", "ABP-123-cd2.strm")
 
 	result, err := f.service.EnsureChinese(t.Context(), f.movieID)
 	if err != nil || result.Status != "downloaded" {
 		t.Fatalf("multi-part download = %+v, %v", result, err)
 	}
-	if !validSubtitle(filepath.Join(root, "ABP-123-cd1.zh-CN.srt"), "srt") {
+	if !validSubtitle(filepath.Join(dir, "ABP-123-cd1.zh-CN.srt"), "srt") {
 		t.Fatal("cd1 simplified Chinese subtitle missing")
 	}
-	if !validSubtitle(filepath.Join(root, "ABP-123-cd2.zh-TW.srt"), "srt") {
+	if !validSubtitle(filepath.Join(dir, "ABP-123-cd2.zh-TW.srt"), "srt") {
 		t.Fatal("cd2 traditional Chinese subtitle missing")
 	}
 	repeat, err := f.service.EnsureChinese(t.Context(), f.movieID)
@@ -224,7 +214,7 @@ func TestAutoChineseMultiPartDownloadsMatchingPartSubtitles(t *testing.T) {
 		t.Fatalf("manual save: %v", err)
 	}
 	for _, unexpected := range []string{"ABP-123-cd1.uncensored.zh-CN.srt", "ABP-123-cd2.uncensored.zh-CN.srt"} {
-		if _, err := os.Stat(filepath.Join(root, unexpected)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(dir, unexpected)); !os.IsNotExist(err) {
 			t.Fatalf("whole-movie Save polluted multi-part disc %s", unexpected)
 		}
 	}

@@ -168,9 +168,7 @@ func (service *Service) addForAccount(ctx context.Context, accountID, movieID, h
 
 	// Prewarm the metadata cache only after a successful submission, so failed
 	// attempts do not trigger a wasted metadata scrape.
-	if target == "" {
-		service.warmMetadata(code)
-	}
+	service.warmMetadata(code)
 	service.tasks.NotifyOfflineChanged()
 	service.wakeSync()
 	created, err = service.database.OfflineDownload.Get(submitContext, created.ID)

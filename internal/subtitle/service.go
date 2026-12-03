@@ -42,10 +42,9 @@ type Service struct {
 	// files serializes the check-then-write steps of Save, Delete and
 	// SyncExport so concurrent calls cannot duplicate a track or resurrect a
 	// deleted copy. Downloads stay outside it.
-	files      sync.Mutex
-	localRoots func(context.Context) ([]string, error)
-	autoMu     sync.Mutex
-	wake       chan struct{}
+	files  sync.Mutex
+	autoMu sync.Mutex
+	wake   chan struct{}
 }
 
 func NewService(db *ent.Client, finder *Finder, dir string, exportDir func() string, notifier MediaNotifier) *Service {
