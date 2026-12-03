@@ -22,6 +22,7 @@ const (
 // is its own PanAccount row, so writes update a single row and need no global
 // lock or in-memory mirror.
 type accountRecord struct {
+	Cookie    string
 	Provider  string
 	Tokens    pan.Tokens
 	Directory mountRecord
@@ -38,6 +39,7 @@ func recordOf(row *ent.PanAccount) accountRecord {
 	}
 	return accountRecord{
 		Provider: provider,
+		Cookie:   row.Cookie,
 		Tokens:   pan.Tokens{AccessToken: row.AccessToken, RefreshToken: row.RefreshToken, ExpiresAt: row.ExpiresAt},
 		Directory: mountRecord{
 			AccountID:        row.AccountID,
@@ -86,6 +88,9 @@ func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens 
 		SetExpiresAt(tokens.ExpiresAt).
 		OnConflictColumns(panaccount.FieldAccountID).
 		Update(func(u *ent.PanAccountUpsert) {
+			if provider == Provider115 {
+				u.SetCookie("")
+			}
 			u.UpdateAccessToken()
 			u.UpdateRefreshToken()
 			u.UpdateExpiresAt()
@@ -191,7 +196,11 @@ func (d *Drive) removeAccount(ctx context.Context, accountID string) error {
 	if accountID == "" {
 		return nil
 	}
-	removed, err := d.database.PanAccount.Delete().Where(panaccount.AccountID(accountID)).Exec(ctx)
+	return d.removeAccountWhere(ctx, accountID, d.database.PanAccount.Delete())
+}
+
+func (d *Drive) removeAccountWhere(ctx context.Context, accountID string, query *ent.PanAccountDelete) error {
+	removed, err := query.Where(panaccount.AccountID(accountID)).Exec(ctx)
 	d.invalidateAccountStatus(accountID)
 	if err != nil || removed == 0 {
 		return err
@@ -264,7 +273,7 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 	for _, row := range rows {
 		id := row.AccountID
 		record := recordOf(row)
-		if tokensNeedRefresh(record.Tokens) {
+		if record.Cookie == "" && tokensNeedRefresh(record.Tokens) {
 			if err := d.refreshAccountTokens(ctx, id); err != nil {
 				slog.Warn("refresh pan account tokens", "account", id, "provider", record.Provider, "error", err)
 				result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
@@ -279,7 +288,12 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
 			continue
 		}
-		account, err := client.Account(ctx, record.Tokens.AccessToken)
+		var account pan.Account
+		if record.Cookie != "" {
+			account, err = (&accountSession{drive: d, cookie: record.Cookie}).browseAccount(ctx)
+		} else {
+			account, err = client.Account(ctx, record.Tokens.AccessToken)
+		}
 		if err != nil {
 			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
 			continue
@@ -341,7 +355,7 @@ func (d *Drive) refreshExpiringAccounts(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		if tokensNeedRefresh(recordOf(row).Tokens) {
+		if row.Cookie == "" && tokensNeedRefresh(recordOf(row).Tokens) {
 			if err := d.refreshAccountTokens(ctx, row.AccountID); err != nil {
 				slog.Warn("refresh 115 account tokens", "account", row.AccountID, "error", err)
 			}

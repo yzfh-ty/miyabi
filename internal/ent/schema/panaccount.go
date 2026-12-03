@@ -24,6 +24,9 @@ func (PanAccount) Fields() []ent.Field {
 		field.String("provider").
 			Default("115").
 			Immutable(),
+		field.String("cookie").
+			Default("").
+			Sensitive(),
 		field.String("access_token").
 			Default("").
 			Sensitive(),

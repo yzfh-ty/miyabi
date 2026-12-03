@@ -21,6 +21,8 @@ const (
 	FieldAccountID = "account_id"
 	// FieldProvider holds the string denoting the provider field in the database.
 	FieldProvider = "provider"
+	// FieldCookie holds the string denoting the cookie field in the database.
+	FieldCookie = "cookie"
 	// FieldAccessToken holds the string denoting the access_token field in the database.
 	FieldAccessToken = "access_token"
 	// FieldRefreshToken holds the string denoting the refresh_token field in the database.
@@ -44,6 +46,7 @@ var Columns = []string{
 	FieldUpdatedAt,
 	FieldAccountID,
 	FieldProvider,
+	FieldCookie,
 	FieldAccessToken,
 	FieldRefreshToken,
 	FieldExpiresAt,
@@ -73,6 +76,8 @@ var (
 	AccountIDValidator func(string) error
 	// DefaultProvider holds the default value on creation for the "provider" field.
 	DefaultProvider string
+	// DefaultCookie holds the default value on creation for the "cookie" field.
+	DefaultCookie string
 	// DefaultAccessToken holds the default value on creation for the "access_token" field.
 	DefaultAccessToken string
 	// DefaultRefreshToken holds the default value on creation for the "refresh_token" field.
@@ -111,6 +116,11 @@ func ByAccountID(opts ...sql.OrderTermOption) OrderOption {
 // ByProvider orders the results by the provider field.
 func ByProvider(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldProvider, opts...).ToFunc()
+}
+
+// ByCookie orders the results by the cookie field.
+func ByCookie(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCookie, opts...).ToFunc()
 }
 
 // ByAccessToken orders the results by the access_token field.

@@ -74,6 +74,11 @@ func Provider(v string) predicate.PanAccount {
 	return predicate.PanAccount(sql.FieldEQ(FieldProvider, v))
 }
 
+// Cookie applies equality check predicate on the "cookie" field. It's identical to CookieEQ.
+func Cookie(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldEQ(FieldCookie, v))
+}
+
 // AccessToken applies equality check predicate on the "access_token" field. It's identical to AccessTokenEQ.
 func AccessToken(v string) predicate.PanAccount {
 	return predicate.PanAccount(sql.FieldEQ(FieldAccessToken, v))
@@ -312,6 +317,71 @@ func ProviderEqualFold(v string) predicate.PanAccount {
 // ProviderContainsFold applies the ContainsFold predicate on the "provider" field.
 func ProviderContainsFold(v string) predicate.PanAccount {
 	return predicate.PanAccount(sql.FieldContainsFold(FieldProvider, v))
+}
+
+// CookieEQ applies the EQ predicate on the "cookie" field.
+func CookieEQ(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldEQ(FieldCookie, v))
+}
+
+// CookieNEQ applies the NEQ predicate on the "cookie" field.
+func CookieNEQ(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldNEQ(FieldCookie, v))
+}
+
+// CookieIn applies the In predicate on the "cookie" field.
+func CookieIn(vs ...string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldIn(FieldCookie, vs...))
+}
+
+// CookieNotIn applies the NotIn predicate on the "cookie" field.
+func CookieNotIn(vs ...string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldNotIn(FieldCookie, vs...))
+}
+
+// CookieGT applies the GT predicate on the "cookie" field.
+func CookieGT(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldGT(FieldCookie, v))
+}
+
+// CookieGTE applies the GTE predicate on the "cookie" field.
+func CookieGTE(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldGTE(FieldCookie, v))
+}
+
+// CookieLT applies the LT predicate on the "cookie" field.
+func CookieLT(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldLT(FieldCookie, v))
+}
+
+// CookieLTE applies the LTE predicate on the "cookie" field.
+func CookieLTE(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldLTE(FieldCookie, v))
+}
+
+// CookieContains applies the Contains predicate on the "cookie" field.
+func CookieContains(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldContains(FieldCookie, v))
+}
+
+// CookieHasPrefix applies the HasPrefix predicate on the "cookie" field.
+func CookieHasPrefix(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldHasPrefix(FieldCookie, v))
+}
+
+// CookieHasSuffix applies the HasSuffix predicate on the "cookie" field.
+func CookieHasSuffix(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldHasSuffix(FieldCookie, v))
+}
+
+// CookieEqualFold applies the EqualFold predicate on the "cookie" field.
+func CookieEqualFold(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldEqualFold(FieldCookie, v))
+}
+
+// CookieContainsFold applies the ContainsFold predicate on the "cookie" field.
+func CookieContainsFold(v string) predicate.PanAccount {
+	return predicate.PanAccount(sql.FieldContainsFold(FieldCookie, v))
 }
 
 // AccessTokenEQ applies the EQ predicate on the "access_token" field.

@@ -10092,6 +10092,7 @@ type PanAccountMutation struct {
 	updated_at     *time.Time
 	account_id     *string
 	provider       *string
+	cookie         *string
 	access_token   *string
 	refresh_token  *string
 	expires_at     *time.Time
@@ -10344,6 +10345,42 @@ func (m *PanAccountMutation) OldProvider(ctx context.Context) (v string, err err
 // ResetProvider resets all changes to the "provider" field.
 func (m *PanAccountMutation) ResetProvider() {
 	m.provider = nil
+}
+
+// SetCookie sets the "cookie" field.
+func (m *PanAccountMutation) SetCookie(s string) {
+	m.cookie = &s
+}
+
+// Cookie returns the value of the "cookie" field in the mutation.
+func (m *PanAccountMutation) Cookie() (r string, exists bool) {
+	v := m.cookie
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCookie returns the old "cookie" field's value of the PanAccount entity.
+// If the PanAccount object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *PanAccountMutation) OldCookie(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCookie is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCookie requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCookie: %w", err)
+	}
+	return oldValue.Cookie, nil
+}
+
+// ResetCookie resets all changes to the "cookie" field.
+func (m *PanAccountMutation) ResetCookie() {
+	m.cookie = nil
 }
 
 // SetAccessToken sets the "access_token" field.
@@ -10609,7 +10646,7 @@ func (m *PanAccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *PanAccountMutation) Fields() []string {
-	fields := make([]string, 0, 10)
+	fields := make([]string, 0, 11)
 	if m.created_at != nil {
 		fields = append(fields, panaccount.FieldCreatedAt)
 	}
@@ -10621,6 +10658,9 @@ func (m *PanAccountMutation) Fields() []string {
 	}
 	if m.provider != nil {
 		fields = append(fields, panaccount.FieldProvider)
+	}
+	if m.cookie != nil {
+		fields = append(fields, panaccount.FieldCookie)
 	}
 	if m.access_token != nil {
 		fields = append(fields, panaccount.FieldAccessToken)
@@ -10656,6 +10696,8 @@ func (m *PanAccountMutation) Field(name string) (ent.Value, bool) {
 		return m.AccountID()
 	case panaccount.FieldProvider:
 		return m.Provider()
+	case panaccount.FieldCookie:
+		return m.Cookie()
 	case panaccount.FieldAccessToken:
 		return m.AccessToken()
 	case panaccount.FieldRefreshToken:
@@ -10685,6 +10727,8 @@ func (m *PanAccountMutation) OldField(ctx context.Context, name string) (ent.Val
 		return m.OldAccountID(ctx)
 	case panaccount.FieldProvider:
 		return m.OldProvider(ctx)
+	case panaccount.FieldCookie:
+		return m.OldCookie(ctx)
 	case panaccount.FieldAccessToken:
 		return m.OldAccessToken(ctx)
 	case panaccount.FieldRefreshToken:
@@ -10733,6 +10777,13 @@ func (m *PanAccountMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetProvider(v)
+		return nil
+	case panaccount.FieldCookie:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCookie(v)
 		return nil
 	case panaccount.FieldAccessToken:
 		v, ok := value.(string)
@@ -10845,6 +10896,9 @@ func (m *PanAccountMutation) ResetField(name string) error {
 		return nil
 	case panaccount.FieldProvider:
 		m.ResetProvider()
+		return nil
+	case panaccount.FieldCookie:
+		m.ResetCookie()
 		return nil
 	case panaccount.FieldAccessToken:
 		m.ResetAccessToken()

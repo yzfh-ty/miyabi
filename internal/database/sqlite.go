@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
@@ -48,7 +49,11 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	opts := []ent.Option{
 		ent.Driver(driver),
 		ent.Log(func(args ...any) {
-			slog.Debug(fmt.Sprint(args...))
+			// Ent debug output includes bound values even for sensitive fields.
+			message := fmt.Sprint(args...)
+			if !strings.Contains(message, "`pan_accounts`") {
+				slog.Debug(message)
+			}
 		}),
 	}
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {

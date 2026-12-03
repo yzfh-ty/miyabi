@@ -45,6 +45,7 @@ func (d *Drive) acceptLogin(ctx context.Context, session *loginSession, tokens p
 	if err := d.saveAccountTokens(ctx, account.ID, tokens, Provider115); err != nil {
 		return err
 	}
+	d.invalidateAccountStatus(account.ID)
 	d.bumpAccountCredential(account.ID)
 	d.bumpAccountAuthorization(account.ID)
 	d.mu.Lock()

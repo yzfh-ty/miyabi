@@ -8,12 +8,14 @@ import (
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/panaccount"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
 // accountSession is a 115 account session backed by the account registry, with
 // its own token cache/refresh and credential/authorization version guards.
 type accountSession struct {
+	cookie      string
 	drive       *Drive
 	client      Client
 	provider    string
@@ -109,7 +111,7 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 		next, err := client.RefreshToken(refreshContext, tokens.RefreshToken)
 		if err != nil {
 			if errors.Is(err, pan.ErrUnauthorized) {
-				_ = d.removeAccount(refreshContext, accountID)
+				_ = d.removeAccountWhere(refreshContext, accountID, d.database.PanAccount.Delete().Where(panaccount.CookieEQ(""), panaccount.RefreshTokenEQ(tokens.RefreshToken)))
 			}
 			return nil, fmt.Errorf("refresh pan credentials: %w", err)
 		}

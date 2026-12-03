@@ -53,6 +53,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { providerName } from '@/lib/source'
 import { PanDirectoryDialog } from '@/features/settings/pan-directory-dialog'
+import { CookieLoginDialog } from '@/features/settings/cookie-login-dialog'
 import { QrLoginDialog } from '@/features/settings/qr-login-dialog'
 import { SettingsLoading, SettingsSection } from '@/features/settings/shared'
 
@@ -275,6 +276,9 @@ function PanSourceCard({
         </CardAction>
       </CardHeader>
       <CardContent>
+        {provider === '115' ? (
+          <CookieLoginDialog accountID={accountID} onAuthorized={onBind} />
+        ) : null}
         {!accountID ? (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">未绑定账号</span>
@@ -320,7 +324,9 @@ function PanSourceCard({
               </Button>
             </div>
 
-            {profile ? <PanSpaceBlocks space={profile.space} /> : null}
+            {profile && (profile.space.total.bytes > 0 || profile.space.total.formatted) ? (
+              <PanSpaceBlocks space={profile.space} />
+            ) : null}
 
             <div className="flex items-center justify-between gap-2">
               <dl className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">

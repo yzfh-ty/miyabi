@@ -18,7 +18,7 @@ func (d *Drive) accountSessionFor(ctx context.Context, accountID string) (*accou
 	if err != nil {
 		return nil, err
 	}
-	if record.Tokens.AccessToken == "" {
+	if record.Tokens.AccessToken == "" && record.Cookie == "" {
 		return nil, pan.ErrUnauthorized
 	}
 	client, ok := d.providerClient(record.Provider)
@@ -30,7 +30,7 @@ func (d *Drive) accountSessionFor(ctx context.Context, accountID string) (*accou
 		return nil, err
 	}
 	return &accountSession{
-		drive: d, client: client, provider: record.Provider,
+		drive: d, client: client, provider: record.Provider, cookie: record.Cookie,
 		accountID: accountID, source: source,
 	}, nil
 }
@@ -45,9 +45,7 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 	if err != nil {
 		return AccountStatus{}, err
 	}
-	account, err := accountWithToken(ctx, session, func(token string) (pan.Account, error) {
-		return session.client.Account(ctx, token)
-	})
+	account, err := session.browseAccount(ctx)
 	if domain.IsKind(err, domain.KindRateLimited) {
 		status := AccountStatus{AccountID: accountID, Provider: session.provider, RateLimited: true}
 		if session.source.Directory.ID != "" {
@@ -107,9 +105,7 @@ func (d *Drive) FilesFor(ctx context.Context, accountID, directoryID string, pag
 	if err != nil {
 		return pan.FilePage{}, err
 	}
-	return accountWithToken(ctx, session, func(token string) (pan.FilePage, error) {
-		return session.client.List(ctx, token, directoryID, (page-1)*100, 100)
-	})
+	return session.browseFiles(ctx, directoryID, (page-1)*100, 100)
 }
 
 // SelectDirectoryForAccount mounts a media directory for a stored account.
@@ -124,9 +120,7 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 	if session.provider == Provider115 && !paired && (len(downloadID) > 0 || session.source.DownloadDirectory != nil) {
 		return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "请选择临时目录和整理后目录", nil)
 	}
-	files, err := accountWithToken(ctx, session, func(token string) (pan.FilePage, error) {
-		return session.client.List(ctx, token, directoryID, 0, 1)
-	})
+	files, err := session.browseFiles(ctx, directoryID, 0, 1)
 	if err != nil {
 		return domain.LibraryDirectory{}, fmt.Errorf("get media directory: %w", err)
 	}
@@ -152,9 +146,7 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 		if session.provider != Provider115 {
 			return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "双目录下载整理仅支持 115", nil)
 		}
-		staging, err := accountWithToken(ctx, session, func(token string) (pan.FilePage, error) {
-			return session.client.List(ctx, token, downloadID[0], 0, 1)
-		})
+		staging, err := session.browseFiles(ctx, downloadID[0], 0, 1)
 		if err != nil {
 			return domain.LibraryDirectory{}, fmt.Errorf("get download directory: %w", err)
 		}
