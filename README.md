@@ -1,4 +1,8 @@
-# Miyabi
+# Miyabi Cookie
+
+本项目从 [Miyabi 的 `emby-proxy` 分支](https://github.com/yzfh-ty/miyabi/tree/5d1462ff7defecfaaf2995a55e363dd68f65e4e6) 独立维护。迁移基线是 `5d1462ff`，保留原有数据库结构、STRM 播放地址和导出目录格式。
+
+115 Cookie 接入是后续开发目标。当前版本沿用基线的 115 OpenAPI 实现。下文的发布镜像和部署示例来自原项目；本项目尚未发布独立镜像。
 
 一站式 Jav 管理平台。
 
