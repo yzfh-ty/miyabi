@@ -101,19 +101,29 @@ func TestManagerLifecyclePersistsAndHotRebinds(t *testing.T) {
 		t.Fatal("accepted listen address matching main listen")
 	}
 
-	// Bind failure reports error and records LastError.
+	// Bind failure while already running must preserve the healthy previous
+	// listener and persisted settings instead of tearing them down.
 	if _, err := mgr.Update(t.Context(), Settings{Enabled: true, Listen: failAddr}); err == nil {
 		t.Fatal("bind failure was ignored")
 	}
 	st, _ = mgr.Status(t.Context())
-	if st.Running || st.LastError == "" {
-		t.Fatalf("expected not running with last_error after failed bind: %+v", st)
+	if !st.Running || st.Listen != ":8092" || st.ListenAddress != ":8092" {
+		t.Fatalf("failed rebind disrupted healthy running proxy: %+v", st)
 	}
 
 	// Disabling clears running state cleanly.
 	st, err = mgr.Update(t.Context(), Settings{Enabled: false, Listen: ":8092"})
 	if err != nil || st.Running || st.Enabled {
 		t.Fatalf("disable status = %+v, %v", st, err)
+	}
+
+	// Bind failure when stopped records LastError and leaves proxy stopped.
+	if _, err := mgr.Update(t.Context(), Settings{Enabled: true, Listen: failAddr}); err == nil {
+		t.Fatal("bind failure from stopped state was ignored")
+	}
+	st, _ = mgr.Status(t.Context())
+	if st.Running || st.LastError == "" {
+		t.Fatalf("expected stopped with last_error after failed start: %+v", st)
 	}
 
 	// Reloading from DB restores persisted listen address.

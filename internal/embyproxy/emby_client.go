@@ -2,6 +2,7 @@ package embyproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -91,20 +92,17 @@ func (c *itemCache) set(key string, item embyItem, now time.Time) {
 	c.entries[key] = cachedEmbyItem{item: item, expiresAt: now.Add(itemCacheTTL)}
 }
 
-// queryEmbyItem fetches Path and MediaSources for an item ID from Emby,
-// caching hits briefly so consecutive playback/Range requests avoid redundant calls.
+// queryEmbyItem fetches Path and MediaSources for an item ID from Emby using
+// the caller's token, caching hits per-token so consecutive playback/Range
+// requests avoid redundant calls without sharing cache across callers.
 func (p *Proxy) queryEmbyItem(ctx context.Context, cfg emby.Config, itemID, apiKey string) (embyItem, bool, error) {
 	itemID = strings.TrimSpace(itemID)
-	if itemID == "" || cfg.ServerURL == "" {
+	apiKey = strings.TrimSpace(apiKey)
+	if itemID == "" || cfg.ServerURL == "" || apiKey == "" {
 		return embyItem{}, false, nil
 	}
-	if apiKey == "" {
-		apiKey = cfg.APIKey
-	}
-	if apiKey == "" {
-		return embyItem{}, false, nil
-	}
-	cacheKey := cfg.ServerURL + "|" + itemID
+	tokenHash := sha256.Sum256([]byte(apiKey))
+	cacheKey := fmt.Sprintf("%s|%s|%x", cfg.ServerURL, itemID, tokenHash[:8])
 	now := p.now()
 	if item, ok := p.items.get(cacheKey, now); ok {
 		return item, true, nil
@@ -217,6 +215,9 @@ func extractAuthQueryPair(rawURL string, r *http.Request) string {
 		}
 		if v := queryParamFold(q, "x-emby-token"); v != "" {
 			return "X-Emby-Token=" + url.QueryEscape(v)
+		}
+		if token := extractAPIKey(r, ""); token != "" {
+			return "X-Emby-Token=" + url.QueryEscape(token)
 		}
 	}
 	return ""

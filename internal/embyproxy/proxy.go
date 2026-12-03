@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/emby"
 	"github.com/ppxb/miyabi/internal/export"
 )
@@ -232,7 +233,13 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, cfg em
 	}
 
 	mediaSourceID := queryParamFold(r.URL.Query(), "mediasourceid")
-	apiKey := extractAPIKey(r, cfg.APIKey)
+	apiKey := extractAPIKey(r, "")
+	if apiKey == "" {
+		// Never fall back to the configured admin API key for unauthenticated
+		// requests; let upstream Emby enforce authentication.
+		p.upstreamProxy(target).ServeHTTP(w, r)
+		return
+	}
 
 	redirectURL, ok, err := p.resolveRedirectURL(r.Context(), cfg, itemID, mediaSourceID, apiKey, r.UserAgent(), r.Host)
 	if err != nil {
@@ -279,14 +286,18 @@ func (p *Proxy) resolveRedirectURL(ctx context.Context, cfg emby.Config, itemID,
 	}
 
 	// Priority 1: Miyabi-managed 115/Guangya .strm -> resolve fresh CDN URL in-process
-	// using the client's exact User-Agent.
+	// using the client's exact User-Agent. Skip local: file IDs so Emby handles local playback.
 	if fileID := export.ParseSTRMFileID(rawTarget); fileID != "" {
-		if p.relay == nil {
+		if strings.HasPrefix(fileID, domain.LocalFileIDPrefix) || p.relay == nil {
 			return "", false, nil
 		}
 		streamURL, err := p.relay.StreamURL(ctx, fileID, userAgent)
 		if err != nil {
 			return "", false, fmt.Errorf("resolve strm file %s: %w", fileID, err)
+		}
+		streamURL = strings.TrimSpace(streamURL)
+		if streamURL == "" {
+			return "", false, nil
 		}
 		return streamURL, true, nil
 	}
@@ -332,7 +343,7 @@ func selectMediaSource(item embyItem, mediaSourceID string) (embyMediaSource, bo
 }
 
 func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, cfg emby.Config, target *url.URL, pathItemID string) {
-	apiKey := extractAPIKey(r, cfg.APIKey)
+	apiKey := extractAPIKey(r, "")
 	authPair := extractAuthQueryPair("", r)
 
 	rp := &httputil.ReverseProxy{
@@ -438,20 +449,32 @@ func (p *Proxy) rewritePlaybackInfo(ctx context.Context, cfg emby.Config, pathIt
 func (p *Proxy) isRedirectableMediaSource(ctx context.Context, cfg emby.Config, itemID, sourceID, apiKey string, src map[string]any) bool {
 	srcPath := stringField(src, "Path")
 	protocol := stringField(src, "Protocol")
-	if export.ParseSTRMFileID(srcPath) != "" {
-		return true
+	if fileID := export.ParseSTRMFileID(srcPath); fileID != "" {
+		return !strings.HasPrefix(fileID, domain.LocalFileIDPrefix)
 	}
 	if strings.EqualFold(protocol, "Http") && (strings.HasPrefix(srcPath, "http://") || strings.HasPrefix(srcPath, "https://")) {
 		return true
 	}
 	if strings.HasSuffix(strings.ToLower(srcPath), ".strm") {
-		return true
+		return p.isCloudSTRMPath(cfg, srcPath)
 	}
 	item, found, err := p.lookupItemForStream(ctx, cfg, itemID, sourceID, apiKey)
 	if err != nil || !found {
 		return false
 	}
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(item.Path)), ".strm")
+	if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(item.Path)), ".strm") {
+		return false
+	}
+	return p.isCloudSTRMPath(cfg, item.Path)
+}
+
+func (p *Proxy) isCloudSTRMPath(cfg emby.Config, strmPath string) bool {
+	if content, ok := p.readSTRMTarget(cfg, strmPath); ok {
+		if fileID := export.ParseSTRMFileID(content); strings.HasPrefix(fileID, domain.LocalFileIDPrefix) {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Proxy) handleBaseHTMLPlayer(w http.ResponseWriter, r *http.Request, target *url.URL) {
@@ -460,6 +483,8 @@ func (p *Proxy) handleBaseHTMLPlayer(w http.ResponseWriter, r *http.Request, tar
 			pr.SetURL(target)
 			pr.SetXForwarded()
 			pr.Out.Header.Del("Accept-Encoding")
+			pr.Out.Header.Del("If-None-Match")
+			pr.Out.Header.Del("If-Modified-Since")
 		},
 		Transport: p.transport,
 		ModifyResponse: func(resp *http.Response) error {
@@ -477,6 +502,9 @@ func (p *Proxy) handleBaseHTMLPlayer(w http.ResponseWriter, r *http.Request, tar
 				[]byte("null"),
 			)
 			resp.Header.Del("Content-Encoding")
+			resp.Header.Del("ETag")
+			resp.Header.Del("Last-Modified")
+			resp.Header.Set("Cache-Control", "no-cache")
 			resp.Header.Set("Content-Length", strconv.Itoa(len(patched)))
 			resp.ContentLength = int64(len(patched))
 			resp.Body = io.NopCloser(bytes.NewReader(patched))

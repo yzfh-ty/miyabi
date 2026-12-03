@@ -104,9 +104,13 @@ type Manager struct {
 	listenFn   func(network, address string) (net.Listener, error)
 	proxy      *Proxy
 
+	// opMu serializes Start, Update, and Close lifecycle transitions.
+	opMu sync.Mutex
+
 	mu         sync.Mutex
 	settings   Settings
 	running    bool
+	closed     bool
 	listenAddr string
 	lastError  string
 	server     *http.Server
@@ -204,13 +208,21 @@ func (m *Manager) effectiveEmbyConfig(ctx context.Context) (emby.Config, error) 
 // Start activates the proxy listener if enabled in settings. Errors binding the
 // port are logged and stored in Status.LastError instead of aborting app startup.
 func (m *Manager) Start(ctx context.Context) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	m.baseCtx = ctx
 	m.started = true
 	enabled := m.settings.Enabled
 	listen := m.settings.Listen
+	running := m.running
 	m.mu.Unlock()
-	if enabled {
+	if enabled && !running {
 		if err := m.startServer(listen); err != nil {
 			m.logger.ErrorContext(ctx, "start Emby 302 reverse proxy failed", "address", listen, "error", err)
 		}
@@ -219,7 +231,12 @@ func (m *Manager) Start(ctx context.Context) {
 
 // Close gracefully shuts down the proxy server if running.
 func (m *Manager) Close() {
+	m.opMu.Lock()
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
 	m.stopServer()
+	m.opMu.Unlock()
 	m.wg.Wait()
 }
 
@@ -254,16 +271,46 @@ func (m *Manager) Update(ctx context.Context, next Settings) (Status, error) {
 			return Status{}, domain.E(domain.KindInvalid, "启用反代前请填写上游 Emby 地址（或先在上方 Emby 设置中配置服务器地址）", nil)
 		}
 	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return Status{}, domain.E(domain.KindInvalid, "Emby 反代管理器已关闭", nil)
+	}
+	prev := m.settings
+	started := m.started
+	running := m.running
+	m.mu.Unlock()
+
+	// Pre-bind a new listener before persisting or tearing down the previous
+	// listener so a failed bind leaves a healthy running proxy untouched.
+	var newListener net.Listener
+	if started && next.Enabled && (!running || prev.Listen != next.Listen) {
+		ln, err := m.listenFn("tcp", next.Listen)
+		if err != nil {
+			if !running {
+				m.mu.Lock()
+				m.lastError = err.Error()
+				m.mu.Unlock()
+			}
+			return Status{}, domain.E(domain.KindInvalid, fmt.Sprintf("反代端口 %s 启动失败: %v", next.Listen, err), err)
+		}
+		newListener = ln
+	}
+
 	if m.db != nil {
 		if err := database.SaveSetting(ctx, m.db, SettingKey, next); err != nil {
+			if newListener != nil {
+				_ = newListener.Close()
+			}
 			return Status{}, fmt.Errorf("save emby proxy setting: %w", err)
 		}
 	}
 
 	m.mu.Lock()
-	prev := m.settings
-	started := m.started
-	running := m.running
 	m.settings = next
 	m.lastError = ""
 	m.mu.Unlock()
@@ -271,11 +318,9 @@ func (m *Manager) Update(ctx context.Context, next Settings) (Status, error) {
 	if started {
 		if !next.Enabled {
 			m.stopServer()
-		} else if !running || prev.Listen != next.Listen {
+		} else if newListener != nil {
 			m.stopServer()
-			if err := m.startServer(next.Listen); err != nil {
-				return Status{}, domain.E(domain.KindInvalid, fmt.Sprintf("反代端口 %s 启动失败: %v", next.Listen, err), err)
-			}
+			m.serveListener(next.Listen, newListener)
 		}
 	}
 	return m.Status(ctx)
@@ -291,7 +336,11 @@ func (m *Manager) startServer(addr string) error {
 		m.mu.Unlock()
 		return err
 	}
+	m.serveListener(addr, ln)
+	return nil
+}
 
+func (m *Manager) serveListener(addr string, ln net.Listener) {
 	m.mu.Lock()
 	baseCtx := m.baseCtx
 	if baseCtx == nil {
@@ -331,7 +380,6 @@ func (m *Manager) startServer(addr string) error {
 			m.logger.Info("Emby 302 reverse proxy stopped", "address", addr)
 		}
 	}()
-	return nil
 }
 
 func (m *Manager) stopServer() {

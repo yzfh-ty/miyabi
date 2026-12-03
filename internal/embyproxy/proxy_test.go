@@ -156,8 +156,8 @@ func TestEmbyProxyRedirectsExternalHTTPStrmAndPreventsLoop(t *testing.T) {
 		Transport: transport,
 	})
 
-	// External HTTP .strm redirects directly.
-	req := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/88/stream?MediaSourceId=88", nil)
+	// External HTTP .strm redirects directly when caller is authenticated.
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/88/stream?MediaSourceId=88&api_key=user-tok", nil)
 	rec := httptest.NewRecorder()
 	proxy.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://115helper.example/302/pickcode123" {
@@ -165,7 +165,7 @@ func TestEmbyProxyRedirectsExternalHTTPStrmAndPreventsLoop(t *testing.T) {
 	}
 
 	// Self-pointing URL must NOT 302 loop; falls back to upstream Emby.
-	loopReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/99/stream?MediaSourceId=99", nil)
+	loopReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/99/stream?MediaSourceId=99&api_key=user-tok", nil)
 	loopRec := httptest.NewRecorder()
 	proxy.ServeHTTP(loopRec, loopReq)
 	if loopRec.Code != http.StatusOK || loopRec.Body.String() != "proxied-from-emby" {
@@ -227,7 +227,7 @@ func TestEmbyProxyReadsDiskSTRMWhenEmbyReportsFilePathAndRejectsTraversal(t *tes
 		Transport: transport,
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/200/stream?MediaSourceId=200", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/200/stream?MediaSourceId=200&api_key=user-tok", nil)
 	rec := httptest.NewRecorder()
 	proxy.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://cdn.115.example/disk.mp4" {
@@ -235,7 +235,7 @@ func TestEmbyProxyReadsDiskSTRMWhenEmbyReportsFilePathAndRejectsTraversal(t *tes
 	}
 
 	// File outside LocalDir must NOT be read; falls back to upstream Emby.
-	badReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/201/stream?MediaSourceId=201", nil)
+	badReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/201/stream?MediaSourceId=201&api_key=user-tok", nil)
 	badRec := httptest.NewRecorder()
 	proxy.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusOK || badRec.Body.String() != "upstream-fallback" {
@@ -392,5 +392,180 @@ func TestEmbyProxyReturns503WhenEmbyUnconfigured(t *testing.T) {
 	proxy.ServeHTTP(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d, want 503", rec.Code)
+	}
+}
+
+func TestEmbyProxyEnforcesCallerAuthAndIsolatesCachePerToken(t *testing.T) {
+	relay := &stubRelay{urls: map[string]string{"fid-auth": "https://cdn.115.example/secret.mp4"}}
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		token := r.URL.Query().Get("api_key")
+		if token == "" {
+			token = r.Header.Get("X-Emby-Token")
+		}
+		if token != "valid-user-token" {
+			return textResponse(http.StatusUnauthorized, "text/plain", "unauthorized"), nil
+		}
+		if strings.HasSuffix(r.URL.Path, "/Items") {
+			return jsonResponse(http.StatusOK, `{
+				"Items": [{
+					"Id": "77",
+					"Path": "/media/ABP/ABP-077/ABP-077.strm",
+					"MediaSources": [{"Id": "77", "Protocol": "Http", "Path": "http://miyabi:8080/api/strm/play/fid-auth"}]
+				}]
+			}`), nil
+		}
+		return textResponse(http.StatusOK, "video/mp4", "upstream"), nil
+	})
+	proxy := New(Options{
+		Config: func(context.Context) (emby.Config, error) {
+			return emby.Config{ServerURL: "http://emby.internal:8096", APIKey: "admin-key-must-not-leak"}, nil
+		},
+		Relay:     relay,
+		Transport: transport,
+	})
+
+	// 1. Authenticated user warms item cache and receives 302.
+	okReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/77/stream?api_key=valid-user-token", nil)
+	okRec := httptest.NewRecorder()
+	proxy.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusFound {
+		t.Fatalf("valid caller status=%d, want 302", okRec.Code)
+	}
+
+	// 2. Unauthenticated request must NOT use admin key or cached item; Emby returns 401.
+	anonReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Items/77/Download", nil)
+	anonRec := httptest.NewRecorder()
+	proxy.ServeHTTP(anonRec, anonReq)
+	if anonRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated caller status=%d location=%q, want 401", anonRec.Code, anonRec.Header().Get("Location"))
+	}
+
+	// 3. Different invalid token must NOT hit valid user's cache; Emby returns 401.
+	badReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/77/stream?api_key=forged-token", nil)
+	badRec := httptest.NewRecorder()
+	proxy.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged token status=%d location=%q, want 401", badRec.Code, badRec.Header().Get("Location"))
+	}
+}
+
+func TestEmbyProxyPreservesHeaderTokenInPlaybackInfoAndSkipsLocalAndEmptyURL(t *testing.T) {
+	relay := &stubRelay{urls: map[string]string{"fid-empty": ""}}
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/Items") {
+			if r.URL.Query().Get("Ids") == "300" {
+				return jsonResponse(http.StatusOK, `{
+					"Items": [{
+						"Id": "300",
+						"Path": "/media/local.strm",
+						"MediaSources": [{"Id": "300", "Protocol": "Http", "Path": "http://miyabi:8080/api/strm/play/local-abc"}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{
+				"Items": [{
+					"Id": "301",
+					"Path": "/media/empty.strm",
+					"MediaSources": [{"Id": "301", "Protocol": "Http", "Path": "http://miyabi:8080/api/strm/play/fid-empty"}]
+				}]
+			}`), nil
+		}
+		if strings.HasSuffix(r.URL.Path, "/PlaybackInfo") {
+			return jsonResponse(http.StatusOK, `{
+				"MediaSources": [
+					{
+						"Id": "ms-cloud",
+						"ItemId": "302",
+						"Protocol": "Http",
+						"Path": "http://miyabi:8080/api/strm/play/fid-cloud",
+						"SupportsTranscoding": true,
+						"TranscodingUrl": "/videos/302/master.m3u8"
+					},
+					{
+						"Id": "ms-local",
+						"ItemId": "300",
+						"Protocol": "Http",
+						"Path": "http://miyabi:8080/api/strm/play/local-abc",
+						"SupportsTranscoding": true,
+						"TranscodingUrl": "/videos/300/master.m3u8"
+					}
+				]
+			}`), nil
+		}
+		return textResponse(http.StatusOK, "video/mp4", "upstream-fallback"), nil
+	})
+	proxy := New(Options{
+		Config: func(context.Context) (emby.Config, error) {
+			return emby.Config{ServerURL: "http://emby.internal:8096"}, nil
+		},
+		Relay:     relay,
+		Transport: transport,
+	})
+
+	// Header-only auth token on PlaybackInfo must be carried into rewritten DirectStreamUrl,
+	// while local: STRM keeps transcoding enabled.
+	pbReq := httptest.NewRequest(http.MethodPost, "http://proxy.local:8091/Items/302/PlaybackInfo", strings.NewReader(`{}`))
+	pbReq.Header.Set("X-Emby-Authorization", `MediaBrowser Client="Emby Web", Token="hdr-tok-9"`)
+	pbRec := httptest.NewRecorder()
+	proxy.ServeHTTP(pbRec, pbReq)
+	var pb struct {
+		MediaSources []map[string]any `json:"MediaSources"`
+	}
+	if err := json.Unmarshal(pbRec.Body.Bytes(), &pb); err != nil {
+		t.Fatal(err)
+	}
+	if got := pb.MediaSources[0]["DirectStreamUrl"]; got != "/Videos/302/stream?MediaSourceId=ms-cloud&Static=true&X-Emby-Token=hdr-tok-9" {
+		t.Fatalf("header token lost in DirectStreamUrl: %v", got)
+	}
+	if pb.MediaSources[1]["SupportsTranscoding"] != true {
+		t.Fatalf("local: STRM transcoding disabled unexpectedly: %+v", pb.MediaSources[1])
+	}
+
+	// local: STRM stream must pass through to Emby without calling relay.
+	localReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/300/stream?api_key=tok", nil)
+	localRec := httptest.NewRecorder()
+	proxy.ServeHTTP(localRec, localReq)
+	if localRec.Code != http.StatusOK || relay.callCount != 0 {
+		t.Fatalf("local: STRM status=%d relayCalls=%d, want 200 / 0", localRec.Code, relay.callCount)
+	}
+
+	// Empty stream URL from relay must NOT issue 302 loop; falls back to upstream.
+	emptyReq := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/Videos/301/stream?api_key=tok", nil)
+	emptyRec := httptest.NewRecorder()
+	proxy.ServeHTTP(emptyRec, emptyReq)
+	if emptyRec.Code != http.StatusOK || emptyRec.Body.String() != "upstream-fallback" {
+		t.Fatalf("empty streamURL caused redirect: status=%d location=%q", emptyRec.Code, emptyRec.Header().Get("Location"))
+	}
+}
+
+func TestEmbyProxyStripsConditionalHeadersOnBaseHTMLPlayer(t *testing.T) {
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "" {
+			t.Errorf("conditional headers were not stripped: inm=%q ims=%q", r.Header.Get("If-None-Match"), r.Header.Get("If-Modified-Since"))
+		}
+		resp := textResponse(
+			http.StatusOK,
+			"application/javascript",
+			`return mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"`,
+		)
+		resp.Header.Set("ETag", `"v1"`)
+		return resp, nil
+	})
+	proxy := New(Options{
+		Config: func(context.Context) (emby.Config, error) {
+			return emby.Config{ServerURL: "http://emby.internal:8096"}, nil
+		},
+		Transport: transport,
+	})
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local:8091/web/modules/htmlvideoplayer/basehtmlplayer.js", nil)
+	req.Header.Set("If-None-Match", `"v1"`)
+	req.Header.Set("If-Modified-Since", "Wed, 21 Oct 2015 07:28:00 GMT")
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "return null") {
+		t.Fatalf("patched body missing: %d %q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("ETag") != "" || rec.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("cache headers not normalized: etag=%q cc=%q", rec.Header().Get("ETag"), rec.Header().Get("Cache-Control"))
 	}
 }

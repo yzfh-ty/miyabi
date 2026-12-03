@@ -133,10 +133,29 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 		return Track{}, err
 	}
 	kind := subtitlemeta.Kind{Language: language, Version: versionOf(offer.Version), Format: offer.Format}
+	targets, targetErr := s.targets(ctx, movieID, record.Code)
+	if targetErr != nil {
+		slog.WarnContext(ctx, "resolve subtitle targets", "error", targetErr)
+	}
+	stem := nfo.FileStem(record.Code)
+	part := 0
+	if len(targets) > 1 {
+		if p := subtitlePartNumber(offer.Name); p > 0 {
+			part = p
+			stem = fmt.Sprintf("%s-cd%d", stem, p)
+		}
+	}
+	target := subtitlemeta.Target{Dir: filepath.Join(s.dir, strconv.Itoa(movieID)), Stem: stem}
+	destination := target.Path(kind)
 	s.files.Lock()
 	defer s.files.Unlock()
-	existing, err := s.db.Subtitle.Query().Where(subtitle.MovieIDEQ(movieID), subtitle.LanguageEQ(string(kind.Language)),
-		subtitle.VersionTagEQ(string(kind.Version)), subtitle.FormatEQ(kind.Format)).First(ctx)
+	var existing *ent.Subtitle
+	if part > 0 {
+		existing, err = s.db.Subtitle.Query().Where(subtitle.MovieIDEQ(movieID), subtitle.StoragePathEQ(destination)).First(ctx)
+	} else {
+		existing, err = s.db.Subtitle.Query().Where(subtitle.MovieIDEQ(movieID), subtitle.LanguageEQ(string(kind.Language)),
+			subtitle.VersionTagEQ(string(kind.Version)), subtitle.FormatEQ(kind.Format)).First(ctx)
+	}
 	if err != nil && !ent.IsNotFound(err) {
 		return Track{}, fmt.Errorf("check movie subtitles: %w", err)
 	}
@@ -146,8 +165,6 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 		}
 		return Track{}, domain.E(domain.KindConflict, "已有相同语言、版本和格式的字幕，请先删除后再下载", nil)
 	}
-	target := subtitlemeta.Target{Dir: filepath.Join(s.dir, strconv.Itoa(movieID)), Stem: nfo.FileStem(record.Code)}
-	destination := target.Path(kind)
 	if existing != nil && existing.StoragePath == destination && fileExists(destination) {
 		if err := os.Rename(destination, destination+".invalid-"+strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
 			return Track{}, err
@@ -174,10 +191,6 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 	}
 	// The track is saved either way; a failed copy is restored by the next
 	// export's SyncExport rather than reported as a failed download.
-	targets, targetErr := s.targets(ctx, movieID, record.Code)
-	if targetErr != nil {
-		slog.WarnContext(ctx, "resolve subtitle targets", "error", targetErr)
-	}
 	for _, target := range targets {
 		if len(targets) > 1 && !trackMatchesPartTarget(offer.Name, target.Stem) {
 			continue

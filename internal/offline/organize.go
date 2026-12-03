@@ -191,8 +191,12 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 	for code, plan := range plans {
 		var pending []download.OrganizeFile
 		videoFailed := false
+		retryableVideoFailed := false
 		for _, selected := range plan {
 			if selected.Subtitle && videoFailed {
+				if retryableVideoFailed {
+					pending = append(pending, selected)
+				}
 				continue
 			}
 			files, err := s.drive.OrganizeOffline(ctx, source, source.Directory.ID, code, []download.OrganizeFile{selected})
@@ -205,6 +209,9 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 					videoFailed = true
 				}
 				if !permanentOrganizeError(err) || errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
+					if !selected.Subtitle {
+						retryableVideoFailed = true
+					}
 					pending = append(pending, selected)
 				} else {
 					rejected[code] = append(rejected[code], selected)
@@ -498,7 +505,7 @@ func enqueueOrganizedScrapes(ctx context.Context, tx *ent.Tx, libSource domain.L
 	organizedSource.DownloadDirectory = nil
 	jobs := make([]scan.ScrapeJob, 0, len(movies))
 	for _, film := range movies {
-		if film == nil || film.ScrapeStatus != movie.ScrapeStatusPending {
+		if film == nil {
 			continue
 		}
 		jobs = append(jobs, scan.ScrapeJob{

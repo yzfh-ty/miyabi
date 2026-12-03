@@ -191,6 +191,26 @@ func TestAutoChineseMultiPartDownloadsMatchingPartSubtitles(t *testing.T) {
 	if !validSubtitle(filepath.Join(dir, "ABP-123-cd2.zh-TW.srt"), "srt") {
 		t.Fatal("cd2 traditional Chinese subtitle missing")
 	}
+	// Primary copies must survive removal of the Emby export directory and be
+	// restored cleanly by SyncExport.
+	if err := os.Remove(filepath.Join(dir, "ABP-123-cd1.zh-CN.srt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.SyncExport(t.Context(), f.movieID); err != nil {
+		t.Fatalf("SyncExport after removal: %v", err)
+	}
+	if !validSubtitle(filepath.Join(dir, "ABP-123-cd1.zh-CN.srt"), "srt") {
+		t.Fatal("cd1 subtitle was not restored from primary copy by SyncExport")
+	}
+	// Manually saving a part-2 zh-CN track must not conflict with part-1 zh-CN.
+	if _, err := f.service.Save(t.Context(), f.movieID, Offer{
+		Provider: "test", Name: "ABP-123-cd2", URL: publicHost + "/cd1.srt", Format: "srt", Language: "zh-CN",
+	}); err != nil {
+		t.Fatalf("manual part-2 zh-CN save conflicted with part-1: %v", err)
+	}
+	if !validSubtitle(filepath.Join(dir, "ABP-123-cd2.zh-CN.srt"), "srt") {
+		t.Fatal("manual part-2 zh-CN subtitle not exported")
+	}
 	repeat, err := f.service.EnsureChinese(t.Context(), f.movieID)
 	if err != nil || repeat.Status != "existing" {
 		t.Fatalf("multi-part repeat = %+v, %v", repeat, err)

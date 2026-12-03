@@ -77,6 +77,7 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
     form.force_direct !== initial.force_direct ||
     form.disable_cors !== initial.disable_cors
 
+  const needsRetry = form.enabled && status.enabled && !status.running
   const disabled = updateProxy.isPending
 
   function updateField<K extends keyof EmbyProxyFormData>(key: K, value: EmbyProxyFormData[K]) {
@@ -240,13 +241,13 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
           </SettingRow>
 
           <SettingsActions>
-            <Button type="button" disabled={disabled || !isDirty} onClick={handleSave}>
+            <Button type="button" disabled={disabled || (!isDirty && !needsRetry)} onClick={handleSave}>
               {updateProxy.isPending ? (
                 <Spinner data-icon="inline-start" />
               ) : (
                 <SaveIcon data-icon="inline-start" />
               )}
-              保存并生效
+              {needsRetry && !isDirty ? '重试启动' : '保存并生效'}
             </Button>
           </SettingsActions>
         </>

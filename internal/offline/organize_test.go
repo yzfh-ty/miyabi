@@ -13,6 +13,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain/download"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/pan"
 )
@@ -853,5 +854,64 @@ func TestOrganizedDownloadEnqueuesScrape(t *testing.T) {
 	}
 	if got := s.database.Task.Query().CountX(t.Context()) - baseline; got != 1 {
 		t.Fatalf("expected 1 auto-enqueued scrape task after organizing, got %d", got)
+	}
+}
+
+func TestOrganizedDownloadEnqueuesScrapeForAlreadyDoneMovie(t *testing.T) {
+	s, client, _, _ := cloudOfflineFixture(t)
+	s.database.Movie.Create().SetCode("ABP-001").SetScrapeStatus(movie.ScrapeStatusDone).ExecX(t.Context())
+	baseline := s.database.Task.Query().CountX(t.Context())
+
+	if _, err := s.AddForAccount(t.Context(), "100", "ABP-001", offlineHashA); err != nil {
+		t.Fatal(err)
+	}
+	client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{{Hash: offlineHashA, Status: pan.OfflineStatusDone, FileID: "30", Progress: 100}}}, nil
+	}
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.database.Task.Query().CountX(t.Context()) - baseline; got != 1 {
+		t.Fatalf("expected 1 re-export scrape task for already-Done movie, got %d", got)
+	}
+}
+
+func TestStagingRetryPreservesCompanionSubtitle(t *testing.T) {
+	s, client, files, source, _ := stagingFixture(t)
+	delete(files, "41")
+	delete(files, "42")
+	files["70"] = pan.File{ID: "70", ParentID: "10", Name: "ABP-003", IsDirectory: true, Complete: true}
+	files["71"] = pan.File{ID: "71", ParentID: "70", Name: "ABP-003.mp4", Size: domain.MinVideoSize, Complete: true}
+	files["72"] = pan.File{ID: "72", ParentID: "70", Name: "ABP-003.zh-CN.srt", Size: 2048, Complete: true}
+
+	plans, err := s.drive.PlanStagingOrganize(t.Context(), source)
+	if err != nil || len(plans["ABP-003"]) != 2 {
+		t.Fatalf("expected video + subtitle plan, got %+v err=%v", plans, err)
+	}
+
+	origMove := client.move
+	failOnce := true
+	client.move = func(ctx context.Context, token, fileID, targetID string) error {
+		if failOnce && fileID == "71" {
+			failOnce = false
+			return domain.E(domain.KindBusy, "115 rate limit", nil)
+		}
+		return origMove(ctx, token, fileID, targetID)
+	}
+
+	cp, err := s.resumeStagingPlans(t.Context(), stagingCheckpoint{Source: source, Plans: plans})
+	if err == nil || len(cp.Plans["ABP-003"]) != 2 {
+		t.Fatalf("expected both video and companion subtitle preserved for retry, got cp=%+v err=%v", cp, err)
+	}
+
+	cp, err = s.resumeStagingPlans(t.Context(), cp)
+	if err != nil || len(cp.Plans) != 0 {
+		t.Fatalf("retry failed: cp=%+v err=%v", cp, err)
+	}
+	if files["71"].ParentID == "70" || files["72"].ParentID == "70" {
+		t.Fatalf("video or companion subtitle was not moved on retry: video=%+v sub=%+v", files["71"], files["72"])
+	}
+	if _, exists := files["70"]; exists {
+		t.Fatal("staging container should have been cleaned up after retry succeeded")
 	}
 }

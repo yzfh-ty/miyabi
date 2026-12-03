@@ -7,11 +7,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"entgo.io/ent/dialect/sql"
-	"github.com/ppxb/miyabi/internal/atomicfile"
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
@@ -380,20 +380,22 @@ func (s *Service) savePartSubtitle(ctx context.Context, movieID int, target subt
 		return Track{}, err
 	}
 	kind := subtitlemeta.Kind{Language: language, Version: versionOf(offer.Version), Format: offer.Format}
-	destination := target.Path(kind)
+	storageTarget := subtitlemeta.Target{Dir: filepath.Join(s.dir, strconv.Itoa(movieID)), Stem: target.Stem}
+	storagePath := storageTarget.Path(kind)
+	exportPath := target.Path(kind)
 	s.files.Lock()
 	defer s.files.Unlock()
-	if _, err := os.Lstat(destination); err == nil {
-		if validSubtitle(destination, kind.Format) {
-			return Track{}, fmt.Errorf("字幕目标已存在，保留原文件: %s", destination)
+	if _, err := os.Lstat(exportPath); err == nil {
+		if validSubtitle(exportPath, kind.Format) {
+			return Track{}, fmt.Errorf("字幕目标已存在，保留原文件: %s", exportPath)
 		}
-		if err := os.Rename(destination, destination+".invalid-"+fmt.Sprint(time.Now().UnixNano())); err != nil {
+		if err := os.Rename(exportPath, exportPath+".invalid-"+fmt.Sprint(time.Now().UnixNano())); err != nil {
 			return Track{}, err
 		}
 	} else if !os.IsNotExist(err) {
 		return Track{}, err
 	}
-	if err := atomicfile.WriteFile(destination, body, 0o644); err != nil {
+	if err := writeFile(storagePath, body); err != nil {
 		return Track{}, fmt.Errorf("write part subtitle: %w", err)
 	}
 	provider := strings.TrimSpace(offer.Provider)
@@ -401,40 +403,44 @@ func (s *Service) savePartSubtitle(ctx context.Context, movieID int, target subt
 		provider = "online"
 	}
 	existing, err := s.db.Subtitle.Query().
-		Where(subtitle.MovieIDEQ(movieID), subtitle.StoragePathEQ(destination)).
+		Where(subtitle.MovieIDEQ(movieID), subtitle.StoragePathEQ(storagePath)).
 		First(ctx)
 	if err != nil && !ent.IsNotFound(err) {
-		_ = os.Remove(destination)
+		_ = os.Remove(storagePath)
 		return Track{}, fmt.Errorf("check part subtitle: %w", err)
 	}
 	var row *ent.Subtitle
 	if existing != nil {
 		row, err = s.db.Subtitle.UpdateOne(existing).
-			SetName(filepath.Base(destination)).
+			SetName(filepath.Base(storagePath)).
 			SetLanguage(string(kind.Language)).
 			SetFormat(kind.Format).
 			SetVersionTag(string(kind.Version)).
 			SetSource(provider).
 			SetSourceURL(offer.URL).
-			SetStoragePath(destination).
+			SetStoragePath(storagePath).
 			Save(ctx)
 	} else {
 		row, err = s.db.Subtitle.Create().
 			SetMovieID(movieID).
-			SetName(filepath.Base(destination)).
+			SetName(filepath.Base(storagePath)).
 			SetLanguage(string(kind.Language)).
 			SetFormat(kind.Format).
 			SetVersionTag(string(kind.Version)).
 			SetSource(provider).
 			SetSourceURL(offer.URL).
-			SetStoragePath(destination).
+			SetStoragePath(storagePath).
 			Save(ctx)
 	}
 	if err != nil {
-		_ = os.Remove(destination)
+		_ = os.Remove(storagePath)
 		return Track{}, err
 	}
-	s.notify(ctx, target.Dir)
+	if copyErr := copySubtitle(storagePath, exportPath); copyErr != nil {
+		slog.WarnContext(ctx, "export part subtitle copy", "movie_id", movieID, "error", copyErr)
+	} else {
+		s.notify(ctx, target.Dir)
+	}
 	return trackOf(row), nil
 }
 func chinese(language subtitlemeta.Language) bool {
