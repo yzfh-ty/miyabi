@@ -79,6 +79,8 @@ services:
       - MIYABI_ACCESS_PASSWORD=change-this-password
       # 可选：首次启动时默认监听的 Emby 302 反代地址（留空则可在 Web 界面中随时开启）
       # - MIYABI_EMBY_PROXY_LISTEN=:8091
+      # 可选：自定义 115 开放平台应用 ID（留空默认 100197303，避免同 AppID 超过 2 个授权上限）
+      # - MIYABI_115_APP_ID=100197303
 ```
 
 执行启动：
@@ -140,6 +142,7 @@ docker inspect --format 'version={{index .Config.Labels "org.opencontainers.imag
 | `MIYABI_LOG_LEVEL`       | 日志级别，可选 `debug`、`info`、`warn`、`error`        | `info`                                  |
 | `MIYABI_LISTEN`            | HTTP 监听地址                                                   | `:8080`                                 |
 | `MIYABI_EMBY_PROXY_LISTEN` | 内置 Emby 302 反代初始监听地址（亦可在 Web 界面动态启停与修改） | 空（默认关闭，可在 Web 界面开启）       |
+| `MIYABI_115_APP_ID`        | 115 开放平台扫码登录使用的应用 ID（`client_id`）                | `100197303`                             |
 | `MIYABI_DATA_DIR`          | SQLite 与图片缓存目录                                           | 容器内为 `/app/data`，二进制为 `./data` |
 | `MIYABI_EMBY_DIR`          | STRM 与媒体导出目录                                             | `$MIYABI_DATA_DIR/emby`                 |
 

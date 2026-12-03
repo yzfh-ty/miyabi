@@ -236,3 +236,14 @@ func TestClientRetryPolicy(t *testing.T) {
 		})
 	})
 }
+
+func TestOpen115AppIDReadsEnvOverride(t *testing.T) {
+	t.Setenv("MIYABI_115_APP_ID", "")
+	if got := open115AppID(); got != openListAppID {
+		t.Fatalf("default open115AppID() = %q, want %q", got, openListAppID)
+	}
+	t.Setenv("MIYABI_115_APP_ID", " 100199999 ")
+	if got := open115AppID(); got != "100199999" {
+		t.Fatalf("override open115AppID() = %q, want %q", got, "100199999")
+	}
+}

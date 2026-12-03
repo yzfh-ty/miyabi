@@ -7,14 +7,24 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-resty/resty/v2"
 )
 
 // Public application identity used by JavdBviewed's OpenList scan login.
+// Can be overridden via MIYABI_115_APP_ID to avoid 115's 2-token limit per AppID.
 const openListAppID = "100197303"
+
+func open115AppID() string {
+	if custom := strings.TrimSpace(os.Getenv("MIYABI_115_APP_ID")); custom != "" {
+		return custom
+	}
+	return openListAppID
+}
 
 type LoginState string
 
@@ -55,7 +65,7 @@ func (client *Client) BeginLogin(ctx context.Context) (*Login, error) {
 		Time int64  `json:"time"`
 		Sign string `json:"sign"`
 	}](client, client.http.R().SetContext(ctx).SetFormData(map[string]string{
-		"client_id":             openListAppID,
+		"client_id":             open115AppID(),
 		"code_challenge":        challenge,
 		"code_challenge_method": "sha256",
 	}), http.MethodPost, passportURL+"/open/authDeviceCode")
