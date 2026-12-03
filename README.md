@@ -9,14 +9,15 @@ Miyabi 支持直接对接 115、光鸭和本地影片进行刮削、订阅，也
 > [!IMPORTANT]
 > 1.0.0 版本不支持老版本的数据库，请重新进行部署。
 
-## 本分支说明（配合 `115helper` + MediaWarp）
+## 本分支说明（一体化 115 双目录 + 自动字幕 + 内置 Emby 302 反代）
 
-本分支基于上游 [ppxb/miyabi](https://github.com/ppxb/miyabi)，重点针对「**Miyabi 负责 115 下载/整理/刮削/字幕 + `115helper` 生成 `.strm` + MoviePilot MediaWarp 反代播放**」场景做了增强：
+本分支基于上游 [ppxb/miyabi](https://github.com/ppxb/miyabi)，保留上游原生刮削、扫描与 `.strm` / `.nfo` / 海报导出流程，并在其上集成 **115 双目录整理**、**自动中文字幕** 与 **内置 Emby 302 反代**，只需部署 **Miyabi + Emby 两个容器** 即可完成「下载 → 整理 → 刮削导出 → 下字幕 → 302 直链播放」闭环：
 
-- **115 暂存 → 成品双目录整理**：离线下载落入暂存目录，完成后自动筛选正片（`>= 100 MiB`）与同目录匹配字幕，按 `番号前缀/番号/` 规范命名搬运到成品目录；支持每 5 分钟定时巡检暂存子目录（含目录名兜底提取番号）。
+- **115 暂存 → 成品双目录整理**：离线下载落入暂存目录，完成后自动筛选正片（`>= 100 MiB`）与同目录匹配字幕，按 `番号前缀/番号/` 规范命名搬运到成品目录，避免网盘内遗留无用文件；支持每 5 分钟定时巡检暂存子目录（含目录名兜底提取番号）。
 - **暂存目录自动清理与失败重试**：下载任务对应的正片整理完成后，自动删除暂存目录里遗留的种子文件夹、小广告及杂项文件（绝不删成品库与暂存根目录），清理状态持久化并在网络/限流失败后自动重试。
-- **按来源隔离刮削**：115 可设为「仅整理、不刮削」，本地 `.strm` 目录开启实时监控（Linux `inotify`）与就地刮削（仅写侧车 NFO/封面/剧照，不改写 `.strm` 内容），并支持单部手动纠偏番号重刮与删除 `.strm` 后自动清理云端幽灵条目。
-- **自动中文字幕**：刮削完成后自动匹配下载中文字幕至 `.strm` 同级目录，支持单集与 `-cd1`/`-cd2` 多分段影片按分卷精确匹配。
+- **上游原生刮削与本地导出**：整理入库后自动触发上游原生刮削，直接将 `.strm`、`.nfo`、封面和剧照写入本地 `/app/data/emby/<前缀>/<番号>/` 并通知 Emby 刷新，不向网盘写入任何侧车文件。
+- **自动中文字幕**：刮削并导出 `.strm` 后自动匹配下载中文字幕至同级目录，支持单集与 `-cd1`/`-cd2` 多分段影片按分卷精确匹配，并自动跳过文件名标记已有内嵌中字的影片。
+- **内置 Emby 302 反代（WebUI 热生效）**：可在 Web 界面「设置 → 输出目标」一键开启 Emby 302 反代（或通过 `MIYABI_EMBY_PROXY_LISTEN` 预配置端口），客户端连接反代端口播放 `.strm` 时在进程内直接换取 115/光鸭直链并返回 `302` 重定向，媒体流量直连网盘 CDN、不经过 Emby 与 Miyabi 服务器；支持强制 DirectPlay 与浏览器 CORS 补丁。
 - **独立发布工作流**：GitHub Actions 仅在推送 `v*.*.*` 标签或手动触发 **Run workflow** 时构建多架构镜像（`linux/amd64`、`linux/arm64`）与 Release；手动触发可选择 `patch` / `minor` / `major` 自动递增并推送新标签。
 
 ## 项目预览
@@ -38,7 +39,7 @@ ghcr.io/yzfh-ty/miyabi
 
 ### 1. 使用 Docker CLI 运行
 
-请将 `/path/to/data` 替换为主机上的数据持久化目录，并将 `change-this-password` 替换为自定义密码（若配合 `115helper` 进行本地 `.strm` 刮削，可额外挂载本地 `.strm` 目录）：
+请将 `/path/to/data` 替换为主机上的数据持久化目录，并将 `change-this-password` 替换为自定义密码（如需使用内置 Emby 302 反代，可映射反代端口如 `-p 8091:8091`）：
 
 ```bash
 docker run -d \
@@ -46,15 +47,14 @@ docker run -d \
   --restart unless-stopped \
   --security-opt no-new-privileges:true \
   -p 8080:8080 \
+  -p 8091:8091 \
   -v /path/to/data:/app/data \
   -e MIYABI_ACCESS_PASSWORD='change-this-password' \
   ghcr.io/yzfh-ty/miyabi:latest
 ```
 
-若配合 `115helper` 进行本地 `.strm` 刮削，可在上述命令中额外追加 `-v /path/to/strm:/media/strm`。
-
 > [!NOTE]
-> 如果使用 Miyabi 自带 Emby 导出，生成的 STRM 播放直链与元数据默认输出在 `/app/data/emby`（对应宿主机目录 `/path/to/data/emby`）。若改用 `115helper` 生成 `.strm`，只需在 Web 界面将本地 `.strm` 目录添加为本地来源并开启刮削，115 来源关闭刮削，Emby 设置与通知均无需配置。
+> Miyabi 生成的 `.strm`、`.nfo`、封面与自动下载的中文字幕默认输出在 `/app/data/emby`（对应宿主机 `/path/to/data/emby`）。在 Emby 中将该目录挂载为媒体库，并在 Miyabi「设置 → 输出目标」中配置 Emby 地址、API Key 以及开启「Emby 302 反代」（例如监听 `:8091`），客户端直接连接 `http://<服务器IP>:8091` 即可实现 302 直链播放。
 
 ### 2. 使用 Docker Compose（推荐）
 
@@ -71,12 +71,14 @@ services:
     ports:
       # 使用反向代理时可改为 "127.0.0.1:8080:8080"，仅监听宿主机回环地址
       - "8080:8080"
+      # 内置 Emby 302 反代监听端口（可在 Web 界面「设置 → 输出目标」随时启停与修改）
+      - "8091:8091"
     volumes:
       - /path/to/data:/app/data
-      # 配合 115helper 使用时，挂载宿主机本地 .strm 目录以启用 inotify 实时监控与就地刮削
-      # - /path/to/strm:/media/strm
     environment:
       - MIYABI_ACCESS_PASSWORD=change-this-password
+      # 可选：首次启动时默认监听的 Emby 302 反代地址（留空则可在 Web 界面中随时开启）
+      # - MIYABI_EMBY_PROXY_LISTEN=:8091
 ```
 
 执行启动：
@@ -136,9 +138,10 @@ docker inspect --format 'version={{index .Config.Labels "org.opencontainers.imag
 | `MIYABI_ACCESS_PASSWORD` | Web 入口访问密码                                       | 空，关闭门禁（强烈建议配置）            |
 | `MIYABI_TRUSTED_PROXIES` | 可信代理 IP 或 CIDR，用于识别客户端 IP，多个用逗号分隔 | 空，不信任任何代理                      |
 | `MIYABI_LOG_LEVEL`       | 日志级别，可选 `debug`、`info`、`warn`、`error`        | `info`                                  |
-| `MIYABI_LISTEN`          | HTTP 监听地址                                          | `:8080`                                 |
-| `MIYABI_DATA_DIR`        | SQLite 与图片缓存目录                                  | 容器内为 `/app/data`，二进制为 `./data` |
-| `MIYABI_EMBY_DIR`        | STRM 与媒体导出目录                                    | `$MIYABI_DATA_DIR/emby`                 |
+| `MIYABI_LISTEN`            | HTTP 监听地址                                                   | `:8080`                                 |
+| `MIYABI_EMBY_PROXY_LISTEN` | 内置 Emby 302 反代初始监听地址（亦可在 Web 界面动态启停与修改） | 空（默认关闭，可在 Web 界面开启）       |
+| `MIYABI_DATA_DIR`          | SQLite 与图片缓存目录                                           | 容器内为 `/app/data`，二进制为 `./data` |
+| `MIYABI_EMBY_DIR`          | STRM 与媒体导出目录                                             | `$MIYABI_DATA_DIR/emby`                 |
 
 部署在 nginx 等反向代理后面时，需将反向代理连接 Miyabi 时使用的 IP 填入 `MIYABI_TRUSTED_PROXIES`，以便正确识别客户端 IP。
 
