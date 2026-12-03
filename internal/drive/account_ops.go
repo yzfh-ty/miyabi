@@ -21,16 +21,16 @@ func (d *Drive) accountSessionFor(ctx context.Context, accountID string) (*accou
 	if record.Tokens.AccessToken == "" && record.Cookie == "" {
 		return nil, pan.ErrUnauthorized
 	}
-	client, ok := d.providerClient(record.Provider)
-	if !ok {
-		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
+	client, err := d.clientFor(record)
+	if err != nil {
+		return nil, err
 	}
 	source, err := d.mountedSource(ctx, record.Directory)
 	if err != nil {
 		return nil, err
 	}
 	return &accountSession{
-		drive: d, client: client, provider: record.Provider, cookie: record.Cookie,
+		drive: d, client: client, provider: record.Provider, usesCookie: record.Cookie != "",
 		accountID: accountID, source: source,
 	}, nil
 }

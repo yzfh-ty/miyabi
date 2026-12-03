@@ -25,7 +25,7 @@ const maxOrganizeSubtitleBytes = 5 << 20 // 5 MiB
 var ErrNoOrganizeVideos = domain.E(domain.KindInvalid, "下载结果中没有达到 100 MiB 的视频，文件保留在暂存目录", nil)
 
 type organizeClient interface {
-	Client
+	accountClient
 	Move(context.Context, string, string, string) error
 	Rename(context.Context, string, string, string) error
 	CreateDirectory(context.Context, string, string, string) (pan.Directory, error)
@@ -52,7 +52,7 @@ func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySo
 	if err != nil {
 		return nil, err
 	}
-	if err := accountWithTokenError(ctx, sess, func(token string) error {
+	if err := accountWithCredentialError(ctx, sess, func(token string) error {
 		return validateOrganizePair(ctx, client, token, source.OfflineDirectory().ID, source.Directory.ID)
 	}); err != nil {
 		return nil, err
@@ -211,7 +211,7 @@ func validateDirectoryPair(staging, target pan.FilePage, stagingID, targetID str
 	return nil
 }
 
-func validateOrganizePair(ctx context.Context, client Client, token, stagingID, targetID string) error {
+func validateOrganizePair(ctx context.Context, client accountClient, token, stagingID, targetID string) error {
 	page, err := client.List(ctx, token, targetID, 0, 1)
 	if err != nil {
 		return err
@@ -233,7 +233,7 @@ func (d *Drive) ValidateOrganizeTarget(ctx context.Context, accountID, targetID 
 	if err := checkOrganizeSession(sess, targetID); err != nil {
 		return err
 	}
-	return accountWithTokenError(ctx, sess, func(token string) error {
+	return accountWithCredentialError(ctx, sess, func(token string) error {
 		return validateOrganizePair(ctx, sess.client, token, sess.source.OfflineDirectory().ID, targetID)
 	})
 }
@@ -251,8 +251,8 @@ func checkOrganizeSession(sess *accountSession, targetID string) error {
 	return nil
 }
 
-func accountWithTokenError(ctx context.Context, sess *accountSession, fn func(string) error) error {
-	_, err := accountWithToken(ctx, sess, func(token string) (struct{}, error) { return struct{}{}, fn(token) })
+func accountWithCredentialError(ctx context.Context, sess *accountSession, fn func(string) error) error {
+	_, err := accountWithCredential(ctx, sess, func(token string) (struct{}, error) { return struct{}{}, fn(token) })
 	return err
 }
 
@@ -286,7 +286,7 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 	if err != nil {
 		return nil, err
 	}
-	return accountWithToken(ctx, sess, func(token string) ([]download.OrganizeFile, error) {
+	return accountWithCredential(ctx, sess, func(token string) ([]download.OrganizeFile, error) {
 		if err := validateOrganizePair(ctx, client, token, sess.source.OfflineDirectory().ID, targetID); err != nil {
 			return nil, err
 		}
@@ -354,7 +354,7 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 	if source.DownloadDirectory == nil || targetID != source.Directory.ID {
 		return nil, ErrSourceChanged
 	}
-	return accountWithToken(ctx, sess, func(token string) ([]pan.File, error) {
+	return accountWithCredential(ctx, sess, func(token string) ([]pan.File, error) {
 		if err := validateOrganizePair(ctx, client, token, sess.source.OfflineDirectory().ID, targetID); err != nil {
 			return nil, err
 		}
@@ -529,7 +529,7 @@ func (d *Drive) cleanupStagingEntry(ctx context.Context, source domain.LibrarySo
 	if !ok {
 		return nil
 	}
-	return accountWithTokenError(ctx, sess, func(token string) error {
+	return accountWithCredentialError(ctx, sess, func(token string) error {
 		staging := source.DownloadSource()
 		if err := validateOrganizePair(ctx, client, token, staging.Directory.ID, source.Directory.ID); err != nil {
 			return err

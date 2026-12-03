@@ -102,9 +102,9 @@ func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens 
 // updateAccountTokens stores refreshed tokens of an existing account. It never
 // recreates a row, so a refresh that finishes after the account was
 // disconnected reports ErrUnauthorized instead of resurrecting it.
-func (d *Drive) updateAccountTokens(ctx context.Context, accountID string, tokens pan.Tokens) error {
+func (d *Drive) updateAccountTokens(ctx context.Context, accountID, expectedRefresh string, tokens pan.Tokens) error {
 	updated, err := d.database.PanAccount.Update().
-		Where(panaccount.AccountID(accountID)).
+		Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(expectedRefresh), panaccount.CookieEQ("")).
 		SetAccessToken(tokens.AccessToken).
 		SetRefreshToken(tokens.RefreshToken).
 		SetExpiresAt(tokens.ExpiresAt).
@@ -283,17 +283,16 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 				return nil, err
 			}
 		}
-		client, ok := d.providerClient(record.Provider)
-		if !ok {
+		client, err := d.clientFor(record)
+		if err != nil {
 			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
 			continue
 		}
-		var account pan.Account
+		credential := record.Tokens.AccessToken
 		if record.Cookie != "" {
-			account, err = (&accountSession{drive: d, cookie: record.Cookie}).browseAccount(ctx)
-		} else {
-			account, err = client.Account(ctx, record.Tokens.AccessToken)
+			credential = record.Cookie
 		}
+		account, err := client.Account(ctx, credential)
 		if err != nil {
 			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
 			continue

@@ -45,7 +45,7 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if err != nil {
 		return nil, err
 	}
-	if record.Tokens.AccessToken == "" {
+	if record.Tokens.AccessToken == "" && record.Cookie == "" {
 		return nil, pan.ErrUnauthorized
 	}
 	if record.Directory.ID != expected.Directory.ID {
@@ -59,15 +59,16 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 		return nil, ErrSourceChanged
 	}
 	expected.DownloadDirectory = downloadDirectory
-	client, ok := d.providerClient(record.Provider)
-	if !ok {
-		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
+	client, err := d.clientFor(record)
+	if err != nil {
+		return nil, err
 	}
 	if record.Provider != Provider115 {
 		expected.Provider = record.Provider
 	}
 	return &accountSession{
 		drive:       d,
+		usesCookie:  record.Cookie != "",
 		client:      client,
 		provider:    record.Provider,
 		accountID:   expected.AccountID,

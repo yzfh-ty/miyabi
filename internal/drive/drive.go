@@ -23,11 +23,17 @@ const (
 // Client abstracts the upstream 115 API calls.
 type Client interface {
 	Close()
-	Account(context.Context, string) (pan.Account, error)
+	accountClient
 	BeginLogin(context.Context) (*pan.Login, error)
 	LoginStatus(context.Context, *pan.Login) (pan.LoginState, error)
 	ExchangeToken(context.Context, *pan.Login) (pan.Tokens, error)
 	RefreshToken(context.Context, string) (pan.Tokens, error)
+	OpenMedia(context.Context, string, string, http.Header) (*http.Response, error)
+}
+
+// accountClient contains operations on an already authenticated account.
+type accountClient interface {
+	Account(context.Context, string) (pan.Account, error)
 	List(context.Context, string, string, int, int) (pan.FilePage, error)
 	Info(context.Context, string, string) (pan.FileInfo, error)
 	ReadMetadata(context.Context, string, string, int64) ([]byte, error)
@@ -36,7 +42,6 @@ type Client interface {
 	OfflineTasks(context.Context, string, int) (pan.OfflinePage, error)
 	PlayURL(context.Context, string, string, string) ([]pan.PlaySource, error)
 	DownloadURL(context.Context, string, string, string) (string, error)
-	OpenMedia(context.Context, string, string, http.Header) (*http.Response, error)
 }
 
 type mountRecord struct {
@@ -61,10 +66,11 @@ func (r mountRecord) source() domain.LibrarySource {
 // Drive coordinates the registry of 115 accounts and their mounts. Every account
 // is independent; there is no primary account.
 type Drive struct {
-	database  *ent.Client
-	client    Client
-	providers map[string]Client
-	guangya   *guangya.Client
+	database     *ent.Client
+	client       Client
+	cookieClient accountClient
+	providers    map[string]Client
+	guangya      *guangya.Client
 
 	mu     sync.Mutex
 	commit syncx.ContextLock
@@ -117,6 +123,9 @@ func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy
 		accountAuthVersions: make(map[string]uint64),
 		accountStatuses:     make(map[string]accountStatusCacheEntry),
 		now:                 time.Now,
+	}
+	if client, ok := d.client.(*pan.Client); ok {
+		d.cookieClient = client.CookieOperations()
 	}
 	d.login.drive = d
 	d.guangyaLogin.drive = d

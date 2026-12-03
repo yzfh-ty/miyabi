@@ -14,13 +14,13 @@ type cookieFixture struct {
 	lastOffset int
 }
 
-func (c *cookieFixture) CookieAccount(_ context.Context, cookie string) (pan.Account, error) {
+func (c *cookieFixture) Account(_ context.Context, cookie string) (pan.Account, error) {
 	if cookie == "session=expired" {
 		return pan.Account{}, pan.ErrUnauthorized
 	}
 	return pan.Account{ID: "42", Name: "Fixture"}, nil
 }
-func (c *cookieFixture) CookieList(_ context.Context, cookie, id string, offset, limit int) (pan.FilePage, error) {
+func (c *cookieFixture) List(_ context.Context, cookie, id string, offset, limit int) (pan.FilePage, error) {
 	if cookie != "session=valid" {
 		return pan.FilePage{}, pan.ErrUnauthorized
 	}
@@ -39,7 +39,7 @@ func TestCookieBrowseAndReplaceCredentials(t *testing.T) {
 	}}
 	d := newTestDrive(t, stub)
 	fixture := &cookieFixture{stubClient: stub}
-	d.client = fixture
+	d.cookieClient = fixture
 	id, err := d.LoginCookie(ctx, "session=valid", "")
 	if err != nil || id != "42" {
 		t.Fatal("cookie login failed", err)
@@ -88,5 +88,80 @@ func TestCookieBrowseAndReplaceCredentials(t *testing.T) {
 	record, err := d.accountRecord(ctx, id)
 	if err != nil || record.Cookie != "" || record.Directory.ID != "20" {
 		t.Fatal("QR login did not restore bearer browsing", err)
+	}
+}
+
+func TestCookieOnlyMountedOperations(t *testing.T) {
+	ctx := t.Context()
+	d, client, src := organizeDriveFixture(t)
+	d.cookieClient = client
+	// Remove bearer credentials from the fixture and leave the same mounted account.
+	if err := d.saveAccountTokens(ctx, src.AccountID, pan.Tokens{}); err != nil {
+		t.Fatal(err)
+	}
+	const cookie = "fixture=mounted"
+	if _, err := d.LoginCookie(ctx, cookie, src.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	d.providers[Provider115] = &stubClient{}
+	check := func(v string) {
+		t.Helper()
+		if v != cookie {
+			t.Fatal("incorrect account credential")
+		}
+	}
+	client.addOffline = func(_ context.Context, v, uri, dir string) (string, error) {
+		check(v)
+		if dir != "10" {
+			t.Fatal("unexpected offline destination")
+		}
+		return "hash", nil
+	}
+	client.offlineTasks = func(_ context.Context, v string, _ int) (pan.OfflinePage, error) {
+		check(v)
+		return pan.OfflinePage{Tasks: []pan.OfflineTask{{FileID: "30", Hash: "hash", Status: pan.OfflineStatusDone}}}, nil
+	}
+	client.removeOffline = func(_ context.Context, v, _ string) error { check(v); return nil }
+	client.downloadURL = func(_ context.Context, v, pc string) (string, error) {
+		check(v)
+		return "https://fixture.invalid/" + pc, nil
+	}
+	sess, err := d.OpenSource(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sess.List(ctx, "20", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sess.Read(ctx, "sidecar", 1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sess.AddOffline(ctx, "magnet:?xt=urn:btih:fixture"); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := sess.OfflineTasks(ctx, 1)
+	if err != nil || len(tasks.Tasks) != 1 {
+		t.Fatal("task sync failed", err)
+	}
+	plan, err := d.PlanOrganizeOffline(ctx, src, tasks.Tasks[0].FileID, "20", "ABP-001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := d.OrganizeOffline(ctx, src, "20", "ABP-001", plan)
+	if err != nil || len(files) != 2 {
+		t.Fatal("organize failed", err)
+	}
+	media, err := d.ResolveMedia(ctx, sess, src.AccountID, files[0].ID, "", "Player")
+	if err != nil || media.DownloadURL != "https://fixture.invalid/"+files[0].PickCode {
+		t.Fatal("indexed media lookup failed", err)
+	}
+	if err = sess.RemoveOffline(ctx, "hash"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.LoginCookie(ctx, "fixture=updated", src.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sess.DownloadURL(ctx, "old", "Player"); !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("stale cookie session remained usable")
 	}
 }

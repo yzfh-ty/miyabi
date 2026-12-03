@@ -10,17 +10,15 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
-type cookieBrowser interface {
-	CookieAccount(context.Context, string) (pan.Account, error)
-	CookieList(context.Context, string, string, int, int) (pan.FilePage, error)
-}
-
-func (d *Drive) cookieBrowser() (cookieBrowser, error) {
-	client, ok := d.client.(cookieBrowser)
-	if !ok {
-		return nil, domain.E(domain.KindInvalid, "115 Cookie 客户端不可用", nil)
+func (d *Drive) clientFor(record accountRecord) (accountClient, error) {
+	if record.Cookie != "" {
+		if record.Provider == Provider115 && d.cookieClient != nil {
+			return d.cookieClient, nil
+		}
+	} else if client, ok := d.providerClient(record.Provider); ok {
+		return client, nil
 	}
-	return client, nil
+	return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 }
 
 // LoginCookie verifies the upstream identity before changing the account row.
@@ -29,11 +27,11 @@ func (d *Drive) LoginCookie(ctx context.Context, raw, expectedID string) (string
 	if _, err := http.ParseCookie(cookie); err != nil || cookie == "" || strings.ContainsAny(raw, "\r\n") {
 		return "", domain.E(domain.KindInvalid, "请输入有效的 115 Cookie", nil)
 	}
-	client, err := d.cookieBrowser()
+	client, err := d.clientFor(accountRecord{Provider: Provider115, Cookie: cookie})
 	if err != nil {
 		return "", err
 	}
-	account, err := client.CookieAccount(ctx, cookie)
+	account, err := client.Account(ctx, cookie)
 	if err != nil {
 		return "", err
 	}
@@ -62,23 +60,9 @@ func (d *Drive) LoginCookie(ctx context.Context, raw, expectedID string) (string
 }
 
 func (s *accountSession) browseAccount(ctx context.Context) (pan.Account, error) {
-	if s.cookie != "" {
-		client, err := s.drive.cookieBrowser()
-		if err != nil {
-			return pan.Account{}, err
-		}
-		return client.CookieAccount(ctx, s.cookie)
-	}
-	return accountWithToken(ctx, s, func(token string) (pan.Account, error) { return s.client.Account(ctx, token) })
+	return accountWithCredential(ctx, s, func(token string) (pan.Account, error) { return s.client.Account(ctx, token) })
 }
 
 func (s *accountSession) browseFiles(ctx context.Context, id string, offset, limit int) (pan.FilePage, error) {
-	if s.cookie != "" {
-		client, err := s.drive.cookieBrowser()
-		if err != nil {
-			return pan.FilePage{}, err
-		}
-		return client.CookieList(ctx, s.cookie, id, offset, limit)
-	}
-	return accountWithToken(ctx, s, func(token string) (pan.FilePage, error) { return s.client.List(ctx, token, id, offset, limit) })
+	return accountWithCredential(ctx, s, func(token string) (pan.FilePage, error) { return s.client.List(ctx, token, id, offset, limit) })
 }

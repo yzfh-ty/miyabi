@@ -15,9 +15,9 @@ import (
 // accountSession is a 115 account session backed by the account registry, with
 // its own token cache/refresh and credential/authorization version guards.
 type accountSession struct {
-	cookie      string
+	usesCookie  bool
 	drive       *Drive
-	client      Client
+	client      accountClient
 	provider    string
 	accountID   string
 	source      domain.LibrarySource
@@ -44,27 +44,37 @@ func (s *accountSession) checkCredentials(ctx context.Context) error {
 	if s.drive.accountCredVersion(s.accountID) != s.credVersion {
 		return ErrSourceChanged
 	}
-	tokens, err := s.drive.accountToken(ctx, s.accountID)
+	record, err := s.drive.accountRecord(ctx, s.accountID)
 	if err != nil {
 		return err
 	}
-	if tokens.AccessToken == "" {
+	if (record.Cookie != "") != s.usesCookie {
+		return ErrSourceChanged
+	}
+	if record.Cookie == "" && record.Tokens.AccessToken == "" {
 		return pan.ErrUnauthorized
 	}
 	return nil
 }
 
-func accountWithToken[T any](ctx context.Context, s *accountSession, request func(string) (T, error)) (T, error) {
-	tokens, err := s.drive.accountToken(ctx, s.accountID)
+func accountWithCredential[T any](ctx context.Context, s *accountSession, request func(string) (T, error)) (T, error) {
+	record, err := s.drive.accountRecord(ctx, s.accountID)
 	if err != nil {
 		var zero T
 		return zero, err
 	}
-	return useToken(ctx, s, tokens, request)
+	return useCredential(ctx, s, record, request)
 }
 
-func useToken[T any](ctx context.Context, s *accountSession, tokens pan.Tokens, request func(string) (T, error)) (T, error) {
+func useCredential[T any](ctx context.Context, s *accountSession, record accountRecord, request func(string) (T, error)) (T, error) {
 	var zero T
+	if s.usesCookie != (record.Cookie != "") {
+		return zero, ErrSourceChanged
+	}
+	if s.usesCookie {
+		return request(record.Cookie)
+	}
+	tokens := record.Tokens
 	refreshed := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -83,11 +93,14 @@ func useToken[T any](ctx context.Context, s *accountSession, tokens pan.Tokens, 
 		if err := s.drive.refreshAccountTokens(ctx, s.accountID); err != nil {
 			return zero, err
 		}
-		next, err := s.drive.accountToken(ctx, s.accountID)
+		next, err := s.drive.accountRecord(ctx, s.accountID)
 		if err != nil {
 			return zero, err
 		}
-		tokens = next
+		if next.Cookie != "" {
+			return zero, ErrSourceChanged
+		}
+		tokens = next.Tokens
 		refreshed = true
 	}
 }
@@ -101,6 +114,9 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 			return nil, err
 		}
 		tokens := record.Tokens
+		if record.Cookie != "" {
+			return nil, ErrSourceChanged
+		}
 		if tokens.RefreshToken == "" {
 			return nil, pan.ErrUnauthorized
 		}
@@ -115,7 +131,7 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 			}
 			return nil, fmt.Errorf("refresh pan credentials: %w", err)
 		}
-		if err := d.updateAccountTokens(refreshContext, accountID, next); err != nil {
+		if err := d.updateAccountTokens(refreshContext, accountID, tokens.RefreshToken, next); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -145,7 +161,7 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 	if record.Directory.ID == "" || record.Directory.ID != s.source.Directory.ID {
 		return zero, ErrSourceChanged
 	}
-	value, err := useToken(ctx, s, record.Tokens, request)
+	value, err := useCredential(ctx, s, record, request)
 	if err != nil {
 		return zero, err
 	}
@@ -189,7 +205,7 @@ func (s *accountSession) AddOffline(ctx context.Context, magnet string) (string,
 	if err := s.checkSource(); err != nil {
 		return "", err
 	}
-	return accountWithToken(ctx, s, func(token string) (string, error) {
+	return accountWithCredential(ctx, s, func(token string) (string, error) {
 		return s.client.AddOffline(ctx, token, magnet, s.source.OfflineDirectory().ID)
 	})
 }
@@ -198,7 +214,7 @@ func (s *accountSession) RemoveOffline(ctx context.Context, hash string) error {
 	if err := s.checkSource(); err != nil {
 		return err
 	}
-	_, err := accountWithToken(ctx, s, func(token string) (struct{}, error) {
+	_, err := accountWithCredential(ctx, s, func(token string) (struct{}, error) {
 		return struct{}{}, s.client.RemoveOffline(ctx, token, hash)
 	})
 	if err != nil {
@@ -211,7 +227,7 @@ func (s *accountSession) OfflineTasks(ctx context.Context, page int) (pan.Offlin
 	if err := s.checkCredentials(ctx); err != nil {
 		return pan.OfflinePage{}, err
 	}
-	result, err := accountWithToken(ctx, s, func(token string) (pan.OfflinePage, error) {
+	result, err := accountWithCredential(ctx, s, func(token string) (pan.OfflinePage, error) {
 		return s.client.OfflineTasks(ctx, token, page)
 	})
 	if err != nil {

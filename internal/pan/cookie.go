@@ -13,13 +13,30 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 )
 
+// CookieClient implements the account operations using only the supplied Cookie.
+type CookieClient struct{ client *Client }
+
+func (c *Client) CookieOperations() *CookieClient { return &CookieClient{client: c} }
+
 // Cookie requests share the 115 rate limiter, but never use a shared cookie jar.
 func (client *Client) cookieGET(ctx context.Context, cookie, endpoint string, target any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	return client.cookieRequest(ctx, cookie, endpoint, nil, MediaUserAgent, target)
+}
+
+func (client *Client) cookieRequest(ctx context.Context, cookie, endpoint string, form url.Values, userAgent string, target any) error {
+	method := http.MethodGet
+	if form != nil {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", userAgent)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
 	httpClient := http.Client{
 		Transport:     client.http.GetClient().Transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -54,11 +71,19 @@ func (client *Client) cookieGET(ctx context.Context, cookie, endpoint string, ta
 			return ErrUnauthorized
 		}
 		for _, code := range []json.Number{envelope.Errno, envelope.ErrNoAlt, envelope.Code} {
-			if code.String() == "99" || code.String() == "401" {
+			switch code.String() {
+			case "99", "401", "990001":
 				return ErrUnauthorized
+			case "10008":
+				return ErrOfflineExists
+			case "20018", "20009", "90008":
+				return ErrNotFound
 			}
 		}
 		return domain.E(domain.KindUpstream, "115 未接受此次请求", nil)
+	}
+	if target == nil {
+		return nil
 	}
 	if err := json.Unmarshal(body, target); err != nil {
 		return domain.E(domain.KindUpstream, "115 响应字段异常", nil)
@@ -66,7 +91,7 @@ func (client *Client) cookieGET(ctx context.Context, cookie, endpoint string, ta
 	return nil
 }
 
-func (client *Client) CookieAccount(ctx context.Context, cookie string) (Account, error) {
+func (client *CookieClient) Account(ctx context.Context, cookie string) (Account, error) {
 	var result struct {
 		Data struct {
 			UserID json.Number `json:"user_id"`
@@ -74,7 +99,7 @@ func (client *Client) CookieAccount(ctx context.Context, cookie string) (Account
 			Face   string      `json:"face"`
 		} `json:"data"`
 	}
-	if err := client.cookieGET(ctx, cookie, "https://my.115.com/?ct=ajax&ac=nav", &result); err != nil {
+	if err := client.client.cookieGET(ctx, cookie, "https://my.115.com/?ct=ajax&ac=nav", &result); err != nil {
 		return Account{}, err
 	}
 	id := result.Data.UserID
@@ -84,7 +109,7 @@ func (client *Client) CookieAccount(ctx context.Context, cookie string) (Account
 	return Account{ID: id.String(), Name: result.Data.Name, Avatar: result.Data.Face}, nil
 }
 
-func (client *Client) CookieList(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
+func (client *CookieClient) List(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
 	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
 	var result struct {
 		Count json.Number `json:"count"`
@@ -92,17 +117,9 @@ func (client *Client) CookieList(ctx context.Context, cookie, directoryID string
 			ID   json.Number `json:"cid"`
 			Name string      `json:"name"`
 		} `json:"path"`
-		Data []struct {
-			FID      json.Number `json:"fid"`
-			CID      json.Number `json:"cid"`
-			PID      json.Number `json:"pid"`
-			Name     string      `json:"n"`
-			Size     json.Number `json:"s"`
-			PickCode string      `json:"pc"`
-			SHA1     string      `json:"sha"`
-		} `json:"data"`
+		Data []cookieFile `json:"data"`
 	}
-	if err := client.cookieGET(ctx, cookie, "https://webapi.115.com/files?"+params.Encode(), &result); err != nil {
+	if err := client.client.cookieGET(ctx, cookie, "https://webapi.115.com/files?"+params.Encode(), &result); err != nil {
 		return FilePage{}, err
 	}
 	if len(result.Path) == 0 || result.Path[len(result.Path)-1].ID.String() != directoryID {
@@ -117,22 +134,52 @@ func (client *Client) CookieList(ctx context.Context, cookie, directoryID string
 		page.Path = append(page.Path, Directory{ID: dir.ID.String(), Name: dir.Name})
 	}
 	for _, entry := range result.Data {
-		file := File{ID: entry.FID.String(), ParentID: entry.CID.String(), Name: entry.Name, PickCode: entry.PickCode, SHA1: entry.SHA1}
-		if file.ID == "" {
-			file.ID = entry.CID.String()
-			file.ParentID = entry.PID.String()
-			file.IsDirectory = true
+		file, err := entry.file()
+		if err != nil {
+			return FilePage{}, err
 		}
-		if file.ID == "" || file.ParentID != directoryID {
+		if file.ParentID != directoryID {
 			return FilePage{}, errors.New("invalid 115 directory entry")
-		}
-		if entry.Size != "" {
-			file.Size, err = entry.Size.Int64()
-			if err != nil {
-				return FilePage{}, errors.New("invalid 115 file size")
-			}
 		}
 		page.Files = append(page.Files, file)
 	}
 	return page, nil
+}
+
+type cookieFile struct {
+	FID      json.Number `json:"fid"`
+	CID      json.Number `json:"cid"`
+	PID      json.Number `json:"pid"`
+	Name     string      `json:"n"`
+	Size     json.Number `json:"s"`
+	PickCode string      `json:"pc"`
+	SHA1     string      `json:"sha"`
+	Status   json.Number `json:"sta"`
+	Created  json.Number `json:"tp"`
+}
+
+func (entry cookieFile) file() (File, error) {
+	file := File{ID: entry.FID.String(), ParentID: entry.CID.String(), Name: entry.Name, PickCode: entry.PickCode, SHA1: entry.SHA1, Complete: entry.Status == "1"}
+	if file.ID == "" {
+		file.ID = entry.CID.String()
+		file.ParentID = entry.PID.String()
+		file.IsDirectory = true
+	}
+	if file.ID == "" || file.ParentID == "" {
+		return File{}, errors.New("invalid 115 directory entry")
+	}
+	var err error
+	if entry.Size != "" {
+		file.Size, err = entry.Size.Int64()
+		if err != nil {
+			return File{}, errors.New("invalid 115 file size")
+		}
+	}
+	if entry.Created != "" {
+		file.UploadTime, err = entry.Created.Int64()
+		if err != nil {
+			return File{}, errors.New("invalid 115 file timestamp")
+		}
+	}
+	return file, nil
 }

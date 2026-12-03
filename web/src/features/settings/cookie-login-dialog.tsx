@@ -52,7 +52,7 @@ export function CookieLoginDialog({ accountID, onAuthorized }: {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>验证 115 Cookie</DialogTitle>
-          <DialogDescription>验证成功后可浏览并绑定目录。扫描整理、离线下载和播放暂需 OpenAPI 授权。</DialogDescription>
+          <DialogDescription>验证后可用该账号浏览目录、扫描整理、提交离线下载和播放 STRM。</DialogDescription>
         </DialogHeader>
         <form className="grid gap-4" onSubmit={submit}>
           <Field>

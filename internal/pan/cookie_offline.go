@@ -1,0 +1,93 @@
+package pan
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strconv"
+)
+
+const cookieOfflineURL = "https://clouddownload.115.com"
+
+func (c *CookieClient) AddOffline(ctx context.Context, cookie, uri, dir string) (string, error) {
+	const version = "36.2.28"
+	var out struct {
+		State  *bool       `json:"state"`
+		Errno  json.Number `json:"errno"`
+		Result []struct {
+			State *bool       `json:"state"`
+			Errno json.Number `json:"errno"`
+			Hash  string      `json:"info_hash"`
+		} `json:"result"`
+	}
+	err := c.encryptedRequest(ctx, cookie, cookieOfflineURL+"/lixianssp/", "Mozilla/5.0 115disk/"+version+" 115Browser/"+version+" 115wangpan_android/"+version, map[string]string{"ac": "add_task_urls", "url[0]": uri, "wp_path_id": dir, "app_ver": version}, &out)
+	if err != nil {
+		return "", err
+	}
+	if out.Errno == "10008" {
+		return "", ErrOfflineExists
+	}
+	if (out.State != nil && !*out.State) || len(out.Result) != 1 {
+		return "", errors.New("115 did not accept the offline task")
+	}
+	item := out.Result[0]
+	if item.Errno == "10008" {
+		return "", ErrOfflineExists
+	}
+	if (item.State != nil && !*item.State) || item.Hash == "" {
+		return "", errors.New("115 offline task was rejected")
+	}
+	return item.Hash, nil
+}
+func (c *CookieClient) RemoveOffline(ctx context.Context, cookie, hash string) error {
+	return c.client.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"task_del"}, "hash[0]": {hash}, "flag": {"0"}}, MediaUserAgent, nil)
+}
+func (c *CookieClient) OfflineTasks(ctx context.Context, cookie string, page int) (OfflinePage, error) {
+	var out struct {
+		PageCount json.Number `json:"page_count"`
+		Tasks     []struct {
+			Hash        string      `json:"info_hash"`
+			Status      json.Number `json:"status"`
+			Progress    json.Number `json:"percentDone"`
+			EntryID     json.Number `json:"delete_file_id"`
+			FileID      json.Number `json:"file_id"`
+			DirectoryID json.Number `json:"wp_path_id"`
+		} `json:"tasks"`
+	}
+	err := c.client.cookieGET(ctx, cookie, cookieOfflineURL+"/web/?ac=task_lists&page_size=30&page="+strconv.Itoa(page), &out)
+	if err != nil {
+		return OfflinePage{}, err
+	}
+	count, err := strconv.Atoi(out.PageCount.String())
+	if err != nil || count < 0 {
+		return OfflinePage{}, errors.New("115 returned no offline page count")
+	}
+	result := OfflinePage{PageCount: count}
+	for _, entry := range out.Tasks {
+		var status int
+		switch entry.Status {
+		case "0", "3":
+			status = OfflineStatusRunning
+		case "1", "-1":
+			status = OfflineStatusFailed
+		case "2":
+			status = OfflineStatusDone
+		default:
+			return OfflinePage{}, errors.New("unknown 115 offline task status")
+		}
+		fileID := entry.EntryID
+		if fileID == "" || fileID == "0" {
+			fileID = entry.FileID
+		}
+		if fileID == "0" {
+			fileID = ""
+		}
+		task, err := (offlineTaskWire{Hash: entry.Hash, Status: status, Progress: entry.Progress, FileID: fileID.String(), DirectoryID: entry.DirectoryID.String()}).task()
+		if err != nil {
+			return OfflinePage{}, err
+		}
+		result.Tasks = append(result.Tasks, task)
+	}
+	return result, nil
+}

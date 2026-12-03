@@ -82,6 +82,10 @@ func (client *Client) ReadMetadata(ctx context.Context, accessToken, pickCode st
 	if err != nil {
 		return nil, err
 	}
+	return client.readSignedMetadata(ctx, downloadURL, limit)
+}
+
+func (client *Client) readSignedMetadata(ctx context.Context, downloadURL string, limit int64) ([]byte, error) {
 	// Optional NFO failures fall back to filename identification, so retain bounded
 	// retries here instead of relying on the scan task to retry the download.
 	for attempt := 0; ; attempt++ {
