@@ -1,14 +1,6 @@
-import type { Zone } from '@/api/discover'
 import { describeApiError } from '@/api/client'
 import { InlineError } from '@/components/error-state'
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue
-} from '@/components/ui/select'
+import { OptionSelect } from '@/components/option-select'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { CategoryFilters as CategoryValues } from './search'
 import { CommonFilterSelect } from './common-filter-select'
@@ -36,26 +28,13 @@ export function CategoryFilters({
 
   return (
     <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-      <Select
+      <OptionSelect
+        className="w-full sm:w-32"
+        align="start"
         value={zone}
-        items={zones}
-        onValueChange={value =>
-          updateCategory({ zone: (value ?? '') as Zone, categoryID: '', tagID: '', main: '' })
-        }
-      >
-        <SelectTrigger className="w-full sm:w-32">
-          <SelectValue>{zones.find(item => item.value === zone)?.label}</SelectValue>
-        </SelectTrigger>
-        <SelectContent align="start">
-          <SelectGroup>
-            {zones.map(item => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
+        options={zones}
+        onChange={value => updateCategory({ zone: value, categoryID: '', tagID: '', main: '' })}
+      />
 
       {taxonomy.isLoading ? (
         <>
@@ -73,48 +52,26 @@ export function CategoryFilters({
         </InlineError>
       ) : (
         <>
-          <Select
+          <OptionSelect
+            className="w-full sm:w-48"
+            align="start"
+            placeholder="选择分类"
             value={effectiveCategoryID}
-            items={categoryItems}
-            onValueChange={value => updateCategory({ categoryID: value ?? '', tagID: '' })}
-          >
-            <SelectTrigger className="w-full sm:w-48">
-              <SelectValue placeholder="选择分类" />
-            </SelectTrigger>
-            <SelectContent align="start">
-              <SelectGroup>
-                {categories.map(category => (
-                  <SelectItem key={category.id} value={category.id}>
-                    {category.name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-          <Select
+            options={categoryItems}
+            onChange={value => updateCategory({ categoryID: value, tagID: '' })}
+          />
+          <OptionSelect
+            className="w-full sm:w-56"
+            align="start"
             value={tagID || 'all'}
-            items={tagItems}
-            onValueChange={value =>
+            options={tagItems}
+            onChange={value =>
               updateCategory({
                 categoryID: effectiveCategoryID,
-                tagID: value === 'all' ? '' : (value ?? '')
+                tagID: value === 'all' ? '' : value
               })
             }
-          >
-            <SelectTrigger className="w-full sm:w-56">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent align="start">
-              <SelectGroup>
-                <SelectItem value="all">全部标签</SelectItem>
-                {selectedCategory?.tags.map(tag => (
-                  <SelectItem key={tag.id} value={tag.id}>
-                    {tag.name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          />
           {mainOptions.length > 0 ? (
             <CommonFilterSelect
               options={mainOptions}

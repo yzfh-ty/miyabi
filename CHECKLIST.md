@@ -982,20 +982,32 @@
 
 #### 启动装配与生命周期
 
-- [ ] **BE-I-18｜中｜启动顺序** 先启动后台副作用，再监听端口
-  - 位置：`internal/app/app.go:317-340`
+- [x] **BE-I-18｜中｜启动顺序** 先启动后台副作用，再监听端口
+  - 位置：`internal/app/app.go:328-340`
   - 问题：扫描、增量同步、STRM 重写和任务池都在 `ListenAndServe` 之前启动；端口被占用时，这些副作用已经执行了才失败退出。
   - 建议：Run 开头先 `net.Listen`，失败立即返回，成功后再 `server.Serve(ln)`。
+  - 已处理（2026-12-03）：`Run` 开头先 `net.Listen("tcp", cfg.Listen)`，失败立即返回（`listen on %s: %w`），不再执行 `start`、任务池与周期任务；绑定成功后改用 `server.Serve(listener)`，移除 `ListenAndServe`；`defer listener.Close()` 兜底 `Shutdown` 先于 `Serve` 注册监听的竞态。
+  - 说明：`serve HTTP: %w` 的错误包装保持不变；`http.Server.Addr` 保留但 `Serve` 不再使用；启动日志仍输出 `cfg.Listen`。
+  - 测试：新增 `TestRunFailsBeforeStartingSideEffectsWhenPortIsBusy`（先占用端口，Run 必须立即返回 listen 错误；测试的 App 依赖全为 nil，旧启动顺序会先触发 `start` 而 panic）；`TestAppLifecycle`（`127.0.0.1:0` 启动与取消退出）通过；`gofmt -l` 无输出、`go vet ./internal/app/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：端口冲突现在在任何启动副作用（含 token 刷新循环、扫描、STRM 重写）之前报错；对原有成功启动路径无行为变化。
 
-- [ ] **BE-I-19｜中｜ctx 传递** `New` 用 `context.Background()` 同步跑全量回填
-  - 位置：`internal/app/app.go:75-76`、`:196-207`、`cmd/cmd.go:64`
+- [x] **BE-I-19｜中｜ctx 传递** `New` 用 `context.Background()` 同步跑全量回填
+  - 位置：`internal/app/app.go:81`、`:208`、`:215`、`cmd/cmd.go:66`
   - 问题：`BackfillActorAliases` 和 `ReconcileIdentities` 期间无法用 Ctrl+C 或托盘退出，也拖慢启动。
   - 建议：改为 `New(ctx, cfg, logger)`，由 cmd 传入 signal ctx。
+  - 已处理（2026-12-03）：`New(ctx, cfg, logger)` 改为接收调用方 ctx，删除内部 `context.Background()`；`cmd.run` 传入 `signal.NotifyContext` 的 signal ctx，Ctrl+C/SIGTERM 现在会取消数据库迁移、设置加载、两个演员回填（`BackfillActorAliases`/`ReconcileIdentities`）及后续服务初始化。
+  - 说明：回填仍同步执行（本条目只解决可取消性，未改为异步）；回填失败时仍只记录 warning，保持既有启动容错；`New` 期间托盘尚未启动（`tray.Run` 在其后），故用 signal ctx 覆盖退出场景。
+  - 测试：新增 `TestNewAbortsOnCancelledContext`（已取消 ctx 下 `New` 立即返回错误，不再完成启动）；`app_test`/`local_scan_test` 共 5 处调用点适配新签名；`TestAppLifecycle` 等既有用例通过；`gofmt -l` 无输出、`go vet ./internal/app/ ./cmd/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`New` 现在会因 ctx 取消而中途失败（错误形如 `open database: ... context canceled`，退出码 1），此前 Ctrl+C 需等全量回填跑完；启动路径的其他行为不变。
 
-- [ ] **BE-I-20｜低｜全局状态** 构造函数里修改进程级状态，互斥量用了包级变量
-  - 位置：`internal/api/router.go:46`、`internal/tray/tray_windows.go:21`
+- [x] **BE-I-20｜低｜全局状态** 构造函数里修改进程级状态，互斥量用了包级变量
+  - 位置：`internal/api/router.go:45`、`internal/tray/tray_windows.go:25`、`cmd/cmd.go:68`
   - 问题：构造函数内调用 `gin.SetMode`；`instanceMutex` 是包级变量。
   - 建议：`SetMode` 移到 cmd；互斥量改为闭包内的局部变量。
+  - 已处理（2026-12-03）：`NewRouter` 删除 `gin.SetMode(gin.ReleaseMode)`；`cmd.run` 在构造 App 前显式设置 ReleaseMode。`tray_windows.go` 删除包级 `instanceMutex`，互斥量句柄由 `AcquireInstance` 的局部变量经 release 闭包捕获，释放后置零保持幂等。
+  - 说明：api 包测试新增 `TestMain` 统一 `gin.TestMode`——构造函数不再强制 Release 后，避免未自设模式的用例如默认 Debug 模式产生日志噪音；`TestNewRouterKeepsCallerGinMode` 钉住"构造函数不修改全局模式"。
+  - 测试：`TestNewRouterKeepsCallerGinMode` 通过；`gofmt -l` 无输出、`go vet ./internal/api/ ./internal/tray/ ./cmd/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：gin 模式现在由入口负责，未来若有其它入口直接调用 `api.NewRouter`（测试除外），需自行设置模式，否则运行于 Debug 模式。
 
 - [ ] **BE-I-21｜低｜配置** 没有 `MIYABI_PUBLIC_URL`
   - 位置：`internal/config/config.go:182`
@@ -1009,56 +1021,96 @@
   - 问题：唯一的优势是零值可用。
   - 建议：可以保留，但注释里写明为何不用 `golang.org/x/sync/semaphore`。
 
-- [ ] **BE-I-23｜低｜持久性** 原子写入在 rename 前没有 fsync
-  - 位置：`internal/atomicfile/write.go:43-49`
+- [x] **BE-I-23｜低｜持久性** 原子写入在 rename 前没有 fsync
+  - 位置：`internal/atomicfile/write.go:13`、`:52-55`
   - 问题：Linux 上断电后，替换的文件可能为零长度；`writeFile(io.Reader)` 这层间接只有一个调用方。
   - 建议：Close 前加 `temporary.Sync()`；删掉 Reader 这层。
+  - 已处理（2026-12-03）：`WriteFile` 直接接收 `[]byte` 写入，删除 `writeFile(io.Reader)` 间接层（唯一调用方就是 `WriteFile`）；`temporary.Close()` 前新增 `temporary.Sync()`，内容落盘后才 rename。
+  - 说明：保留原有临时文件清理、权限保留、符号链接跟随与"先写临时文件再替换"语义；失败注入测试 `TestWriteFailureKeepsOldFile` 依赖被删除的 Reader 层，随之移除；替换失败清理、Windows 占用文件导致替换失败、权限/符号链接与 Linux umask 用例保留。
+  - 测试：`go test ./internal/atomicfile/ -count=1` 通过（Windows 下 `write_linux_test.go` 不参与）；`gofmt -l` 无输出、`go vet ./internal/atomicfile/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：目录项本身未 fsync，rename 后断电仍可能回退到旧文件（内容完整），但不会出现零长度新文件；该范围超出本条目。
 
-- [ ] **BE-I-24｜低｜仅测试使用** `ProxyManager.Update` 只在测试里用到
-  - 位置：`internal/netx/proxy.go:85-91`
+- [x] **BE-I-24｜低｜仅测试使用** `ProxyManager.Update` 只在测试里用到
+  - 位置：`internal/netx/proxy.go:83-93`（`Apply`；`Update` 已删除）
   - 问题：生产代码走的是 `Normalize` 加 `Apply`（`network/service.go:45`、`:54`）。
   - 建议：删除 `Update`，测试改用 Normalize 加 Apply。
+  - 已处理（2026-12-03）：删除 `ProxyManager.Update`；13 处测试调用改为 `Normalize` + `Apply`：netx 包内新增 `applyProxy(t, manager, config)` 测试辅助并替换 11 处（`proxy_test.go`、`client_test.go`、`fingerprint_test.go`），并发用例内联改写并保留 `t.Error`；`javbus`、`javdb` 各 1 处内联改写。
+  - 说明：`Apply` 仍要求调用方先 Normalize，与生产代码 `network/service.go` 的用法一致；非法配置的校验覆盖仍由 `NewProxyManager`/`Normalize` 用例承担。
+  - 测试：`go test ./internal/netx/ -count=1`、`TestClient_ProxyManagerIntegration`、`TestClientRebuildsAndReselectsWhenProxyChanges` 通过；`gofmt -l` 无输出、`go vet ./internal/netx/ ./internal/javbus/ ./internal/javdb/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：无（测试与生产均先经 `Normalize`，`Apply` 本身不校验）。
 
-- [ ] **BE-I-25｜低｜薄包装** `NewDirectRestyClient` 只有一个调用方，且调用方又设了一遍默认超时
-  - 位置：`internal/netx/client.go:31-33`、`internal/pan/client.go:138`
+- [x] **BE-I-25｜低｜薄包装** `NewDirectRestyClient` 只有一个调用方，且调用方又设了一遍默认超时
+  - 位置：`internal/netx/client.go:31-34`（已删除）、`internal/pan/client.go:45`
   - 建议：内联。
+  - 已处理（2026-12-03）：删除 `netx.NewDirectRestyClient`；`pan.New` 改为 `netx.NewRestyClient(nil, netx.RestyOptions{}).SetPreRequestHook(preserveEmptyUserAgent)`，并去掉冗余的 `.SetTimeout(0)`（resty 默认超时即为 0，设置是空操作）。
+  - 说明：`TestDirectRestyClientIgnoresManager` 改为 `TestRestyClientWithNilManagerIgnoresEnvironmentProxies`，额外断言 `HTTPS_PROXY`/`HTTP_PROXY` 已设置时 nil manager 仍不走环境代理。
+  - 测试：`go test ./internal/netx/ ./internal/pan/ -count=1` 通过；`gofmt -l` 无输出、`go vet ./internal/netx/ ./internal/pan/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：无。
 
-- [ ] **BE-I-26｜低｜废弃 API** 使用了已废弃的 `net.Error.Temporary()`
+- [x] **BE-I-26｜低｜废弃 API** 使用了已废弃的 `net.Error.Temporary()`
   - 位置：`internal/domain/retry.go:99`
   - 建议：只判断 `Timeout()`。
+  - 已处理（2026-12-03）：`RetryDelay` 的 `net.Error` 分支改为只判断 `network.Timeout()`，删除已废弃的 `network.Temporary()`。
+  - 说明：常见连接错误都是 `*net.OpError`，在上方分支已按可重试处理；行为变化仅限 `Temporary()` 为 true 但 `Timeout()` 为 false 的错误（主要是带 `IsTemporary` 的裸 `*net.DNSError`），这类错误不再重试。
+  - 测试：新增 `dns timeout`（`IsTimeout` 判定重试）与 `dns temporary`（`IsTemporary` 判定不重试）表驱动用例；`go test ./internal/domain/ -count=1` 通过、`gofmt -l` 无输出、`go vet ./internal/domain/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：裸 `*net.DNSError` 的 `IsTemporary`（如 SERVFAIL）不再触发重试；dial/连接类错误不受影响。
 
-- [ ] **BE-I-27｜低｜反爬** TLS 指纹固定为 `profiles.Chrome_120`
+- [x] **BE-I-27｜低｜反爬** TLS 指纹固定为 `profiles.Chrome_120`
   - 位置：`internal/netx/client.go:59`
   - 问题：tls-client v1.15.1 已经提供 `Chrome_146`。
   - 建议：升级 profile，并核对 UA 与之一致。
+  - 已处理（2026-12-03）：`NewFingerprintClient` 改用 `profiles.Chrome_146`（go.mod 实际为 tls-client v1.18.1，`Chrome_146` 已确认存在）；经指纹客户端发出的浏览器 UA 同步对齐：`internal/javbus/client.go:27`、`internal/projectjav/client.go:28`、`internal/sukebei/client.go:25`（Chrome/120 → Chrome/146）、`internal/javdb/web.go:24`（Chrome/131 → Chrome/146）。
+  - 说明：`javdb` App API 的 `userAgent = "Dart/3.4 (dart:io)"`（`internal/javdb/model.go:14`）是有意模拟官方 Flutter App，不随浏览器 TLS profile 调整，保持不变；非指纹客户端（resty 直连、metadata providers、pan 等）的 UA 未动。
+  - 测试：`go test ./internal/netx/ ./internal/javbus/ ./internal/projectjav/ ./internal/sukebei/ ./internal/javdb/ -count=1` 通过；`gofmt -l` 无输出、`go vet` 上述包通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：TLS 指纹与 UA 均为静态模拟，站点仍可能校验其他浏览器特征；实际反爬效果无法由单元测试验证。
 
 #### SQLite / ent / 工程
 
-- [ ] **BE-I-28｜中｜工程** backups/ 被纳入主模块，Docker 构建上下文也会带上它
+- [x] **BE-I-28｜中｜工程** backups/ 被纳入主模块，Docker 构建上下文也会带上它
   - 位置：`backups/`（25 个 .go 文件）、`.dockerignore`
   - 问题：这些文件参与 `go build/vet/test ./...`，`go mod why` 中能看到 `.../backups/dead-code-play-.../internal/api`。`.dockerignore` 没有排除 backups。
   - 依据：`find backups -name '*.go' | wc -l` → 25；`.dockerignore` 中没有 backups ✔已复核
   - 建议：在 `backups/` 下放一个空的 `go.mod`（`module backups`），让 `./...` 排除它（目录位置按 AGENTS.md D1 保留）；`.dockerignore` 加入 `backups`。
+  - 已处理（2026-12-03）：新增 `backups/go.mod`（`module backups`、`go 1.27.0`），`./...` 不再扫描备份目录；`.dockerignore` 在 `miyabi.exe` 后新增 `backups`。
+  - 说明：`find backups -name '*.go' | wc -l` 现为 163（条目记的 25 已过时，随备份增长）；修复前 `go list ./...` 因备份目录内多包混杂直接报错（如 `found packages library (library.go) and api (movie.go)`），修复后成功列出 73 个包且无 backups 条目；备份目录本身按 D1 保留未删。
+  - 测试：`go list ./...` 成功且 `grep backups` 无结果；`go vet ./...` 通过；全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：`.dockerignore` 排除未实际跑 `docker build` 验证；如需可本地构建确认构建上下文不再包含 backups。
 
-- [ ] **BE-I-29｜低｜性能** SQLite 没有设置连接池，WAL 下 synchronous 仍为 FULL
+- [x] **BE-I-29｜低｜性能** SQLite 没有设置连接池，WAL 下 synchronous 仍为 FULL
   - 位置：`internal/database/sqlite.go:34`、`:107-112`
   - 问题：默认最多 2 个空闲连接，并发超过 2 时会反复建连，每次都要重跑 3 条 pragma。
   - 建议：`db.SetMaxIdleConns(8)`、`db.SetConnMaxIdleTime(0)`，并加 `_pragma=synchronous(NORMAL)`。
+  - 已处理（2026-12-03）：`Open` 在 `sql.Open` 后设置 `db.SetMaxIdleConns(8)`、`db.SetConnMaxIdleTime(0)`；`sqliteDSN` 新增第 4 条 pragma `synchronous(NORMAL)`，每条新连接都会生效。
+  - 说明：WAL + synchronous=NORMAL 在应用崩溃时仍保证已提交事务落盘，仅断电可能回退最近提交且不会损坏数据库；`SetConnMaxIdleTime(0)` 与零值默认一致，保留以显式声明空闲连接不过期；`SetMaxOpenConns` 未改动（保持不限）。
+  - 测试：新增 `TestSQLiteUsesWALSynchronousNormal`（打开库后断言 `PRAGMA journal_mode` = `wal`、`PRAGMA synchronous` = `1`）；`go test ./internal/database/ -count=1` 通过、`gofmt -l` 无输出、`go vet ./internal/database/` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：连接池参数没有公开读取 API，测试只能覆盖 pragma；`SetMaxIdleConns(8)` 的实际收益取决于并发场景。
 
-- [ ] **BE-I-30｜低｜Schema** watch_history.movie_id 没有外键
+- [x] **BE-I-30｜低｜Schema** watch_history.movie_id 没有外键
   - 位置：`internal/ent/schema/watch_history.go`、`internal/library/scan/persist.go:240`
   - 问题：删除影片时，观看记录成为孤儿行。
   - 建议：加 edge 和 `OnDelete(Cascade)`。
+  - 已处理（2026-12-03）：`WatchHistory` 新增 `edge.From("movie", Movie.Type).Ref("watch_history").Field("movie_id").Unique().Required()`；`Movie` 新增 `edge.To("watch_history", WatchHistory.Type).Unique().Annotations(entsql.OnDelete(entsql.Cascade))`；`go generate ./internal/ent/` 重新生成代码（17 个文件），生成迁移中 `watch_histories.movie_id` 已带 `ON DELETE CASCADE`。
+  - 说明：删除影片（`internal/library/scan/persist.go:240`）现在由 SQLite 外键级联清理观看记录；`playback.SaveProgress` 的 `SetMovieID` upsert 用法不变。旧库升级已实测：用改动前代码生成 fixture（`backups/BE-I-30-20261203-115604/old-db/`），新代码 `Open` 迁移成功加上外键、1 条观看记录保留、删除影片后级联清零。
+  - 测试：新增 `TestWatchHistoryCascadesWithMovieDeletion`（新库断言外键存在，删除影片后 `watch_histories` 为 0）；`go test ./internal/database/ ./internal/playback/ ./internal/library/ -count=1` 通过、`gofmt -l` 无输出、`go vet`（含 `./internal/ent/...`）通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：SQLite 添加外键需重建表，迁移过程中的异常中断（如断电）未覆盖；常规旧库升级已实测通过。
 
-- [ ] **BE-I-31｜低｜Schema** actoralias 缺少唯一约束和级联删除
+- [x] **BE-I-31｜低｜Schema** actoralias 缺少唯一约束和级联删除
   - 位置：`internal/ent/schema/actoralias.go`、`internal/actors/service.go:1492`、`:2102`
   - 问题：没有 (profile, normalized) 唯一约束，外键也没有 Required 和 Cascade，目前全靠代码去重。
   - 建议：`index.Fields("normalized").Edges("actor").Unique()`，并加级联删除。
+  - 已处理（2026-12-03）：`ActorAlias` 索引改为 `index.Fields("normalized").Edges("actor").Unique()`，`actor` 边加 `Required()`；`ActorProfile` 的 `aliases` 边加 `entsql.OnDelete(entsql.Cascade)`；`go generate ./internal/ent/` 重新生成 ent 代码。代码去重同步改为按 normalized：`identity_link.go` 预载已有别名与 `addAlias` 均以 normalized 为 key，`reconcile.go` 合并档案时按 normalized 判重（原行号已过时）。
+  - 说明：`database.Open` 在 `Schema.Create` 前新增 `dropConflictingActorAliases`，清理旧库中空外键与 (profile, normalized) 重复行（保留 min(id)），否则非空外键与唯一索引迁移会失败。唯一约束带来语义变化：同一 profile 下仅空格/大小写差异的别名不再重复存储，`TestLinkProfilesGroupsSpellingsIntoCatalog` 的别名数期望由 3 改为 2；`internal/emby/actors_test.go` 的别名创建改为 `SetActorID` 关联（Required 边不允许无 actor 创建）。
+  - 测试：新增 `TestActorAliasesEnforceUniqueAndCascade`（重复 (actor, normalized) 被拒、不同 actor 可共用相同 normalized、删除 profile 级联删除别名）；旧库 fixture（含重复 normalized 与空外键记录）实测迁移成功、去重后保留 1 条、唯一约束与级联生效。`go test ./internal/database/ ./internal/actors/ ./internal/emby/ -count=1` 通过、`gofmt -l` 无输出、`go vet ./internal/database/ ./internal/actors/ ./internal/ent/...` 通过、全量 `go test ./internal/... -count=1` 通过。
+  - 遗留风险：迁移会删除旧库中的重复别名（保留最早一条）与空外键别名；如需保留被删拼写，应在升级前人工导出。
 
-- [ ] **BE-I-32｜低｜Dockerfile** 运行镜像未做最小化
+- [x] **BE-I-32｜低｜Dockerfile** 运行镜像未做最小化
   - 位置：`Dockerfile:41-55`
   - 问题：以 root 运行；`CGO_ENABLED=0` 已经是静态二进制，却仍用 debian-slim 加 apt；没有 HEALTHCHECK。多阶段构建、cache mount、`-trimpath` 已经做得不错。
   - 建议：改用 `gcr.io/distroless/static-debian12:nonroot`，或创建 UID 10001 用户并 `chown /app/data` 后切换过去；增加 HEALTHCHECK。
+  - 已处理（2026-12-03）：runtime 阶段改为 `FROM scratch`（避开 gcr.io 可达性风险），只保留静态二进制、LICENSE、从 server-builder 拷贝的 `ca-certificates.crt` 与 `/usr/share/zoneinfo`（代码使用 `time.Local`，TZ 需要）；删除 apt 与 `/app/data` 预创建（`database.Open` 会 `MkdirAll`）。OCI 描述标签同步更新为 `Self-hosted Jav media manager with 115/Guangya playback, scraping, subscriptions and Emby support`（原文案仅提 JavDB/115，已过时）。
+  - 说明：按用户决定不做非 root 用户（无 USER/chown）、不加 HEALTHCHECK；未引入新 registry 依赖，基础镜像仍是现有的 node/golang 镜像。程序无 `os/user` 调用，scratch 无需 `/etc/passwd`；临时文件均使用显式目录（如 `internal/image/cache.go:177`）。
+  - 测试：本机 Docker 无本地 node/golang 基础镜像，按 A6 未自行拉取或构建；请在联网环境执行 `docker build -t miyabi .` 验证两个 COPY 源存在，并启动容器确认启动日志、`/app/data` 写入、HTTPS 请求与 TZ 生效。本次仅改 Dockerfile，Go 测试不受影响。
+  - 遗留风险：首次构建依赖 Docker Hub 拉取现有基础镜像；若 golang:bookworm 中缺少证书或 zoneinfo 文件，构建会在 COPY 阶段直接报错；运行时无 shell，排障只能依赖日志。
 
 ---
 
@@ -1092,124 +1144,193 @@ go mod tidy
 
 ### 2.1 性能与 UI 流畅度（FE-P）
 
-- [ ] **FE-P-01｜高｜大列表** 全局搜索把所有分页拉完并全量渲染
+- [x] **FE-P-01｜高｜大列表** 全局搜索把所有分页拉完并全量渲染
   - 位置：`web/src/components/app-search.tsx:81`、`:140-163`、`:225-245`
   - 问题：`fetchAllMovies` 和 `fetchAllActors` 循环取到 `has_more=false` 为止，没有上限，结果全部渲染为 CommandItem，每项带一张 MediaImage。列表还挂着 `useScrollFade(listRef, { blur: 4 })`，它对每个子项调用 `getBoundingClientRect` 和 `getComputedStyle`，并逐项写入 `filter: blur`，同时用 MutationObserver 监听整棵子树。
   - 依据：`for (let page = 1; ; page++) { ... if (!data.has_more) return movies }` ✔已复核
   - 建议：每类只取前 20 条，加一个"查看全部"跳转到列表页；去掉 blur 只保留 mask 渐隐。两个函数顺带合并。
+  - 已处理（2026-12-03）：每类只请求首页 `limit=10`（`/api/library/browse`、`/api/actors`），不再循环翻页；组尾在当前数据非占位且 `has_more` 时显示"查看全部影片/演员"，分别跳 `/movies?q=`、`/actors?q=`；空查询不渲染上一关键词的占位结果，列表中央显示"暂无搜索结果"。移除"最近加入"分组及其请求。删除逐项 blur/shrink 的 `useScrollFade` 与 `FadingCommandList` 包装，`CommandList` 改用 shadcn 的 `scroll-fade-y` 工具类（由 `web/src/styles/globals.css` 引入的 `shadcn/tailwind.css` 提供）；组间分隔线改用普通 `div`（cmdk 的 `CommandSeparator` 在搜索词非空时恒返回 `null`）。`web/src/features/movie-detail/dialog.tsx` 的纯遮罩用法（原 `{ shrink: 0, blur: 0 }`）一并改为 `scroll-fade-y`。只读审查后又补：空态在 debounce 未落定期间也显示"搜索中"；移除 `Badge` 的默认 `variant="outline"` 与标签上冗余的 `text-sm`（无视觉变化）；清理 `ui/command.tsx` 的 `top-1/3 translate-y-0` 与重复的 `rounded-xl!`，调用方的定位覆盖同步删除（`cn` 合并前后定位类集合一致，计算样式不变）。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）。两个改动文件 `oxfmt --check` 通过；全仓 `fmt:check` 仍报 3 个未触碰的既有文件（`src/api/offline.ts`、`tests/browse-history.test.ts`、`tests/client.test.ts`）。未做浏览器手测。
+  - 遗留风险：不支持 `animation-timeline: scroll()` 的浏览器会按 shadcn 的 `@supports` 回退成两端常驻渐隐；未在真实数据量下做视觉核对；`ui/command.tsx` 已移除 shadcn 默认的 `top-1/3` 定位，后续同步上游组件时需确认弹窗仍居中。
 
-- [ ] **FE-P-02｜高｜懒加载失效** 封面模糊背景让 `loading="lazy"` 形同虚设
-  - 位置：`web/src/components/media-image.tsx:59-66`、`web/src/components/movie/movie-cover.tsx:17`
+- [x] **FE-P-02｜高｜懒加载失效** 封面模糊背景让 `loading="lazy"` 形同虚设
+  - 位置：`web/src/components/media-image.tsx:60-71`、`web/src/components/movie/movie-cover.tsx:17`
   - 问题：背景层用 CSS `background-image` 加载同一个 URL，一挂载就发出请求（父层只是 `opacity-0`）；MovieCover 默认开启该背景，所以网格中所有封面首屏就全部请求。每张卡还有一层 `scale-125 blur-xl` 滤镜。
   - 依据：`style={{ backgroundImage: \`url("${imageURL(source, width)}")\` }}`，外层为 `!ready && 'opacity-0'` ✔已复核
   - 建议：`status === 'ready'` 之后再渲染背景层（此时已命中缓存）；或改成第二个 `<img loading="lazy" aria-hidden>`；降为 `blur-md`，或只在 `object-contain` 出现留白时启用。
+  - 已处理（2026-12-03）：背景层渲染条件改为 `blurredBackground && ready`，图片就绪后才挂载；此前外层本就是 `opacity-0`，视觉无变化。MovieCover 不传 `original`，背景与 `<img>` 为同一 URL，就绪时已命中缓存，网格封面不再在挂载时抢先请求；未加载卡片也不再承担该滤镜层。同时把 `blur-xl` 降为 `blur-md`，只保留 `object-contain` 留白处的柔和填充。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：带 `original` 的 2x 屏场景 `srcSet` 可能选择 2x，背景层就绪后请求 1x 会产生一次延迟的额外请求（仅限已加载的可见卡片，不影响懒加载；MovieCover 网格不受影响）；`blur-md` 的视觉柔和度未经手测，若留白处显得过清晰可单类名回退为 `blur-xl`。
 
-- [ ] **FE-P-03｜中｜合成层** 每张卡片叠了多层 filter / backdrop-filter
+- [x] **FE-P-03｜中｜合成层** 每张卡片叠了多层 filter / backdrop-filter
   - 位置：`web/src/components/movie/movie-card.tsx:35`、`web/src/components/ui/badge.tsx:22`、`web/src/components/movie/movie-cover-overlay.tsx:8`
   - 问题：frosted Badge 的 `backdrop-blur`、遮罩的 `backdrop-blur-sm`，再加上 FE-P-02 的 `blur-xl`，长网格滚动时会掉帧。
   - 建议：封面上的角标和评分胶囊改用实色半透明背景（如 `bg-black/60`）。
+  - 已处理（2026-12-03）：`Badge` 的 `frosted` 变体移除 `backdrop-blur`（封面番号、片源/字幕/无码、入库处理中等角标共用；播放器/字幕弹窗中的同款角标也一并生效，这些位置背后是实色背景，视觉差异可忽略）。评分胶囊移除 `backdrop-blur-sm`，背景由 `bg-black/55` 提到 `bg-black/60`；库卡片的悬停播放按钮移除 `backdrop-blur-sm`。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：FE-P-02 的封面 `scale-125 blur-xl` 仍保留，长网格的全部滤镜成本需等 FE-P-02 处理；frosted 角标去掉 blur 后 15% 透明背景不再被模糊，需在实际页面确认可读性。
 
-- [ ] **FE-P-04｜中｜加载闪烁** 订阅页翻页时整块闪成骨架屏，分页按钮也会闪
+- [x] **FE-P-04｜中｜加载闪烁** 订阅页翻页时整块闪成骨架屏，分页按钮也会闪
   - 位置：`web/src/api/subscriptions.ts:48-51`、`:100-115`、`web/src/features/subscriptions/page.tsx:54-56`、`:83-88`
   - 问题：没有 `placeholderData`，每次翻页 `isPending` 都为 true，页面换成 `MovieGridSkeleton`；加载期间 `hasMore` 为 false，"下一页"按钮闪成禁用。
   - 建议：加 `placeholderData: keepPreviousData`，与 `useHistory` 和 `useBrowseLibraryMovies` 保持一致。
+  - 已处理（2026-12-03）：`useSubscriptions` 和 `useActorFeed` 共用的 `listOptions` 增加 `placeholderData: keepPreviousData`，翻页/切换演员时保留上一页内容，首次加载仍显示骨架屏；`ListPagination` 的 `hasMore` 在占位数据期间保持为真，避免从非满页返回第 1 页时分页控件短暂消失，加载期间按钮仍由 `isFetching` 禁用。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：翻页窗口内页码来自 URL、内容来自上一页占位数据，可能短暂不一致；切换演员且上一条结果为空时会短暂保留旧空态提示。
 
-- [ ] **FE-P-05｜低｜加载闪烁** 网盘目录选择器翻页时闪 spinner
+- [x] **FE-P-05｜低｜加载闪烁** 网盘目录选择器翻页时闪 spinner
   - 位置：`web/src/api/pan.ts:173-186`、`web/src/features/settings/directory-list.tsx:17-21`
   - 建议：同 FE-P-04。
+  - 已处理（2026-12-03）：`usePanAccountFiles` 增加 `placeholderData: keepPreviousData`，翻页时保留上一页目录内容，首次加载仍显示 spinner；目录切换时同样会短暂保留旧目录内容。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：目录切换期间旧目录内容会短暂保留，列表项仍可点击（当前仅 `select.isPending` 时禁用），面包屑路径也来自占位数据；如需严格禁止交互，可再按 `files.isPlaceholderData` 控制。
 
-- [ ] **FE-P-06｜中｜布局跳动** 媒体库首页的货架没有骨架屏，部分错误被吞
+- [x] **FE-P-06｜中｜布局跳动** 媒体库首页的货架没有骨架屏，部分错误被吞
   - 位置：`web/src/features/library/page.tsx:38-47`、`web/src/features/library/movie-shelf.tsx:18`
   - 问题：`itemCount === 0` 时直接 `return null`，首屏空白，之后各货架依次弹出。recent 和 topRated 的错误没有任何提示。
   - 建议：pending 时渲染横向的卡片骨架；处理这两个查询的错误。
+  - 已处理（2026-12-03）：`MovieShelfSection` 增加 `isPending`/`isError`/`onRetry`/`retrying`，pending 时用 `MovieCardSkeleton` 渲染 4 张横向骨架，标题与货架布局保持不变；error 时保留标题并显示带重试的 `InlineError`（`最近加入加载失败…` / `高分影片加载失败…`）。页面把 `useRecentMovies`、`useTopRatedMovies` 的状态传入；`MovieShelf` 的 `itemCount === 0` 早退保留，用于查询成功但结果确实为空的情况。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；2 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：骨架固定 4 张，窄屏加载时可能出现滚动箭头；查询成功但结果为空时货架仍隐藏，会有一次纵向收起；后台刷新失败且已有缓存时会用错误提示替换旧内容。
 
-- [ ] **FE-P-07｜低｜请求量** 扫描期间每 2 秒刷新整个 library 和 actors 命名空间
+- [x] **FE-P-07｜低｜请求量** 扫描期间每 2 秒刷新整个 library 和 actors 命名空间
   - 位置：`web/src/features/tasks/task-events.tsx:46-58`
   - 问题：filter-options、scrape-failed、pending 和打开中的影片详情都会被一并重拉。
   - 建议：只刷新 `libraryKeys.cards`、`actorKeys.all` 和计数类 key。
+  - 已处理（2026-12-03）：library 刷新集合改为 `libraryKeys.cards`（movies/browse/top-rated 前缀）、`libraryKeys.pending`、`libraryKeys.scrapeFailed` 与 `actorKeys.all`；`filter-options` 和 `libraryKeys.detail` 不再随每次扫描 revision 失效。`pending`/`scrape-failed` 的查询 key 收进 `libraryKeys`，定时刷新与卸载收尾两条路径共用同一集合。同步更新 `tests/task-events.test.tsx` 的 key 期望，并补充 filter-options 与影片详情不被失效的断言。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：filter-options 不再随扫描刷新，新演员/片商/系列筛选最多延迟到自身 staleTime（5 分钟）或重新挂载/窗口聚焦时更新；打开中的影片详情也不再每 2 秒重拉，需重开或等待 staleTime。
 
-- [ ] **FE-P-08｜低｜渲染开销** `useIsMovieViewed` 每张卡都做 O(n) 查找，select 不稳定
-  - 位置：`web/src/api/browse-history.ts:15`、`:62`
+- [x] **FE-P-08｜低｜渲染开销** `useIsMovieViewed` 每张卡都做 O(n) 查找，select 不稳定
+  - 位置：`web/src/api/browse-history.ts:62-77`
   - 问题：`select: ids => ids.includes(cleanID)` 是内联函数，列表上限 5000 条。
   - 建议：共享一个模块级的 `new Set(ids)` select，然后用 `.has`。
+  - 已处理（2026-12-03）：新增模块级 `selectViewedIds`，按数组引用缓存同一份 `Set`（列表最多 5000 条），所有卡片 observer 共享；select 函数引用稳定，不再因内联函数每次渲染重算。`useIsMovieViewed` 改为 `viewed.data?.has(cleanID)`，返回类型不变；记录浏览的 mutation 乐观态逻辑未动。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：模块级缓存只保留最近一份数据引用的 Set，查询数据被回收时缓存数组会短暂多存活一份（同一引用，无额外拷贝）；`useRecordMovieView` 中的一次性 `includes` 未改，属详情页单次开销。
 
-- [ ] **FE-P-09｜低｜小开销** `use-mobile` 每次 getSnapshot 都新建一个 matchMedia
-  - 位置：`web/src/hooks/use-mobile.ts:14`
+- [x] **FE-P-09｜低｜小开销** `use-mobile` 每次 getSnapshot 都新建一个 matchMedia
+  - 位置：`web/src/hooks/use-mobile.ts:6-26`
   - 建议：在模块级缓存 MediaQueryList。
+  - 已处理（2026-12-03）：`MOBILE_QUERY` 与 `mobileQuery` 提升到模块级，`getMobileQuery()` 惰性创建并复用同一个 `MediaQueryList`（不在模块导入时触碰 `window`）；`subscribe`/`getSnapshot`/`getServerSnapshot` 同时改为模块级函数，引用稳定，顺带消除每次渲染重订阅。`useIsMobile` 对外行为不变。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：缓存后的 MediaQueryList 会跨测试用例存活，若未来测试在 import 之后再替换 `window.matchMedia` 桩，需要先重置缓存（当前无此类测试）；外部尺寸变化仍由原生 `change` 事件驱动，无其他影响。
 
 ### 2.2 数据层：TanStack Query / Router / API（FE-Q）
 
-- [ ] **FE-Q-01｜高｜竞态** 关闭播放器时，进度保存与刷新之间有竞态
-  - 位置：`web/src/features/library/player-dialog.tsx:328-344`、`:398-406`
+- [x] **FE-Q-01｜高｜竞态** 关闭播放器时，进度保存与刷新之间有竞态
+  - 位置：`web/src/features/library/player-dialog.tsx:328-344`、`:393-411`
   - 问题：`saveProgress()` 内的 POST 被 `void` 丢弃、没有返回值，cleanup 紧接着就 invalidate history 和 cards。媒体库页的 ContinueWatching 查询处于活跃状态，会立即重拉，GET 可能先于 POST 完成。
   - 依据：`void savePlaybackProgress(...).catch(() => {})`，随后 `saveProgress(); void queryClient.invalidateQueries(...)` ✔已复核
   - 建议：`saveProgress` 返回 Promise，在 cleanup 中 `.finally(refresh)`；或者改用 `useMutation` 的 `onSettled`。
+  - 已处理（2026-12-03）：`saveProgress` 改为 `async`，内部 `await savePlaybackProgress(...)` 并继续吞掉错误，因此总是 resolve；卸载 cleanup 改为 `void saveProgress().finally(() => { ...invalidate historyKeys.all / actorKeys.details / libraryKeys.cards })`，进度 POST 落库后才触发重拉。心跳、设置变更、暂停三处调用点补 `void`，行为不变。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：关闭对话框后的列表/角标刷新会延后到 POST 完成（正常网络下通常不足 100ms）；POST 失败也会刷新，此时展示服务器旧进度，与原来“写入失败静默”的策略一致。cleanup 在 `fileID`/`player` 变化时同样执行并串行刷新；若页面在 POST 完成前整体卸载，刷新可能随请求中断而不发生，原实现也无法保证。
 
-- [ ] **FE-Q-02｜中｜重复 / 遗漏** "卡片角标相关查询"的刷新逻辑手写了 4 处且不一致
-  - 位置：`web/src/api/subtitles.ts:108-116`、`:125-133`、`web/src/features/library/player-dialog.tsx:401-406`、`web/src/api/history.ts:48-54`
+- [x] **FE-Q-02｜中｜重复 / 遗漏** "卡片角标相关查询"的刷新逻辑手写了 4 处且不一致
+  - 位置：`web/src/api/history.ts:43-47`、`web/src/api/subtitles.ts:108-123`、`web/src/features/library/player-dialog.tsx:400-401`
   - 问题：两处用 `refreshQueries`，两处用 `invalidateQueries` 循环；`useClearHistory` 漏刷了 `actorKeys.details`（`actors.ts:57` 的注释说明演员页内嵌卡片也需要刷新）。
   - 依据：`useClearHistory` 的 onSuccess 只刷新 history 和 cards ✔已复核
   - 建议：在 api 层导出 `refreshCardBadges(client)`，4 处统一调用。
+  - 已处理（2026-12-03）：在 `api/history.ts` 导出 `refreshCardBadges(client)`，内部用 `refreshQueries` 统一刷新 `historyKeys.all`、`actorKeys.details` 与 `...libraryKeys.cards`；字幕保存、字幕删除、播放器关闭清理、清空历史四处均改为调用它。`useClearHistory` 由此补上遗漏的 `actorKeys.details`，并和其它三处一样先 cancel 在途读取再失效。helper 放在 `history.ts` 是为了保持依赖无环：它需要 `historyKeys`，若独立成 `card-badges.ts` 会与 `history.ts` 形成循环导入。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：`useClearHistory` 的 `onSuccess` 现在返回刷新 Promise，mutation 的 pending 状态可能延长到历史/卡片重拉结束（与两处字幕 mutation 的原行为一致）；播放器关闭清理仍由 FE-Q-01 保证在进度 POST 之后才调用该 helper。
 
-- [ ] **FE-Q-03｜中｜Query key** 多处使用字面量 key，没走工厂
-  - 位置：`web/src/api/library.ts:203`、`:212`、`web/src/api/play.ts:64`、`:92`、`web/src/api/actors.ts:72`、`web/src/api/pan.ts:87-88`
+- [x] **FE-Q-03｜中｜Query key** 多处使用字面量 key，没走工厂
+  - 位置：`web/src/api/keys.ts:1-107`、`web/src/api/play.ts:65`、`:93`、`web/src/api/actors.ts:66`、`web/src/api/pan.ts:79-80`
   - 建议：补进 `libraryKeys`，新建 `playKeys`；所有 keys 收拢到一个无依赖的 `api/keys.ts`，避免循环导入。
+  - 已处理（2026-12-03）：新建无依赖的 `web/src/api/keys.ts`，集中 `actorKeys`、`authKeys`、`browseHistoryKeys`、`discoverKeys`、`headerSearchKeys`、`historyKeys`、`libraryKeys`、`movieStateKeys`、`offlineKeys`、`panKeys`、`playKeys`、`subscriptionKeys`、`subtitleKeys`、`taskKeys` 全部 key 工厂；原 API 模块改为 import + `export`，现有 `@/api/xxx` 导入路径不变。`play.ts` 两处字面量改用新增的 `playKeys.qualities/start`；`actors.ts` 的 `['subscriptions']` 改用 `subscriptionKeys.all`；`pan.ts` 的 `['library']`/`['offline']` 改用 `libraryKeys.all`/`offlineKeys.all`；`app-search.tsx` 的 header-search 字面量（FE-P-01 新增）收进 `headerSearchKeys`。`library.ts:203/:212` 的 scrape-failed/pending 字面量已在 FE-P-07 收进 `libraryKeys`，本次确认无残留。keys.ts 保持零依赖：`SUBSCRIPTION_PAGE_SIZE` 与 `SubscriptionKind` 移入并从 `subscriptions.ts` 重新导出；`libraryKeys.browse` 参数类型放宽为 `unknown`（仅 key 工厂）。settings 相关 key（data/emby/network/metadata/sources/subscription-settings/magnet-sources）保留原位，留给 FE-Q-04 统一。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；15 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：`libraryKeys.browse` 的参数失去静态约束（调用方 `useBrowseLibraryMovies` 仍有 `BrowseLibraryParams` 类型）；原模块的 re-export 兼容现有导入，但 keys.ts 要等 FE-Q-04 处理 settings key 后才算唯一 key 来源；未做 import-cycle 工具级检查，已人工确认新依赖均指向 keys.ts 且无回边。
 
-- [ ] **FE-Q-04｜低｜Query key** settings 相关 key 分散，`sourcesKey` 同名却指向不同的 key
-  - 位置：`web/src/api/metadata.ts:6`（`['settings','scraping']`）对比 `web/src/api/sources.ts:15`（`['settings','sources']`）；另有 `data.ts:22`、`emby.ts:27`、`network.ts:10`、`subscription-settings.ts:21`
+- [x] **FE-Q-04｜低｜Query key** settings 相关 key 分散，`sourcesKey` 同名却指向不同的 key
+  - 位置：`web/src/api/keys.ts:89-99`、`web/src/api/metadata.ts`、`web/src/api/sources.ts`、`web/src/api/data.ts`、`web/src/api/emby.ts`、`web/src/api/network.ts`、`web/src/api/subscription-settings.ts`、`web/src/api/magnet-sources.ts`
   - 建议：统一为一个 `settingsKeys = { scraping, sources, emby, ... }`。
+  - 已处理（2026-12-03）：在 `api/keys.ts` 新增 `settingsKeys`，收拢 `system`、`logs`、`scraping`、`actorSources`、`sources`、`magnetSources`、`emby`、`network`、`subscription` 九个 settings key。各模块删除本地/重名定义并改用 `settingsKeys`：`metadata.ts` 原私有的 `sourcesKey`（scraping）与 `actorSourcesKey`、`sources.ts` 导出的 `sourcesKey`、`magnet-sources.ts` 的 `magnetSourcesKey`、`data.ts` 的 `dataKeys`、`emby.ts` 的 `embyKeys`、`network.ts` 的 `networkKeys`、`subscription-settings.ts` 的 `subscriptionSettingsKey`。同名 `sourcesKey` 指向不同 key 的问题消除。`tests/emby-settings.test.ts` 改为直接引用 `settingsKeys.emby`；确认无其他外部消费者。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；9 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：本次只统一 key 本身，未新增跨 settings 的整体失效逻辑；后续若需要“保存任一设置后刷新全部设置页”，可在 `settingsKeys` 之外用 `['settings']` 前缀失效，因为所有 settings key 已共享同一前缀。
 
-- [ ] **FE-Q-05｜低｜死配置 / 重复** play.ts 的公共 staleTime 被覆盖，卸载释放的 effect 写了两遍
-  - 位置：`web/src/api/play.ts:54-58`、`:63`、`:71-76`、`:91`、`:99-104`
+- [x] **FE-Q-05｜低｜死配置 / 重复** play.ts 的公共 staleTime 被覆盖，卸载释放的 effect 写了两遍
+  - 位置：`web/src/api/play.ts:55-77`、`:89-97`
   - 问题：公共配置是 `staleTime: Infinity`，两处使用方都改成了 `0`；卸载时 DELETE 的 effect 两处一字不差；`fileID ?? undefined` 多余。
   - 建议：删掉公共 staleTime，抽出 `useReleasePlayback(id)`。
+  - 已处理（2026-12-03）：公共 `options` 中删除被覆盖的 `staleTime`（默认即 0，与两处原覆盖值一致），两个 hook 的局部覆盖值一并删除；抽出 `useReleasePlayback(query.data?.id)` 复用卸载时删除 `/api/play/{id}` 的 effect；`file_id: fileID ?? undefined` 改为 `file_id: fileID`。`movie_id: movieID ?? undefined` 保留：`movieID` 是 `number | null`，而 `apiGet` 只跳过 `undefined`/空串，`null` 必须转换。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：`options` 仍保留 `gcTime: 0` 与 `refetchOnReconnect: false`；本次只改配置归属与 effect 复用，播放会话的创建/释放时序未变。
 
-- [ ] **FE-Q-06｜低｜死代码** 未使用的 key、函数和参数（已 grep 确认）
-  - 位置：`web/src/api/pan.ts:82-83`（`panKeys.files`）、`web/src/api/movie-states.ts:83-85`（`invalidateMovieStates`）、`web/src/api/movie-detail-cache.ts:46`、`:56-60`（`freshOnly` 及 `detailStaleTime`）、`web/src/api/subscriptions.ts:77-81`、`:100-105`（`enabled`、`limit` 参数）
+- [x] **FE-Q-06｜低｜死代码** 未使用的 key、函数和参数（已 grep 确认）
+  - 位置：`web/src/api/keys.ts:70-77`、`web/src/api/movie-states.ts:80`、`web/src/api/movie-detail-cache.ts:38-48`、`web/src/api/subscriptions.ts:69`、`:86`
   - 建议：删除。
+  - 已处理（2026-12-03）：删除 `panKeys.files`（唯一引用在 `tests/query-errors.test.ts`，改用生产在用的 `panKeys.accountFiles`）；删除 `invalidateMovieStates`（仅测试引用，测试改用等价的 `refreshQueries(client, movieStateKeys.all)`）；删除 `findCachedMovieCard` 的 `freshOnly` 参数与 `detailStaleTime`，函数简化为返回最新缓存卡，对应测试断言移除并改名为“invalidated card data stays displayable”；删除 `useSubscriptions`/`useActorFeed` 的 `enabled` 参数及 `useActorFeed` 的 `limit` 参数。**`useSubscriptions` 的 `limit` 未删**：`features/subscriptions/page.tsx:27` 用 `ACTOR_LIMIT` 传入了该参数，属于真实使用，与条目描述不一致，按证据保留。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；7 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：均为未使用代码/参数，生产行为无变化；`useActorFeed` 省略 `limit` 后由 key 工厂与 hook 默认值 `SUBSCRIPTION_PAGE_SIZE` 提供，等价；`invalidateMovieStates` 的测试覆盖转移到 `refreshQueries` 本身。
 
-- [ ] **FE-Q-07｜中｜一致性** mutation 的错误提示有三套写法
-  - 位置：
-    - `meta.errorTitle`：`api/tasks.ts:83`、`api/offline.ts:125`、`api/subscriptions.ts:132`
-    - 调用处手写 `toast.error`：`settings/network-section.tsx:75`、`:100`、`emby-section.tsx:95`、`:124`、`:158`、`download-section.tsx:82`、`sources/sources-section.tsx:94`、`media-sync-section.tsx:72`、`:106`
-    - `notifyTaskError`
+- [x] **FE-Q-07｜中｜一致性** mutation 的错误提示有三套写法
+  - 位置：`web/src/api/network.ts:23`、`web/src/api/emby.ts:39`、`:67`、`web/src/api/subscription-settings.ts:36`、`web/src/api/sources.ts:28`、`web/src/api/actors.ts:61`、`web/src/api/library.ts:183`；调用处 `settings/network-section.tsx`、`settings/emby-section.tsx`、`settings/download-section.tsx`、`sources/sources-section.tsx`、`settings/media-sync-section.tsx`
   - 问题：有的带标题有的不带，容易重复弹出或漏弹。
   - 建议：统一用 `meta: { errorTitle }`，调用处只保留 onSuccess。
+  - 已处理（2026-12-03）：为 7 个 mutation 补 `meta.errorTitle`——网络代理保存、Emby 保存、Emby 连接测试、下载设置保存、存储源保存、重建演员数据、提交重新刮削；删除 5 个组件文件里 8 处调用点手写的 `toast.error(describeApiError(error))`。网络/Emby 的开关失败仍需 `setForm(initial)`，因此保留不含 toast 的 `onError`，其余调用处只保留 `onSuccess`。`notifyTaskError` **有意保留**：三处任务提交错误（扫描/重建任务、影片刮削、加入网盘）使用稳定 sonner `id` 去重并带任务操作按钮，标题还随动作动态变化（如“扫描/重建”），静态 `MutationMeta` 无法表达；强行迁移会重新引入重复弹窗。统一后只剩两种机制：通用 mutation 走 meta，任务提交走 notifyTaskError。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；11 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：全局 toast 没有稳定 id，同一 mutation 短时间连续失败仍可能堆叠（与原先手写 toast 一致）；错误提示现在带标题，且全局 handler 会跳过 `UNAUTHORIZED` 与 `AbortError`，这两类错误不再出现在 mutation toast 中（前者由鉴权门槛处理，后者是主动取消）；`notifyTaskError` 仍是独立机制。
 
-- [ ] **FE-Q-08｜中｜Router 最佳实践** 没有使用 loader，intent 预加载只预载了代码
+- [x] **FE-Q-08｜中｜Router 最佳实践** 没有使用 loader，intent 预加载只预载了代码
   - 位置：`web/src/router.tsx:7-16`、各 `web/src/routes/*.tsx`（如 `routes/movies.tsx:6-9`）
   - 问题：没有注入 `context: { queryClient }`，数据都在组件挂载后才请求，悬停预加载拿不到数据。
   - 建议：用 `createRootRouteWithContext<{queryClient}>()`，列表和详情路由写 `loader: ({context, deps}) => context.queryClient.ensureQueryData(xxxOptions(deps))`，配合 `loaderDeps`。前提是 api 层把 hook 拆成 `xxxOptions`。
+  - 已处理（2026-12-03）：API 层拆出可复用查询配置——`libraryMoviesOptions`/`browseLibraryMoviesOptions`、`actorCatalogOptions`/`actorDetailOptions`、`historyPageOptions`、`subscriptionListOptions`/`actorFeedOptions`、`discoverMoviesOptions`/`discoverTagsOptions`，原 hooks 全部改为 `useQuery(xxxOptions(...))`，缓存语义（staleTime、placeholderData、refetchInterval、refetchOnMount）原样保留。`api/query-client.ts` 新增单例 `appQueryClient`，`main.tsx` 与 `router.tsx` 共用。`routes/__root.tsx` 改用 `createRootRouteWithContext<RouterContext>()`，`router.tsx` 注入 `context: { queryClient: appQueryClient }`。为 `/`、`/movies`、`/actors/`、`/actors/$key`、`/history`、`/discover` 六条列表/详情路由加 `loader` + `loaderDeps` 预取；`/actors/$key` 直接读 `params`（当前版本 `loaderDeps` 的 opts 不含 params）。所有 loader 统一 `.catch(() => undefined)`，预取失败不阻塞导航，页面内联 ErrorState/重试保持不变。`/subscriptions` **不加 loader**：两个查询都带 `refetchOnMount: 'always'`，预取完成后组件挂载仍会无条件重发请求，冷缓存下必然双发（子代理 review 确认）。discover 抽出 `categorySelection`/`categoryMovieParams`/`viewBrowseParams` 纯函数，loader 与组件共用同一参数构造；taxonomy 预取失败时跳过电影预取。`features/movies/page.tsx` 的本地 `PAGE_SIZE` 改用 `LIBRARY_PAGE_SIZE`，避免 loader 与组件 limit 漂移。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；22 个改动文件 `oxfmt` 通过。子代理已对交付做只读 review，确认问题已修复；未做浏览器手测。
+  - 遗留风险：TanStack Router 在根组件（含 AccessGate）之前执行子路由 loader，硬加载时未登录会先发出受保护请求（401 由全局处理，不弹 toast）；项目未配置 `pendingComponent`，后端慢或挂起时首屏可能空白（旧行为是立即渲染页面骨架），review 建议后续用 `defaultPendingComponent` 或根路由 `beforeLoad` 先做鉴权来缓解。首页只预取 `libraryMoviesOptions(1)`（recent 复用同一缓存做 select 切片），`topRated` 仍由组件加载。stale 缓存（默认 30s）下 `ensureQueryData` 会重新请求，可能略微延长导航。discover 分类页需先取 taxonomy 再取电影，首屏比原先并行请求多一轮串行。历史页越界重定向仍留给 FE-Q-09。
 
-- [ ] **FE-Q-09｜中｜过度复杂** 历史页的越界回退逻辑过于复杂
+- [x] **FE-Q-09｜中｜过度复杂** 历史页的越界回退逻辑过于复杂
   - 位置：`web/src/features/history/page.tsx:37-48`、`:69-70`、`web/src/routes/history.tsx:17`
   - 问题：用 useEffect、`isPlaceholderData` 和 `dataPage` 组合判断后重定向，还要渲染一个中间态；内联的 `onPageChange` 导致 effect 每次渲染都重跑。
   - 建议：放进 loader，越界时 `throw redirect({ search: { page: last } })`，删除组件内这套逻辑。
+  - 已处理（2026-12-03）：`routes/history.tsx` 的 loader 在 `ensureQueryData(historyPageOptions(deps.page))` 成功后计算 `lastPage = max(1, ceil(total / HISTORY_PAGE_SIZE))`，`deps.page > lastPage` 时 `throw redirect({ search: lastPage > 1 ? { page: lastPage } : {}, replace: true })`，与原先 `onPageChange` 在 `page > 1` 时携带 `page`、否则用空 search 的约定一致。预取失败（返回 `undefined`）时跳过重定向，保留页面内联错误与重试 UI。`features/history/page.tsx` 删除 `useEffect`、`dataPage`、`pageOutOfRange`、`redirecting` 计算和“正在返回最后一页…”中间态；列表、分页与清空历史逻辑不变。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；2 个改动文件 `oxfmt` 通过。未做浏览器手测（未实际访问越界 URL，也未验证 hover 预加载时的重定向行为）。
+  - 遗留风险：越界判断依赖 loader 预取成功；若首次请求失败、用户再通过页面内联重试成功，重试只 refetch 当前页、不会重新执行 loader，因此越界页会显示空列表而不是回退（原 effect 逻辑在这种“先失败后重试”场景下会回退）。总数在两次请求之间变化仍可能触发二次重定向，但每次页码递减，最终收敛。重定向现在发生在路由匹配阶段，旧页不会先渲染再跳转。
 
-- [ ] **FE-Q-10｜低｜重复校验** validateSearch 抛错后又重复判断一次
+- [x] **FE-Q-10｜低｜重复校验** validateSearch 抛错后又重复判断一次
   - 位置：`web/src/features/actors/search.ts:9-14`、`web/src/features/movies/search.ts:39-52`、`web/src/router.tsx:11-15`
   - 问题：URL 参数非法时会进入全页错误。
   - 建议：抛错后直接 `as` 收窄类型；或者对非法值静默回退到默认值。
+  - 已处理（2026-12-03）：采用建议中的“抛错后直接 `as` 收窄类型”，保留现有非法参数报错行为。`validateActorsSearch` 删除 throw 后对 `follow` 的重复三元判断，改为 `follow as ActorFollowFilter | undefined`。`validateMoviesSearch` 删除 `source`/`status` 的重复判断，直接 `as` 到对应字面量联合；`sort` 保留 `'recent' → undefined` 的归一（合法但属于默认值，不写入 URL），其余值 `as 'rating' | 'release' | undefined`。`router.tsx` 的 `defaultErrorComponent` 未改动。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；2 个改动文件 `oxfmt` 通过。未做浏览器手测（未实际访问非法 URL）。
+  - 遗留风险：非法 URL 参数仍会进入全页错误（未采用“静默回退默认值”方案，与其它 `validateSearch` 的抛错行为保持一致）。`as` 断言的正确性依赖紧邻的 throw 条件：以后若给 `follow`/`sort`/`source`/`status` 增加合法值，必须同步修改 throw 判断，否则新值会被错误收窄为 `undefined`。
 
-- [ ] **FE-Q-11｜低｜一致性** 路由与页面的衔接方式有两种
+- [x] **FE-Q-11｜低｜一致性** 路由与页面的衔接方式有两种
   - 位置：`web/src/features/discover/page.tsx:10-14`（`getRouteApi`）对比 `web/src/routes/movies.tsx:11-21`（通过 props 传入）
   - 建议：统一为一种。
+  - 已处理（2026-12-03）：统一为 props 传参——项目中 movies、actors、history、subscriptions 等页面均由路由取 `search`/`navigate` 后以 props 传入，discover 是唯一的 `getRouteApi`。`features/discover/page.tsx` 删除 `getRouteApi('/discover')`，`DiscoverPage` 改为接收 `search: DiscoverSearch` 与 `onSearchChange(next, options?)`；`routes/discover.tsx` 新增 `DiscoverRoute`，用 `Route.useSearch()`/`Route.useNavigate()` 取路由状态并传入，`onSearchChange` 负责 `replace` 选项。view 切换、分页写入 `${view}Page`（page=1 时清除）、分类筛选经 `updateCategorySearch` 且 `replace: true` 的行为保持不变；`resetScroll` 与原先一致未设置。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；2 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：导航从路由的函数式 search 更新改为页面基于当前渲染的 `search` 对象 spread（与其它页面一致）；每次导航都会触发重新渲染，现有交互下未发现连续操作相互覆盖的风险，但未做手测验证快速切换 tab 后立即翻页的场景。
 
-- [ ] **FE-Q-12｜中｜类型冲突** `ActorSource` 在两个文件中导出，结构不同
+- [x] **FE-Q-12｜中｜类型冲突** `ActorSource` 在两个文件中导出，结构不同
   - 位置：`web/src/api/actors.ts:6-11` 对比 `web/src/api/metadata.ts:55`
   - 建议：后者改名为 `ActorSourceToggle`，或与 FE-Q-13 一起合并。
+  - 已处理（2026-12-03）：`api/metadata.ts` 的设置开关类型重命名为 `ActorSourceToggle`，并与新增的共享类型 `ToggleSource`（`api/toggle-list.ts`）合并；`ScrapingSource` 同样改为 `ToggleSource` 的类型别名。`api/actors.ts` 的 `ActorSource`（演员资料源，含 `provider`/`source_id`/`name`/`avatar`）保持不变。已确认设置页只引用 hooks，未直接导入旧类型名。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；5 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：`ScrapingSource`/`ActorSourceToggle`/`MagnetSource` 现在都是 `ToggleSource` 的别名；若以后设置开关列表需要与演员资料源不同的字段，需要拆回独立类型。`ActorSource`（演员资料源）与 `ActorSourceToggle`（设置开关）名称相近，检索时需注意区分。
 
-- [ ] **FE-Q-13｜低｜重复** "开关列表"类 API 写了 4 份
+- [x] **FE-Q-13｜低｜重复** "开关列表"类 API 写了 4 份
   - 位置：`web/src/api/metadata.ts:37-53`、`:64-80`、`web/src/api/magnet-sources.ts:13-30`、`web/src/api/sources.ts:17-32`、`web/src/features/settings/source-toggle-list.tsx:5-18`
   - 建议：抽工厂函数 `toggleListApi(path, key)`；组件 props 直接使用 `UseQueryResult` 和 `UseMutationResult`。
+  - 已处理（2026-12-03）：新增 `api/toggle-list.ts`，导出 `ToggleSource` 与 `toggleListApi<T extends ToggleSource>(path, queryKey, options?)`；工厂返回 `useList`/`useUpdate`，统一 GET、PUT、`setQueryData` 逻辑，options 支持 `meta` 与 `invalidateOnError`。`metadata.ts`（刮削源、演员源）、`magnet-sources.ts`、`sources.ts` 共四份重复实现全部改为调用工厂；`sources.ts` 通过 options 保留 `meta.errorTitle: '存储源保存失败'` 与失败时 invalidate 的既有行为。`features/settings/source-toggle-list.tsx` 删除手写的 `ToggleSource`/`ToggleQuery`/`ToggleUpdate` 局部类型，props 改为 `UseQueryResult<ToggleSource[]>` 与 `UseMutationResult<ToggleSource[], Error, ToggleSource[]>`；乐观开关、加载态、错误重试逻辑不变。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；5 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：工厂生成 hooks 后以 `export const useXxx = api.useList` 的别名方式导出，调用方名称仍符合 hooks 约定，当前 lint/类型检查通过；若以后要接入更严格的静态 hooks 分析，可能需要改成显式包装函数。工厂 options 目前只覆盖 `meta` 与 `invalidateOnError`，新增其它 mutation 行为时需同步扩展工厂。设置页的开关交互未做手测。
 
-- [ ] **FE-Q-14｜低｜类型重复** 同一结构定义了多个类型
+- [x] **FE-Q-14｜低｜类型重复** 同一结构定义了多个类型
   - 位置：`api/library.ts:26` 的 `LibraryEntity`、`features/movie-detail/metadata.tsx:6` 的 `MetadataEntity`、`api/history.ts:15` 的内联类型；`api/play.ts:30-34` 与 `api/tasks.ts:9-13` 的 `LibrarySource`
   - 建议：复用已有类型。
+  - 已处理（2026-12-03）：`features/movie-detail/metadata.tsx` 删除 `MetadataEntity`，`MovieMetadataValues` 与 `EntityLink` 改用 `api/library.ts` 的 `LibraryEntity`；`api/history.ts` 的 `actors` 内联类型改为 `LibraryEntity[]`；`api/play.ts` 的 `Playback.source` 内联类型改用 `api/tasks.ts` 的 `LibrarySource`（`directory` 为 `PanDirectory = { id; name; path }`，与原内联结构一致）。`LibrarySource` 的唯一定义保留在 `tasks.ts`，`offline.ts`、`library.ts` 等既有引用不变。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：`metadata.tsx` 现在依赖 `api/library` 的 `LibraryEntity`，该类型名偏“媒体库”但结构是通用实体；若将来 discover 元数据与媒体库实体结构分化，需要拆成独立类型。`Playback.source` 与任务系统共享 `LibrarySource`，后端任一侧字段变化会同时影响播放与任务类型。
 
-- [ ] **FE-Q-15｜低｜过度防御** 对类型上必填的字段使用 `?? []` 和 `?.`
+- [x] **FE-Q-15｜低｜过度防御** 对类型上必填的字段使用 `?? []` 和 `?.`
   - 位置：`movie-detail/metadata.tsx:18-19`、`recommendations.tsx:13`、`previews.tsx:12`、`actors/detail-page.tsx:96`、`:135`
   - 建议：类型是必填就直接使用；后端确实可能缺省时再改类型。
+  - 已处理（2026-12-03）：按类型定义的必填字段直接读取。`movie-detail/metadata.tsx` 删除 `actors`/`tags` 的 `?? []` 局部变量，改为直接使用 `movie.actors`/`movie.tags`；`recommendations.tsx` 改为 `movies.slice(0, 4)`；`previews.tsx` 删除 `const items = images ?? []`，直接使用 `images`；`actors/detail-page.tsx` 的 `actor.films?.movies ?? []` 改为 `actor.films.movies`，`actor.aliases?.length` 改为 `actor.aliases.length`（`ActorDetail.films`、`aliases` 在 `api/actors.ts` 中均为必填）。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；4 个改动文件 `oxfmt` 通过。未做浏览器手测。
+  - 遗留风险：本次以 TS 类型为唯一事实来源，未逐一核对后端响应。若旧版后端确实会省略 `films`/`aliases`/`preview_images`/`actor_movies` 等字段，详情页会从“降级为空”变为运行时报错；届时应把这些字段改为可选类型并恢复对应兜底，而不是重新加防御代码。
 
 ### 2.3 shadcn 组件偏离上游与调用处覆盖（FE-U）
 
@@ -1220,9 +1341,12 @@ go mod tidy
   - 问题：圆角从 xl 改成 2xl，间距从 4/3 改成 6/4，CardFooter 去掉了边框和背景，CardTitle 去掉了 leading 和字号；调用处再用 `gap-0 py-0`、`p-3` 覆盖，而且两处重复写。
   - 建议：恢复上游；或者加一个"零间距封面卡"变体。
 
-- [ ] **FE-U-02｜中｜偏离上游** Skeleton 圆角被改，9 处调用在反向覆盖
+- [x] **FE-U-02｜中｜偏离上游** Skeleton 圆角被改，9 处调用在反向覆盖
   - 位置：`web/src/components/ui/skeleton.tsx:7`；调用处 `features/actors/catalog-page.tsx:91`、`features/actors/detail-page.tsx:61`、`:70`、`:75`、`features/discover/category-filters.tsx:61-63`、`features/library/scan-button.tsx:26`、`components/movie/movie-grid-skeleton.tsx:26`
   - 建议：恢复上游的 `rounded-md`。
+  - 已处理（2026-12-03）：`components/ui/skeleton.tsx` 的默认圆角由 `rounded-xl` 恢复为上游的 `rounded-md`。9 处调用覆盖的是各元素的固有形状（头像 `rounded-full`、演员页标签位 `rounded-2xl`、海报/筛选项/按钮位 `rounded-lg`、影片封面 `rounded-none`），与默认值无关，保持不变。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；1 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：未显式覆盖圆角的骨架（演员/详情文字条、`SettingsLoading` 等）圆角由 12px 变为 6px，属预期视觉变化；9 处按用途指定的圆角仍保留，未进一步统一。
 
 - [ ] **FE-U-03｜中｜风格不一致** 浮层圆角不统一，下拉菜单缺少进出场动画
   - 位置：`web/src/components/ui/tooltip.tsx:38`（`rounded-2xl`）、`web/src/components/ui/dropdown-menu.tsx:38-40`、`web/src/components/ui/popover.tsx:34`
@@ -1238,34 +1362,49 @@ go mod tidy
   - 位置：`web/src/components/ui/button.tsx:6`（追加 `cursor-pointer`）、`:14`（secondary hover 改为 color-mix）、`web/src/components/ui/pagination.tsx:9-13`（删掉了 `aria-label`）
   - 建议：在 `globals.css` 的 base 层统一给 button 设置 `cursor: pointer`；分页补回 aria-label。
 
-- [ ] **FE-U-06｜低｜调用处覆盖** Avatar 用 className 设置尺寸
+- [x] **FE-U-06｜低｜调用处覆盖** Avatar 用 className 设置尺寸
   - 位置：`web/src/components/app-search.tsx:112`
   - 问题：写的是 `className="size-10"`，组件已有 `size="lg"`，效果相同。
   - 建议：改为 `size="lg"`。
+  - 已处理（2026-12-03）：核对当前代码，`app-search.tsx` 的演员头像已是 `<Avatar size="lg">`；该问题已在提交 `f2e88c72` 中顺带修复（原为 `className="size-10 shrink-0"`，其中 `shrink-0` 也已包含在 Avatar 基础样式中），本次无需再改代码。全库搜索 `size-10` 仅剩 `components/ui/avatar.tsx` 内部的 `data-[size=lg]:size-10` 定义。
+  - 测试：本次无代码改动，未重新运行测试。未做浏览器手测。
+  - 遗留风险：无；条目中的行号仍为历史值。
 
 - [ ] **FE-U-07｜低｜调用处覆盖** CommandDialog 和 CommandList 的位置、高度被反向覆盖
   - 位置：`web/src/components/app-search.tsx:86`、`:274`
   - 建议：要全局居中就直接改 `components/ui/command.tsx:49`；否则接受上游的默认定位。
 
-- [ ] **FE-U-08｜低｜冗余 class** Button 内的图标手写 `size-4`
+- [x] **FE-U-08｜低｜冗余 class** Button 内的图标手写 `size-4`
   - 位置：`web/src/components/error-state.tsx:20-21`、`features/settings/pan-login-dialog.tsx:165`、`guangya-login-dialog.tsx:169`、`pan-directory-dialog.tsx:94`、`:105`
   - 问题：Button 已有 `[&_svg:not([class*='size-'])]:size-4`；在 `size="sm"` 下手写 `size-4` 反而把图标放大了。
   - 建议：删掉 `size-4`，统一用 `data-icon="inline-start"`。
+  - 已处理（2026-12-03）：`error-state.tsx` 的重试图标去掉 `size-4`、补 `data-icon="inline-start"`；`qr-login-dialog.tsx` 的「重新获取二维码」同样处理（`pan-login-dialog.tsx`/`guangya-login-dialog.tsx` 已按 FE-R-04 合并进该文件）；`pan-directory-dialog.tsx` 的上一页/下一页图标去掉冗余 `size-4`（纯图标按钮不需要 `data-icon`）。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`size="sm"` 的重试图标由 16px 变为 14px；带 `data-icon="inline-start"` 的按钮左内边距变紧（sm 10px→6px、default 10px→8px，与其它内联图标按钮一致）；图标尺寸现依赖 Button 的基础规则，脱离 Button 使用时仍需自行指定。
 
-- [ ] **FE-U-09｜低｜调用处覆盖** 返回按钮硬造了一个尺寸，并且写了两遍
-  - 位置：`web/src/components/page-back-button.tsx:15`、`web/src/features/actors/detail-page.tsx:105-117`
+- [x] **FE-U-09｜低｜调用处覆盖** 返回按钮硬造了一个尺寸，并且写了两遍
+  - 位置：`web/src/components/page-back-button.tsx:17`、`web/src/features/actors/detail-page.tsx:101`
   - 问题：`className="h-11 gap-2 self-start px-3 text-base"`。
   - 建议：与 FE-R-01 一起处理；确实需要的话，在 buttonVariants 中加一个 `xl` 档。
+  - 已处理（2026-12-03）：`PageBackButton` 改用 `<Button size="lg" className="self-start">`，删除 `h-11 gap-2 px-3 text-base` 与图标上的 `size-5`，尺寸完全由 Button 的 `lg` 变体提供；`self-start` 保留用于 `AppPage` 的纵向 flex 布局。核对 `PageBackButton` 仅被 `features/actors/detail-page.tsx:101` 一处引用，原先复制到详情页的第二份实现已由 FE-R-01 消除。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；1 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：返回按钮高度由 44px 降为 `lg` 的 36px，字号由 `text-base` 变为 `text-sm`，图标由 20px 变为 16px，页面顶部视觉会变小；这是按“直接使用 lg”预期产生的变化。
 
-- [ ] **FE-U-10｜低｜调用处覆盖** 全屏预览把 DialogContent 的默认样式全部推翻
+- [x] **FE-U-10｜低｜调用处覆盖** 全屏预览把 DialogContent 的默认样式全部推翻
   - 位置：`web/src/features/movie-detail/preview-viewer.tsx:90`
   - 问题：`inset-0 max-w-none translate-x-0 translate-y-0 rounded-none ring-0 sm:max-w-none`。
   - 建议：给 Dialog 加一个 `fullscreen` 变体。
+  - 已处理（2026-12-03）：`components/ui/dialog.tsx` 用 `cva` 为 `DialogContent` 增加 `variant: 'default' | 'fullscreen'`，两套布局互斥；默认变体保持原有居中卡片样式，`preview-viewer.tsx` 改用 `variant="fullscreen"`，`className` 仅保留 `dark bg-background/70 backdrop-blur-2xl`。全屏变体不渲染 `DialogOverlay`，避免与内容层的 `backdrop-blur-2xl` 叠加。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；2 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：全屏预览少了 `DialogOverlay` 的 `bg-black/10` 暗色底，背景观感会略亮；其它 `DialogContent` 调用点仍使用默认变体，`variant` 暂未迁移到其他场景。
 
-- [ ] **FE-U-11｜低｜调用处覆盖** Badge 上覆盖了尺寸
-  - 位置：`web/src/features/movie-detail/magnets.tsx:293`
+- [x] **FE-U-11｜低｜调用处覆盖** Badge 上覆盖了尺寸
+  - 位置：`web/src/features/movie-detail/magnets.tsx:286`（条目原记 293 行，因近期重构行号漂移）
   - 问题：`px-1.5 py-0 text-[10px]`。
   - 建议：用现有的变体，或者新增一个 `xs` 尺寸。
+  - 已处理（2026-12-03）：按用户决定直接采用默认尺寸，`magnets.tsx` 的 provider 标签改为 `<Badge variant="secondary">`，删除 `shrink-0 px-1.5 py-0 text-[10px]` 覆盖（`shrink-0` 与 `px-2 py-0.5 text-xs` 均为 Badge 基础样式自带），未新增 `xs` 尺寸。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过（仓库中 `tests/browse-history.test.ts`、`tests/client.test.ts` 存在既有格式问题，与本次无关，未处理）。未做浏览器手测。
+  - 遗留风险：该标签从 `text-[10px]`、`py-0` 变为 Badge 默认的 `text-xs`、`py-0.5`（高度 20px），下拉菜单项内的视觉略变大，需要浏览器确认观感。
 
 - [ ] **FE-U-12｜低｜冗余 / 无效 class** app-shell 中的冗余 class
   - 位置：`web/src/components/app-shell.tsx:35`、`:36`、`:62`、`:67`
@@ -1277,99 +1416,153 @@ go mod tidy
 
 ### 2.4 重复组件与死代码（FE-R）
 
-- [ ] **FE-R-01｜中｜未使用 + 重复** `PageBackButton` 没有任何引用，演员详情页复制了同样的逻辑
+- [x] **FE-R-01｜中｜未使用 + 重复** `PageBackButton` 没有任何引用，演员详情页复制了同样的逻辑
   - 位置：`web/src/components/page-back-button.tsx`、`web/src/features/actors/detail-page.tsx:105-117`
   - 依据：`grep page-back-button src` 没有结果 ✔已复核
   - 建议：给 PageBackButton 加 `fallback` 参数，在详情页中复用。
+  - 已处理（2026-12-03）：`PageBackButton` 增加必填 `fallback` 参数（类型为 `FileRouteTypes['to']`，来自 `routeTree.gen.ts`），无历史可回退时跳转该路径；演员详情页删除复制的 `useRouter`/`useCanGoBack`/`ArrowLeftIcon` 与按钮实现，改为 `<PageBackButton fallback="/actors" />`。原写死的 `/discover` 回退随之移除（组件此前无引用）。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；2 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`FileRouteTypes['to']` 依赖 `routeTree.gen.ts` 的生成类型，增删路由后自动更新。按钮的自定义尺寸类 `h-11 gap-2 self-start px-3 text-base` 现在只存在于 `PageBackButton` 一处，FE-U-09 的「写了两遍」已消除；是否进一步在 `buttonVariants` 中抽 `xl` 档仍按 FE-U-09 单独决定。
 
-- [ ] **FE-R-02｜中｜死分支** MovieCard 的内容区分支从未被用到
+- [x] **FE-R-02｜中｜死分支** MovieCard 的内容区分支从未被用到
   - 位置：`web/src/components/movie/movie-card.tsx:10-23`、`:42-50`、`web/src/components/movie/movie-grid-skeleton.tsx:9`、`:27-32`
   - 问题：仅有的两个调用方（`features/discover/movie-card.tsx:27`、`features/library/movie-card.tsx:58`）都传了 `hideContent`；`description`、`titleTooltip`、`children`、CardContent 分支以及 `withContent` 都是死代码。
   - 建议：删掉这些参数和分支，只保留封面形态。
+  - 已处理（2026-12-03）：`MovieCard` 只保留 `movie`/`coverOverlay`/`state` 三个参数，删除 `description`、`titleTooltip`、`children`、`hideContent` 及整个 `CardContent` 内容分支（`title`/`heading` 与 `OverflowTooltip` 引用随之移除）；`movie-grid-skeleton.tsx` 删除 `withContent` 参数、内容骨架分支和 `CardContent` 导入；两个调用方（discover、library 的 movie-card）同步去掉 `hideContent`。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；4 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`MovieCard` 的 `movie` 入参类型仍带 `title` 字段（调用方数据结构本身就有），未进一步收窄；`OverflowTooltip` 仍被 `features/tasks/scan-progress.tsx` 使用，未变成死代码。`components/movie/index.ts` 的导出保持不变，骨架组件签名变化无其他调用方受影响。
 
-- [ ] **FE-R-03｜低｜未使用** `components/ui/checkbox.tsx` 没有任何引用
+- [x] **FE-R-03｜低｜未使用** `components/ui/checkbox.tsx` 没有任何引用
   - 位置：`web/src/components/ui/checkbox.tsx`
   - 依据：`grep ui/checkbox src` 没有结果 ✔已复核
   - 建议：移到回收站，需要时再执行 `shadcn add`。
+  - 已处理（2026-12-03）：全仓（排除 `node_modules`）搜索 `checkbox` 仅命中文件自身定义、`dropdown-menu.tsx` 自带的 `CheckboxItem`、`field.tsx` 的 data-slot 字符串与测试中的 `role="checkbox"`，无任何 import；确认该文件是普通 git 跟踪文件（非符号链接/硬链接）后，已用 `SendToRecycleBin` 移入回收站，未做永久删除。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；`git status` 显示 `D web/src/components/ui/checkbox.tsx`。未做浏览器手测。
+  - 遗留风险：Git 仍跟踪该文件（工作区为删除状态），需要随本次改动提交删除；若之后需要复选框，执行 `shadcn add checkbox` 重新生成（不自动安装）。
 
-- [ ] **FE-R-04｜中｜重复** 115 与光鸭的扫码登录几乎完全复制
+- [x] **FE-R-04｜中｜重复** 115 与光鸭的扫码登录几乎完全复制
   - 位置：`web/src/features/settings/pan-login-dialog.tsx`、`web/src/features/settings/guangya-login-dialog.tsx`（全文约 90% 相同）、`web/src/api/pan.ts:101-149`
   - 问题：`completeLogin` 先在 `:48` 刷新一次 accounts，`changeOpen(false)` 又在 `:43` 刷新一次。
   - 建议：合并为 `<QrLoginDialog provider>`，二维码渲染方式和文案作为参数；api 层合并为 `loginStatusOptions(provider, id)`。
+  - 已处理（2026-12-03）：新建 `web/src/features/settings/qr-login-dialog.tsx`，以 `provider: 'pan' | 'guangya'` 驱动标题/描述/过期与取消文案、二维码渲染（115 用 `<img qr_code>`，光鸭用 `QRCodeSVG qr_code_url`）以及两条差异行为（115 过期自动刷新并 toast；光鸭在 `onOpenChangeComplete` 后再回调 `onAuthorized`）。`api/pan.ts` 合并为 `useBeginLogin(provider)`、`loginStatusOptions(provider, id)`、`useLoginStatus`，用 `LoginSession` 判别联合会话来源，轮询保持 115 1500ms、光鸭 2000ms 与 4 次重试预算；`sources-section.tsx` 改用 `<QrLoginDialog provider=…>`；删除重复的 `useBeginPanLogin`/`useBeginGuangyaLogin`/`panLoginOptions`/`guangyaLoginOptions`/`usePanLoginStatus`/`useGuangyaLoginStatus` 导出，`tests/pan-login-poll.test.ts` 改调 `loginStatusOptions('pan', id)`。`completeLogin` 里重复的 accounts 失效已删除，现在只由 `changeOpen(false)` 失效一次。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；4 个改动/新增文件 `oxfmt --check` 通过；只读子代理对照两个旧实现复核行为一致性，未发现问题。未做浏览器手测。
+  - 遗留风险：`pan-login-dialog.tsx`、`guangya-login-dialog.tsx` 已移入回收站，Git 中为删除状态，需随本次改动提交；FE-U-08 的「位置」仍指向这两个旧文件（`size-4` 图标问题现位于 `qr-login-dialog.tsx` 的「重新获取二维码」按钮），处理 FE-U-08 时需改指新文件；FE-A-01 的条目文本为历史记录，保留原文件名。
 
-- [ ] **FE-R-05｜中｜重复 / 行为不一致** 确认对话框手写了 4 遍
+- [x] **FE-R-05｜中｜重复 / 行为不一致** 确认对话框手写了 4 遍
   - 位置：`web/src/features/history/page.tsx:98-122`、`features/settings/data-section.tsx:152-191`、`features/sources/sources-section.tsx:184-217`、`features/settings/media-sync-section.tsx:131-171`
   - 问题：四处对"进行中能否关闭"的处理各不相同。
   - 建议：抽出 `ConfirmDialog({title, description, confirmLabel, pending, onConfirm})`。
+  - 已处理（2026-12-03）：新增 `web/src/components/confirm-dialog.tsx`（受控 `open`/`onOpenChange`，另有 `children` 插槽用于错误提示），统一规则为 `pending` 期间忽略所有关闭请求（Escape/遮罩/关闭按钮）、隐藏 X、取消禁用、确认禁用并显示 Spinner。四处改用后：history 清空历史、data-section 清理缓存（`InlineError` 走 children）、sources 删除存储源（`pending={save.isPending}`，`remove` 成功后同时关闭编辑框与确认框）、media-sync 重建演员数据（改为受控 state 打开，成功回调关闭并 toast）。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；6 个改动/新增文件 `oxfmt --check` 通过；`tests/media-sync-section.test.tsx` 因直接调用组件而补了 `react.useState` 的 no-op mock，并把重建用例改为触发 `ConfirmDialog.onConfirm`；只读子代理复核关闭/待处理/错误路径，未发现问题。未做浏览器手测。
+  - 遗留风险：行为有意统一为「pending 期间不可关闭」——history 之前允许清空进行中关闭、media-sync 之前点确认立即关闭，现在都会保持打开直到成功；data-section 确认按钮不再显示 Trash2 图标（pending 时统一 Spinner）；sources 的确认框仍是条件渲染，关闭时没有退出动画（与旧实现一致）。
 
-- [ ] **FE-R-06｜中｜重复** 来源标签"115 / 光鸭"的映射散落在 6 处
+- [x] **FE-R-06｜中｜重复** 来源标签"115 / 光鸭"的映射散落在 6 处
   - 位置：`library/movie-card.tsx:61-62`、`library/player-dialog.tsx:443-444`、`movie-detail/magnets.tsx:101`、`:192-196`、`:294`、`movies/filter-bar.tsx:24-29`、`sources/sources-section.tsx:60-65`
   - 建议：在 `lib` 中放一个 `providerLabel(kind)`。
+  - 已处理（2026-12-03）：`web/src/lib/source.ts` 新增 `PanProvider` 类型与 `panProvider(provider?)`（后端 provider 归一化）、`providerLabel`（短标签 115/光鸭）、`providerName`（长名称 115 网盘/光鸭云盘）。替换 `library/movie-card.tsx` 与 `library/player-dialog.tsx` 的徽标、`movie-detail/magnets.tsx` 的 provider 归一化 + 「加入 …」按钮 + 账号徽标、`movies/filter-bar.tsx` 的来源选项、`sources/sources-section.tsx` 的 `KIND_LABELS`。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；6 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`qr-login-dialog.tsx` 的登录标题仍写死「登录 115 网盘」「登录光鸭云盘」（属于登录文案而非来源标签，未改）；`providerLabel`/`providerName` 只覆盖 115/光鸭，本地与 PikPak 仍使用各自标签。
 
-- [ ] **FE-R-07｜中｜重复** 影片角标和 MovieStats 各重复了一份
+- [x] **FE-R-07｜中｜重复** 影片角标和 MovieStats 各重复了一份
   - 位置：`library/movie-card.tsx:61-68` 对比 `library/player-dialog.tsx:443-447`；`movie-detail/hero.tsx:55-79` 对比 `library/player-dialog.tsx:529-549`
   - 建议：抽出 `LibraryMovieBadges` 和 `MovieStats`。
+  - 已处理（2026-12-03）：`components/movie/movie-badges.tsx` 新增 `LibraryMovieBadges`（来源/中文/无码），`components/movie/movie-stats.tsx` 新增 `MovieStats`（发行日期/片长/评分，结构化 props）。`library/movie-card.tsx` 的角标改为共享组件并保留卡片独有的「已看完」；`library/player-dialog.tsx`、`movie-detail/hero.tsx` 删除各自的 `MovieStats` 定义并复用共享组件；同步清理不再使用的 lucide 图标、`LucideIcon`/`StatList`/`LibraryMovieDetail` 导入。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；5 个改动/新增文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`LibraryMovieBadges` 只覆盖两个调用点共有的三枚角标，「已看完」仍只出现在库卡片；`MovieStats` 采用 `{ release_date?, duration, rating, rating_max? }` 结构化入参，后端字段类型变化时需同步更新该类型；角标顺序与图标/文案保持不变。
 
-- [ ] **FE-R-08｜中｜重复 / 不一致** Select 样板代码写了 6 遍以上，而通用封装已经存在
+- [x] **FE-R-08｜中｜重复 / 不一致** Select 样板代码写了 6 遍以上，而通用封装已经存在
   - 位置：`movies/filter-bar.tsx:78-145`、`actors/catalog-page.tsx:62-85`、`discover/category-filters.tsx:38-116`、`discover/common-filter-select.tsx`；现成封装在 `settings/download-section.tsx:35-67`（`PreferenceSelect<T>`）
   - 问题：SelectTrigger 的宽度各不相同。
   - 建议：把 `PreferenceSelect` 提升为共享的 `OptionSelect`。
+  - 已处理（2026-12-03）：新增 `web/src/components/option-select.tsx` 的泛型 `OptionSelect`，统一处理 `items`、选项渲染与空值过滤，并用 `className`/`align`/`placeholder`/`disabled` 保留各调用点的布局差异；替换 `settings/download-section.tsx` 的本地 `PreferenceSelect`（3 处）以及 `movies/filter-bar.tsx`（3 个）、`actors/catalog-page.tsx`（1 个）、`discover/category-filters.tsx`（3 个）、`discover/common-filter-select.tsx`（1 个）的手写 Select。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；6 个改动/新增文件 `oxfmt --check` 通过；只读子代理复核宽度、对齐、占位符、选项顺序与 `all` 映射，未发现问题。未做浏览器手测。
+  - 遗留风险：`OptionSelect` 统一用 `SelectGroup` 包裹选项，设置页下拉的内边距与其他页面一致（轻微视觉归一）；宽度仍由各调用点的 `className` 决定（业务上确实不同），如要完全统一仍需逐个调整；`null` 值现在被忽略（原 `PreferenceSelect` 亦如此，filter-bar 的 `next ?? 'recent'` 属不可达兜底）。
 
-- [ ] **FE-R-09｜低｜重复 / 不一致** 演员头像渲染重复，订阅页没走图片代理
+- [x] **FE-R-09｜低｜重复 / 不一致** 演员头像渲染重复，订阅页没走图片代理
   - 位置：`actors/catalog-page.tsx:117-124`、`actors/detail-page.tsx:120-127`、`subscriptions/actor-strip.tsx:57-64`
   - 问题：订阅页直接用 `src={actor.cover}`，还用 `key={actor.cover}` 强制重新挂载。
   - 建议：抽出 `ActorAvatar`。
+  - 已处理（2026-12-03）：新增 `web/src/components/actor-avatar.tsx`（`name`/`avatar`/`className`/`fallback`），统一走 `imageURL` 图片代理、`keepMounted` 与 loading/error 隐藏；`actors/catalog-page.tsx`、`actors/detail-page.tsx`、`subscriptions/actor-strip.tsx` 均改用它。订阅页头像不再直接使用 `actor.cover`，并移除 `key={actor.cover}` 的强制重挂载；fallback 仍为 `UserRoundIcon`。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；4 个改动/新增文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：订阅页头像现在经过后端图片代理，代理不可用时由 `UserRoundIcon` 兜底；`ActorAvatar` 只覆盖演员头像，演员图集仍使用 `MediaImage`，二者未合并。
 
-- [ ] **FE-R-10｜低｜重复** 可点击卡片的键盘处理写了两份
+- [x] **FE-R-10｜低｜重复** 可点击卡片的键盘处理写了两份
   - 位置：`library/movie-card.tsx:43-55`、`movie-detail/detail-trigger.tsx:21-39`
   - 建议：复用 detail-trigger 的实现。
+  - 已处理（2026-12-03）：新增 `web/src/lib/keyboard.ts` 的 `activateOnKeyDown`（仅处理 Enter/Space，忽略 `defaultPrevented`、子元素冒泡与 `repeat`，经 `currentTarget.click()` 复用点击逻辑）；`movie-detail/detail-trigger.tsx` 保留 `disabled` 判断与用户 `onKeyDown` 前置处理后调用它，`library/movie-card.tsx` 的键盘处理直接复用它，删除原有重复实现。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动/新增文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：库卡片键盘激活现在也会忽略来自子元素的键盘事件并检查 `defaultPrevented`（此前没有这两个判断，但卡片内无可聚焦子控件，实际行为不变）；仅合并键盘处理，外框的 `role`/`tabIndex`/`onClick` 仍由各调用点自行书写。
 
-- [ ] **FE-R-11｜低｜重复 + 缺陷** Network 与 Emby 设置表单的骨架重复，Network 少了一个短路判断
+- [x] **FE-R-11｜低｜重复 + 缺陷** Network 与 Emby 设置表单的骨架重复，Network 少了一个短路判断
   - 位置：`web/src/features/settings/network-section.tsx:23-80`、`web/src/features/settings/emby-section.tsx:34-100`
   - 问题：代理原本是关闭的，用户先开再关，会多发一次关闭请求，并弹出"已关闭网络代理"提示。Emby 有 `if (!config.enabled) return` 这个短路，Network 没有。
   - 依据：network-section.tsx 的 `handleToggle` 在关闭分支中直接 `mutate` ✔已复核
   - 建议：Network 补上同样的判断；可以抽出 `useSettingsForm`。
+  - 已处理（2026-12-03）：`network-section.tsx` 的 `handleToggle` 在 `mutate` 前补上 `if (!config.enabled) return`，与 Emby 一致，代理未实际启用时不再发关闭请求或弹出提示；新增 `web/src/features/settings/use-settings-form.ts` 的 `useSettingsForm(config, configToFormData)`，统一 `initial`/`form`/`setForm`/`isDirty`（浅比较）/`updateField`，Network 与 Emby 两个表单改用它，删除各自的 `useMemo`/`useState`、`updateField` 与手写 `isDirty`。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动/新增文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`isDirty` 为字段浅比较，仅适用于原始值或整体替换的字段；短路判断仍以服务器 `config.enabled` 为准（与 Emby 相同），本地先开再关不会提示；外层 section 的加载/错误/keyed form 骨架仍重复，未纳入本次改动。
 
-- [ ] **FE-R-12｜低｜重复** `sameSource` 和 `sourceKey` 各写了一遍取目录 ID 的分支
+- [x] **FE-R-12｜低｜重复** `sameSource` 和 `sourceKey` 各写了一遍取目录 ID 的分支
   - 位置：`web/src/lib/source.ts:7-8`、`:14`
   - 建议：抽出 `dirOf(source)`。
+  - 已处理（2026-12-03）：`web/src/lib/source.ts` 新增模块内 `dirOf(source)`，统一从 `directory_id` / `directory.id` 两种形态取目录 ID；`sameSource` 与 `sourceKey` 改用它，删除各自的条件分支。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；1 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`dirOf` 保持模块私有（调用点都在本文件），如后续其他模块需要取目录 ID 再导出；`sameSource`/`sourceKey` 的入参类型与空值语义保持不变。
 
-- [ ] **FE-R-13｜低｜重复** app-search 自写了 `useDebounced`，与 hooks 目录中的防抖重叠
+- [x] **FE-R-13｜低｜重复** app-search 自写了 `useDebounced`，与 hooks 目录中的防抖重叠
   - 位置：`web/src/components/app-search.tsx:52-59`
   - 建议：移入 `hooks/` 复用。
+  - 已处理（2026-12-03）：新增 `web/src/hooks/use-debounced.ts` 的通用 `useDebounced(value, delay)`（行为与原实现一致），`app-search.tsx` 删除本地定义并改为导入，同时移除不再使用的 `useEffect` 导入。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；2 个改动/新增文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`hooks/use-debounced-search.ts` 是「URL 同步 + 提交回调」的专用防抖，与本通用值防抖语义不同，未合并；`useDebounced` 目前仍只有 app-search 一个使用点。
 
 ### 2.5 React 写法、UI 一致性与可访问性（FE-A）
 
-- [ ] **FE-A-01｜低｜React 19** 用 ref 加 effect 同步"最新值"
+- [x] **FE-A-01｜低｜React 19** 用 ref 加 effect 同步"最新值"
   - 位置：`library/player-dialog.tsx:305-323`、`settings/pan-login-dialog.tsx:103-112`、`guangya-login-dialog.tsx:112-121`
   - 问题：项目中已经在用 `useEffectEvent`（`hooks/use-debounced-search.ts:27`）。
   - 建议：改用 `useEffectEvent`，删掉这些 ref。
+  - 已处理（2026-12-03）：`player-dialog.tsx` 的 `saveProgress` 改为 `useEffectEvent`，直接读取最新的 `quality`/`subtitle`/`subtitleOffset`，删除 `qualityRef`/`subtitleRef` 及两个同步 effect，三个调用它的 effect 依赖中移除 `saveProgress`；`pan-login-dialog.tsx`、`guangya-login-dialog.tsx` 改用 `useEffectEvent(onAuthorized)`，删除 `authorizedSessionId` 守卫 ref——登录状态查询在 `authorized/expired/canceled` 后停止轮询（`api/pan.ts:105-109`、`:131-135`），`state`、`account_id`、`session.id` 三个原始值依赖足以保证每个会话只回调一次；pan 的 `refreshedSessionId` 属于另一条过期刷新 effect，未动。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；3 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`saveProgress` 作为 effect event 只能在 effect 及其派生的定时器/清理中调用（现有调用点均满足），若将来需要在事件处理或渲染期直接调用，需改回普通函数方案。登录对话框的「只回调一次」依赖状态查询授权后停止轮询这一行为，若该行为改变（授权后继续轮询且 `account_id` 变化），可能重复调用 `onAuthorized`。
 
 - [ ] **FE-A-02｜低｜冗余状态｜⚠待实测** 字幕对话框的 `closing` 和 `showBody` 状态可能多余
   - 位置：`web/src/features/library/subtitle-dialog.tsx:74-94`
   - 问题：Base UI 的 Dialog.Portal 默认在退出动画结束后才卸载。
   - 建议：直接渲染 `<SubtitleManager />`，然后在浏览器中确认关闭动画正常。
 
-- [ ] **FE-A-03｜低｜绕法可能多余｜⚠待实测** `cueSignature` 加 eslint-disable
+- [x] **FE-A-03｜低｜绕法可能多余** `cueSignature` 加 eslint-disable
   - 位置：`web/src/features/library/player-subtitles.tsx:51-67`、`:139-142`
   - 问题：`combineCues` 是模块级的稳定引用，TanStack v5 对 combine 有记忆化。
   - 建议：先在浏览器中确认引用确实稳定，再恢复为正常的依赖数组。
+  - 已处理（2026-12-03）：删除 `cueSignature` 函数及其 eslint-disable，`PlayerSubtitles` 的轨迹添加 effect 恢复为直接依赖 `[player, tracks, cues.data, offset, attached, cues.settled]`。依据：本地 `@tanstack/query-core@5.108.4` 的 `queriesObserver.js` 中 `#combineResult` 只在 per-query 结果数组引用变化、queryHash 变化或 combine 引用变化时重算，并用 `replaceEqualDeep` 做结构共享；`useQueries` JSDoc 亦承诺结果尽可能保持引用稳定。`combineCues` 是模块级稳定引用；`tracks` 来自 `useMovieSubtitles().data`（react-query 结构共享），且 `PlayerSubtitles` 只在 `data` 已定义时渲染。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。另用内联 Node 脚本对 5.108.4 的 `QueriesObserver.getOptimisticResult` 模拟连续两次渲染，combine 产物与 `data` 数组均返回同一引用（`sameCombined: true, sameData: true`）。未做浏览器手测。
+  - 遗留风险：稳定性依赖 TanStack Query 的结构共享保证——若升级后该行为改变，或父组件将来对 `tracks` 做内联 map/filter 产生新数组，effect 会在无关重渲染中重跑并重新添加字幕轨（可能丢失当前选择）。`cueSignature` 的旧写法对「首尾时间与条数不变、中间内容变化」不敏感；新写法按内容引用变化重加，行为更正确。
 
-- [ ] **FE-A-04｜低｜无效 memo** useCallback 没有效果
+- [x] **FE-A-04｜低｜无效 memo** useCallback 没有效果
   - 位置：`web/src/features/movies/page.tsx:38-50`
   - 问题：`MovieFilterBar` 没有用 memo，缓存回调没有收益。
   - 建议：删除。
+  - 已处理（2026-12-03）：`MoviesPage` 的 `handleFiltersChange`、`handlePageChange` 改回普通函数声明，删除 `useCallback` 导入。两者都没有 memo 化的接收方：`MovieFilterBar`（`filter-bar.tsx:38`）与 `ListPagination`（`list-pagination.tsx:12`）都是普通函数组件；`MovieFilterBar` 内的 `useDebouncedSearch` 通过 `useEffectEvent` 读取最新回调，也不依赖 `onChange` 引用稳定。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：若将来给 `MovieFilterBar`/`ListPagination` 加 `memo`，需要重新恢复稳定回调（届时再引入 `useCallback`）；当前删除不影响筛选与分页行为。
 
-- [ ] **FE-A-05｜低｜冗余逻辑** 导航激活状态判断了两套
+- [x] **FE-A-05｜低｜冗余逻辑** 导航激活状态判断了两套
   - 位置：`web/src/components/app-navigation.tsx:43-58`
   - 问题：手动计算了 `active`，同时又给 Link 传了 `activeOptions`。
   - 建议：保留其一。
+  - 已处理（2026-12-03）：保留 Link + `activeOptions` 为唯一激活来源，删除 `useLocation`、手动 `pathname` 判断与 `isActive`。Link 激活时通过 `activeProps={{ 'data-active': '' }}` 输出侧边栏样式钩子——Base UI 的 `getStateAttributesProps` 在 `state.active` 为 true 时输出 `data-active=""`、false 时省略，`sidebar.tsx` 的 cva 使用 `data-active:` 变体，两者属性值一致；同时保留 Link 自身的 `data-status="active"` 与 `aria-current="page"`。路径匹配语义不变：`resolveIsActive` 的非精确匹配已含段边界判断（`link.js:35`），`includeSearch: false` 与原先只比较 pathname 等价。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：激活样式依赖「Link 的 `activeProps` 输出 `data-active` + 侧边栏 cva 的 `data-active:` 变体」这一约定；若升级 TanStack Router 改变 activeProps 合并行为，或侧边栏改为按取值（如 `data-active="true"`）匹配，需要同步调整。切换路由时不再订阅 pathname 的 `useLocation`，改为每个 Link 内部订阅，行为等价。
 
-- [ ] **FE-A-06｜低｜写法** 回调 ref 等价于直接传 ref
+- [x] **FE-A-06｜低｜写法** 回调 ref 等价于直接传 ref
   - 位置：`web/src/components/overflow-tooltip.tsx:28-30`
   - 建议：改为 `ref={triggerRef}`。
+  - 已处理（2026-12-03）：`TooltipTrigger` 改为直接传 `ref={triggerRef}`，删除内联回调。因本地 `components/ui/tooltip.tsx` 的包装把 Trigger 的 ref 类型声明为 `Ref<HTMLButtonElement>`（Base UI 的 `Trigger.Props` 含 `ComponentPropsWithRef<'button'>`），`triggerRef` 相应由 `HTMLElement` 收窄为 `HTMLButtonElement`；该 ref 仅用于读取 `scrollWidth`/`scrollHeight`/`clientWidth`/`clientHeight`，对所有元素均有效。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`OverflowTooltip` 的 children 可以是非 button 元素（现有调用处为 `<p>` 与卡片标题元素），而 ref 类型按 Base UI 包装声明为 `HTMLButtonElement`；当前只读通用布局属性，若将来读取 button 专有属性会在非 button 元素上失效。
 
-- [ ] **FE-A-07｜低｜一致性** 加载、空、错误状态的表现不统一
+- [x] **FE-A-07｜低｜一致性** 加载、空、错误状态的表现不统一
   - 位置：
     - `movie-detail/magnets.tsx:51`、`:258` 用 `LoaderCircleIcon animate-spin`，其他地方用 `Spinner`；
     - EmptyState 只有 `history/page.tsx:70`、`:72` 和 `library/page.tsx:73` 传了自定义尺寸；
@@ -1377,25 +1570,41 @@ go mod tidy
     - `subtitle-dialog.tsx:139` 是一个裸 Spinner；
     - 演员详情页没有 PageHeader。
   - 建议：统一使用 Spinner，EmptyState 统一尺寸或做成变体。
+  - 已处理（2026-12-03）：`movie-detail/magnets.tsx` 两处 `LoaderCircleIcon animate-spin` 改为 `Spinner` 并删除该图标导入；`components/empty-state.tsx` 新增 `fill` 变体（`min-h-0 flex-1 py-12`），`history/page.tsx`、`library/page.tsx` 改用 `fill` 并删除重复的自定义 className；`player-dialog.tsx` 的「正在加载播放地址」改为 `Spinner` + 文案横排；`subtitle-dialog.tsx` 的裸 `Spinner` 改为与搜索状态一致的「Spinner + 正在加载字幕…」。演员详情页未改：页面已有完整 hero 头部（`h1` + 头像 + 关注按钮），强行套 `PageHeader` 会重复标题并改变布局，留待产品层面确认是否需要标准页头。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；6 个改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：演员详情页仍未使用 `PageHeader`，与其他页面的标题区结构不一致；`EmptyState` 的 `fill` 变体依赖 `cn`（tailwind-merge）把 `min-h-80` 合并为 `min-h-0`，与原 `className` 覆盖方式一致。`Spinner` 自带 `role="status"`/`aria-label="Loading"`，嵌入按钮时与既有用法（登录、扫描、设置等按钮）一致。
 
-- [ ] **FE-A-08｜低｜一致性 / 可访问性** 封面提示方式混用，图片缺少 alt
+- [x] **FE-A-08｜低｜一致性 / 可访问性** 封面提示方式混用，图片缺少 alt
   - 位置：`web/src/components/movie/movie-cover-overlay.tsx:28`、`web/src/components/movie/movie-cover.tsx:13-19`、`web/src/components/media-image.tsx:69-70`
   - 问题：遮罩用原生 `title=`，卡片用 OverflowTooltip；MovieCover 没有传 alt，渲染出的 `<img>` 没有 alt 属性。
   - 建议：装饰性图片显式写 `alt=""`；提示方式统一为一种。
+  - 已处理（2026-12-03）：`MediaImage` 的 `alt` 参数默认 `''`，所有未显式传 alt 的调用（含 `MovieCover`）现在都渲染出 `alt=""`；`MovieCoverCaption` 删除原生 `title` 属性——caption 容器是 `pointer-events-none`（让点击穿透到卡片），原生 title tooltip 实际不会触发，删除后提示机制统一为 `OverflowTooltip`。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：discover/library 的封面卡片都传了 `hideContent`，正文标题（OverflowTooltip 所在处）不渲染，因此封面标题截断后没有 tooltip；若要补上，需要一个可交互的触发器（caption 当前是 pointer-events-none），本次未做。
 
-- [ ] **FE-A-09｜低｜硬编码颜色** 评分星标的黄色是写死的
+- [x] **FE-A-09｜低｜硬编码颜色** 评分星标的黄色是写死的
   - 位置：`web/src/components/movie/movie-cover-overlay.tsx:8-9`、`:28`、`:31`
   - 问题：`fill-yellow-400 text-yellow-400`，而 globals 中的 `--warning` 一直没被使用。
   - 建议：改用 `text-warning`，或新增 `--rating` token。
+  - 已处理（2026-12-03）：`StarIcon` 改为 `fill-rating text-rating`；`globals.css` 的 `@theme inline` 增加 `--color-rating: var(--rating)`，`:root`/`.dark` 中设置 `--rating: var(--color-yellow-400)`，恢复原来的纯黄色。原 `--warning` 因不再使用已删除（含 `--color-warning` 映射与两套主题定义）。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；`npm run build` 通过（仅有既有的 chunk 体积警告），构建产物中已生成 `.fill-rating`/`.text-rating`；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`--rating` 固定为 `yellow-400`，当前只用于黑底评分胶囊，视觉与改动前一致；若以后用于浅色背景的评分图标，需重新评估对比度，必要时按主题分别取值。
 
-- [ ] **FE-A-10｜低｜无效 token** CSS 变量定义了却没有使用
+- [x] **FE-A-10｜低｜无效 token** CSS 变量定义了却没有使用
   - 位置：`web/src/styles/globals.css:12-16`、`:19`、`:170-173`、`:181`、`:215-221`
   - 问题：`--chart-1..5` 和 `--warning` 没有被使用（已 grep 确认）。
   - 建议：在 FE-A-09 中用上，或者删除。
+  - 已处理（2026-12-03）：`--warning` 已由 FE-A-09 使用，保留；删除 `--chart-1..5`——包括 `@theme inline` 中的 `--color-chart-*` 映射与 `:root`、`.dark` 两套定义。删除前重新 grep：`src` 内与 `shadcn` 基础 CSS 均无引用。
+  - 后续（2026-12-03）：FE-A-09 改为使用专用 `--rating` token 后，`--warning` 不再有引用，已删除 `@theme inline` 的 `--color-warning` 映射及 `:root`、`.dark` 中的 `--warning` 定义。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未跑 `npm run build`、未做浏览器手测。
+  - 遗留风险：`--chart-*` 是 shadcn 默认主题的一部分，本次按「未使用即删除」处理；若将来引入图表组件，需要恢复这些 token 及映射。
 
-- [ ] **FE-A-11｜低｜可访问性** 图标按钮缺少 aria-label
+- [x] **FE-A-11｜低｜可访问性** 图标按钮缺少 aria-label
   - 位置：`movie-detail/preview-viewer.tsx:93`、`settings/pan-directory-dialog.tsx:87-106`、`tasks/task-toast-actions.tsx:28-34`、`:56-62`
   - 建议：补上 aria-label。
+  - 已处理（2026-12-03）：`preview-viewer.tsx` 关闭按钮补 `aria-label="关闭预览"`；`pan-directory-dialog.tsx` 翻页按钮补 `aria-label="上一页"`/`"下一页"`（与 `ListPagination` 的按钮文案一致）；`task-toast-actions.tsx` 取消、关闭按钮分别补 `aria-label="取消任务"`/`"关闭通知"`（与 Tooltip 文案一致）。
+  - 测试：`npm run typecheck`、`npm run lint` 通过；`npm test` 通过（33 个测试文件、195 项）；改动文件 `oxfmt --check` 通过。未做浏览器手测。
+  - 遗留风险：`task-toast-actions.tsx` 的 Tooltip 文案与 `aria-label` 现在是两处独立字符串，未来改文案需同步。
 
 ### 2.6 videojs 目录（FE-V）
 

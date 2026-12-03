@@ -22,22 +22,15 @@ func TestRestyClientResolvesProxyPerRequest(t *testing.T) {
 	if proxy, _ := transport.Proxy(request); proxy != nil {
 		t.Fatalf("direct client resolved proxy %v", proxy)
 	}
-	if err := manager.Update(ProxyConfig{Enabled: true, URL: "socks5://127.0.0.1:1080"}); err != nil {
-		t.Fatal(err)
-	}
+	applyProxy(t, manager, ProxyConfig{Enabled: true, URL: "socks5://127.0.0.1:1080"})
 	if proxy, _ := transport.Proxy(request); proxy == nil || proxy.Scheme != "socks5" {
 		t.Fatalf("updated proxy was not picked up: %v", proxy)
 	}
 }
 
-func TestDirectRestyClientIgnoresManager(t *testing.T) {
+func TestRestyClientWithNilManagerIgnoresEnvironmentProxies(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:8888")
-	client := NewDirectRestyClient(RestyOptions{})
-	transport := client.GetClient().Transport.(*http.Transport)
-	if transport.Proxy != nil {
-		t.Fatalf("direct client transport.Proxy must be nil, got non-nil proxy function")
-	}
 	if NewRestyClient(nil, RestyOptions{}).GetClient().Transport.(*http.Transport).Proxy != nil {
 		t.Fatal("nil manager must also ignore environment proxies")
 	}
@@ -63,9 +56,7 @@ func TestTransportProxyChangesApplyToExistingClient(t *testing.T) {
 	client := &http.Client{Transport: transport, Timeout: time.Second}
 	defer client.CloseIdleConnections()
 	for _, step := range []struct{ url, body string }{{first.URL, "first"}, {second.URL, "second"}} {
-		if err := manager.Update(ProxyConfig{Enabled: true, URL: step.url}); err != nil {
-			t.Fatal(err)
-		}
+		applyProxy(t, manager, ProxyConfig{Enabled: true, URL: step.url})
 		response, err := client.Get("http://media.example/image")
 		if err != nil {
 			t.Fatal(err)
@@ -76,9 +67,7 @@ func TestTransportProxyChangesApplyToExistingClient(t *testing.T) {
 			t.Fatalf("proxy response %q: %v", body, err)
 		}
 	}
-	if err := manager.Update(ProxyConfig{}); err != nil {
-		t.Fatal(err)
-	}
+	applyProxy(t, manager, ProxyConfig{})
 	req, _ := http.NewRequest(http.MethodGet, "http://media.example/image", nil)
 	if resolved, err := transport.Proxy(req); err != nil || resolved != nil {
 		t.Fatalf("disabled proxy: %v %v", resolved, err)

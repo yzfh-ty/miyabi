@@ -5,8 +5,8 @@ import type { ReactNode } from 'react'
 export function MovieRatingPill({ rating }: { rating: number }) {
   if (!(rating > 0)) return null
   return (
-    <div className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-xs font-semibold text-white backdrop-blur-sm">
-      <StarIcon className="size-3.5 fill-yellow-400 text-yellow-400" />
+    <div className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 rounded-full bg-background px-2 py-0.5 text-xs font-semibold">
+      <StarIcon className="size-3.5 fill-rating text-rating" />
       <span className="tabular-nums">{rating.toFixed(1)}</span>
     </div>
   )
@@ -25,9 +25,7 @@ export function MovieCoverCaption({
 }) {
   return (
     <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-linear-to-t from-black/85 via-black/45 to-transparent p-3 pt-8">
-      <h3 className="truncate text-sm leading-5 font-semibold text-white" title={title}>
-        {title}
-      </h3>
+      <h3 className="truncate text-sm leading-5 font-semibold text-white">{title}</h3>
       {subtitle ? <p className="mt-0.5 truncate text-xs text-white/75">{subtitle}</p> : null}
       {children}
     </div>

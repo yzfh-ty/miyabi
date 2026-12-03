@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { actorKeys } from '@/api/actors'
 import { apiDelete, apiGet, apiPost } from '@/api/client'
-import { historyKeys } from '@/api/history'
+import { refreshCardBadges } from '@/api/history'
+import { subtitleKeys } from '@/api/keys'
 import { libraryKeys } from '@/api/library'
 import { refreshQueries } from '@/api/query-refresh'
 
@@ -38,12 +38,7 @@ export type SubtitlePreview = {
 /** A cue as the player reads it, in seconds. */
 export type SubtitlePlayerCue = { startTime: number; endTime: number; text: string }
 
-export const subtitleKeys = {
-  all: ['subtitles'] as const,
-  tracks: (movieID: number) => ['subtitles', movieID, 'tracks'] as const,
-  search: (movieID: number) => ['subtitles', movieID, 'search'] as const,
-  cues: (movieID: number, trackID: number) => ['subtitles', movieID, 'cues', trackID] as const
-}
+export { subtitleKeys }
 
 const base = (movieID: number) => `/api/library/movies/${movieID}/subtitles`
 
@@ -106,14 +101,10 @@ export function useSaveSubtitle(movieID: number) {
     // The Chinese-subtitle badge is derived from the tracks on cards, the
     // movie detail, and history entries.
     onSuccess: () =>
-      refreshQueries(
-        queryClient,
-        subtitleKeys.tracks(movieID),
-        libraryKeys.detail(movieID),
-        actorKeys.details,
-        historyKeys.all,
-        ...libraryKeys.cards
-      ),
+      Promise.all([
+        refreshQueries(queryClient, subtitleKeys.tracks(movieID), libraryKeys.detail(movieID)),
+        refreshCardBadges(queryClient)
+      ]),
     meta: { errorTitle: '下载字幕失败' }
   })
 }
@@ -123,14 +114,10 @@ export function useDeleteSubtitle(movieID: number) {
   return useMutation({
     mutationFn: (trackID: number) => apiDelete<void>(`${base(movieID)}/${trackID}`),
     onSuccess: () =>
-      refreshQueries(
-        queryClient,
-        subtitleKeys.tracks(movieID),
-        libraryKeys.detail(movieID),
-        actorKeys.details,
-        historyKeys.all,
-        ...libraryKeys.cards
-      ),
+      Promise.all([
+        refreshQueries(queryClient, subtitleKeys.tracks(movieID), libraryKeys.detail(movieID)),
+        refreshCardBadges(queryClient)
+      ]),
     meta: { errorTitle: '删除字幕失败' }
   })
 }

@@ -1,6 +1,6 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 
-import { useBrowseLibraryMovies, useLibraryFilterOptions } from '@/api/library'
+import { LIBRARY_PAGE_SIZE, useBrowseLibraryMovies, useLibraryFilterOptions } from '@/api/library'
 import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
@@ -18,8 +18,6 @@ import {
 } from '@/features/movies/search'
 import type { MoviesFilter } from '@/features/movies/types'
 
-const PAGE_SIZE = 20
-
 export function MoviesPage({
   search,
   onSearchChange
@@ -31,23 +29,17 @@ export function MoviesPage({
   const options = useLibraryFilterOptions()
   const filters = useMemo(() => moviesFilterFromSearch(search), [search])
   const page = search.page ?? 1
-  const movies = useBrowseLibraryMovies({ ...filters, page, limit: PAGE_SIZE })
+  const movies = useBrowseLibraryMovies({ ...filters, page, limit: LIBRARY_PAGE_SIZE })
   const items = movies.data?.movies ?? []
-  const totalPages = Math.max(1, Math.ceil((movies.data?.total ?? 0) / PAGE_SIZE))
+  const totalPages = Math.max(1, Math.ceil((movies.data?.total ?? 0) / LIBRARY_PAGE_SIZE))
 
-  const handleFiltersChange = useCallback(
-    (next: MoviesFilter, options?: { replace?: boolean }) => {
-      onSearchChange({ ...moviesSearchFromFilter(next), page: undefined }, options)
-    },
-    [onSearchChange]
-  )
+  function handleFiltersChange(next: MoviesFilter, options?: { replace?: boolean }) {
+    onSearchChange({ ...moviesSearchFromFilter(next), page: undefined }, options)
+  }
 
-  const handlePageChange = useCallback(
-    (next: number) => {
-      onSearchChange({ ...moviesSearchFromFilter(filters), page: next > 1 ? next : undefined })
-    },
-    [filters, onSearchChange]
-  )
+  function handlePageChange(next: number) {
+    onSearchChange({ ...moviesSearchFromFilter(filters), page: next > 1 ? next : undefined })
+  }
 
   return (
     <AppPage>
@@ -56,7 +48,7 @@ export function MoviesPage({
       <MovieFilterBar options={options.data} value={filters} onChange={handleFiltersChange} />
 
       {movies.isPending ? (
-        <MovieGridSkeleton count={PAGE_SIZE} />
+        <MovieGridSkeleton count={LIBRARY_PAGE_SIZE} />
       ) : movies.isError ? (
         <ErrorState
           message="无法读取影片，请检查后端服务后重试"

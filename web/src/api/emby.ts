@@ -7,6 +7,7 @@ import {
 } from '@tanstack/react-query'
 
 import { apiGet, apiPost, apiPut } from '@/api/client'
+import { settingsKeys } from '@/api/keys'
 
 export type EmbyConfig = {
   enabled: boolean
@@ -24,13 +25,9 @@ export type EmbyServerInfo = {
   id: string
 }
 
-export const embyKeys = {
-  config: ['settings', 'emby'] as const
-}
-
 export function useEmbyConfig() {
   return useQuery({
-    queryKey: embyKeys.config,
+    queryKey: settingsKeys.emby,
     queryFn: ({ signal }) => apiGet<EmbyConfig>('/api/settings/emby', undefined, signal),
     staleTime: 15_000
   })
@@ -39,21 +36,22 @@ export function useEmbyConfig() {
 export function updateEmbyConfigOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: (config: EmbyConfig) => apiPut<EmbyConfig>('/api/settings/emby', config),
+    meta: { errorTitle: 'Emby 设置保存失败' },
     onMutate: async next => {
-      await queryClient.cancelQueries({ queryKey: embyKeys.config })
-      queryClient.setQueryData<EmbyConfig>(embyKeys.config, previous => ({
+      await queryClient.cancelQueries({ queryKey: settingsKeys.emby })
+      queryClient.setQueryData<EmbyConfig>(settingsKeys.emby, previous => ({
         ...previous,
         ...next,
         local_dir: next.local_dir || previous?.local_dir
       }))
     },
     onSuccess: next => {
-      queryClient.setQueryData(embyKeys.config, next)
+      queryClient.setQueryData(settingsKeys.emby, next)
     },
     onError: () => {
       // The backend can save settings before reporting a scan enqueue failure,
       // so reconcile with the server instead of restoring a stale snapshot.
-      void queryClient.invalidateQueries({ queryKey: embyKeys.config })
+      void queryClient.invalidateQueries({ queryKey: settingsKeys.emby })
     }
   })
 }
@@ -65,6 +63,7 @@ export function useUpdateEmbyConfig() {
 export function useTestEmbyConfig() {
   return useMutation({
     mutationFn: (config?: Partial<EmbyConfig>) =>
-      apiPost<EmbyServerInfo>('/api/settings/emby/test', config)
+      apiPost<EmbyServerInfo>('/api/settings/emby/test', config),
+    meta: { errorTitle: 'Emby 连接测试失败' }
   })
 }

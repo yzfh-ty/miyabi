@@ -1,8 +1,7 @@
-import { useMemo, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { GlobeIcon, SaveIcon } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { describeApiError } from '@/api/client'
 import { type NetworkConfig, useNetworkConfig, useUpdateNetworkConfig } from '@/api/network'
 import { InlineError } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
@@ -10,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow, SettingsActions, SettingsLoading, SettingsSection } from './shared'
+import { useSettingsForm } from './use-settings-form'
 
 interface NetworkFormData {
   enabled: boolean
@@ -47,15 +47,9 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
   const updateConfig = useUpdateNetworkConfig()
   const inputRef = useRef<HTMLInputElement>(null)
 
-  const initial = useMemo(() => configToFormData(config), [config])
-  const [form, setForm] = useState<NetworkFormData>(initial)
+  const { initial, form, setForm, isDirty, updateField } = useSettingsForm(config, configToFormData)
 
-  const isDirty = form.enabled !== initial.enabled || form.url !== initial.url
   const disabled = updateConfig.isPending
-
-  function updateField<K extends keyof NetworkFormData>(key: K, value: NetworkFormData[K]) {
-    setForm(prev => ({ ...prev, [key]: value }))
-  }
 
   function handleToggle(checked: boolean) {
     if (checked) {
@@ -64,6 +58,8 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
     }
 
     updateField('enabled', false)
+    if (!config.enabled) return
+
     updateConfig.mutate(
       { ...config, enabled: false },
       {
@@ -71,8 +67,7 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
           toast.success('已关闭网络代理')
           onSaved()
         },
-        onError: error => {
-          toast.error(describeApiError(error))
+        onError: () => {
           setForm(initial)
         }
       }
@@ -95,9 +90,6 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
             form.enabled ? (config.enabled ? '代理地址已保存' : '已开启网络代理') : '代理设置已保存'
           )
           onSaved()
-        },
-        onError: error => {
-          toast.error(describeApiError(error))
         }
       }
     )

@@ -1,7 +1,17 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient
+} from '@tanstack/react-query'
 
+import { actorKeys } from '@/api/actors'
 import { apiDelete, apiGet } from '@/api/client'
-import { libraryKeys } from '@/api/library'
+import { historyKeys } from '@/api/keys'
+import { libraryKeys, type LibraryEntity } from '@/api/library'
+import { refreshQueries } from '@/api/query-refresh'
 
 export const HISTORY_PAGE_SIZE = 20
 
@@ -12,7 +22,7 @@ export type WatchHistoryItem = {
   cover?: string
   poster?: string
   rating?: number
-  actors?: Array<{ provider?: string; id?: string; name: string }>
+  actors?: LibraryEntity[]
   source?: string
   has_subtitle?: boolean
   watched_at: string
@@ -27,17 +37,24 @@ export type WatchHistoryPage = {
   has_more: boolean
 }
 
-export const historyKeys = {
-  all: ['history'] as const,
-  page: (page: number) => ['history', page] as const
+export { historyKeys }
+
+// History and subtitle writes change badges on history entries, library cards,
+// and the library cards embedded in actor profiles.
+export function refreshCardBadges(client: QueryClient) {
+  return refreshQueries(client, historyKeys.all, actorKeys.details, ...libraryKeys.cards)
 }
 
-export function useHistory(page: number) {
-  return useQuery({
+export function historyPageOptions(page: number) {
+  return queryOptions({
     queryKey: historyKeys.page(page),
     queryFn: ({ signal }) => apiGet<WatchHistoryPage>('/api/history', { page }, signal),
     placeholderData: keepPreviousData
   })
+}
+
+export function useHistory(page: number) {
+  return useQuery(historyPageOptions(page))
 }
 
 export function useClearHistory() {
@@ -45,12 +62,6 @@ export function useClearHistory() {
   return useMutation({
     mutationFn: () => apiDelete<{ removed: number }>('/api/history'),
     meta: { errorTitle: '清空观看历史失败' },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: historyKeys.all })
-      // The finished badge on library cards is derived from saved history.
-      for (const queryKey of libraryKeys.cards) {
-        void queryClient.invalidateQueries({ queryKey })
-      }
-    }
+    onSuccess: () => refreshCardBadges(queryClient)
   })
 }

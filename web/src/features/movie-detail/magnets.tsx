@@ -4,7 +4,6 @@ import {
   ChevronDownIcon,
   CloudDownloadIcon,
   CopyIcon,
-  LoaderCircleIcon,
   SkipForwardIcon
 } from 'lucide-react'
 import { useState } from 'react'
@@ -33,7 +32,9 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
+import { Spinner } from '@/components/ui/spinner'
 import { formatSize } from '@/lib/format'
+import { panProvider, providerLabel } from '@/lib/source'
 import { notifyOfflineTask, notifyTaskError } from '@/features/tasks/task-toast'
 import { MovieMagnetsSkeleton } from './skeleton'
 
@@ -48,13 +49,7 @@ function SubmitLabel({
 }) {
   return (
     <>
-      {pending ? (
-        <LoaderCircleIcon className="animate-spin" />
-      ) : submitted ? (
-        <CheckIcon />
-      ) : (
-        <CloudDownloadIcon />
-      )}
+      {pending ? <Spinner /> : submitted ? <CheckIcon /> : <CloudDownloadIcon />}
       {label}
     </>
   )
@@ -103,7 +98,7 @@ export function MovieMagnets({
           id: status.account!.id,
           name: status.account!.name || status.account!.id,
           directory: status.directory!.name,
-          provider: status.provider === 'guangya' ? 'guangya' : '115'
+          provider: panProvider(status.provider)
         }))
   const hasAccounts = (panAccounts.data?.length ?? 0) > 0
   const connected = useTaskStreamConnected()
@@ -196,9 +191,9 @@ function MagnetCard({
   const providers = new Set(accounts.map(account => account.provider))
   let label =
     providers.size === 1 && providers.has('guangya')
-      ? '加入 光鸭'
+      ? `加入 ${providerLabel('guangya')}`
       : providers.size === 1 && providers.has('115')
-        ? '加入 115'
+        ? `加入 ${providerLabel('115')}`
         : '加入网盘'
   if (add.isPending) {
     label = '提交中'
@@ -260,11 +255,7 @@ function MagnetCard({
                 disabled={next.isPending || statusError}
                 onClick={() => next.mutate(task.task_id)}
               >
-                {next.isPending ? (
-                  <LoaderCircleIcon className="animate-spin" />
-                ) : (
-                  <SkipForwardIcon />
-                )}
+                {next.isPending ? <Spinner /> : <SkipForwardIcon />}
               </Button>
             ) : null}
             <Button type="button" variant="outline" size="sm" onClick={onCopy}>
@@ -296,9 +287,7 @@ function MagnetCard({
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-start gap-1.5">
                             <p className="min-w-0 text-sm break-words">{account.name}</p>
-                            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
-                              {account.provider === 'guangya' ? '光鸭' : '115'}
-                            </Badge>
+                            <Badge variant="secondary">{providerLabel(account.provider)}</Badge>
                           </div>
                           <p className="mt-0.5 text-xs break-words text-muted-foreground">
                             {account.directory}

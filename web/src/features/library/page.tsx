@@ -39,9 +39,21 @@ export function LibraryPage() {
           <MovieShelfSection
             title="最近加入"
             movies={recent.data?.movies ?? []}
+            isPending={recent.isPending}
+            isError={recent.isError}
+            onRetry={() => void recent.refetch()}
+            retrying={recent.isFetching}
             onPlay={setPlayingId}
           />
-          <MovieShelfSection title="高分影片" movies={topRated.data ?? []} onPlay={setPlayingId} />
+          <MovieShelfSection
+            title="高分影片"
+            movies={topRated.data ?? []}
+            isPending={topRated.isPending}
+            isError={topRated.isError}
+            onRetry={() => void topRated.refetch()}
+            retrying={topRated.isFetching}
+            onPlay={setPlayingId}
+          />
           {!library.isPending && library.data?.total === 0 ? (
             <LibraryEmptyState source={library.data?.source} />
           ) : null}
@@ -70,7 +82,7 @@ function LibraryEmptyState({ source }: { source?: LibrarySource }) {
 
   return (
     <EmptyState
-      className="min-h-0 flex-1 py-12"
+      fill
       title={
         !source
           ? '在设置 → 源管理中添加并登录存储源后，扫描入库'
