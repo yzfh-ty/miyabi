@@ -18,6 +18,30 @@ import (
 func TestProxiedFingerprintClientSwitchesProxyAndCloses(t *testing.T) {
 	server := func(label string) *httptest.Server {
 		return httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			// The fingerprint client tunnels HTTP through the proxy using CONNECT.
+			if r.Method == stdhttp.MethodConnect {
+				conn, rw, err := w.(stdhttp.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+					t.Error(err)
+					return
+				}
+				inner, err := stdhttp.ReadRequest(rw.Reader)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer inner.Body.Close()
+				_, err = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+label)
+				if err != nil {
+					t.Error(err)
+				}
+				return
+			}
 			_, _ = io.WriteString(w, label)
 		}))
 	}
