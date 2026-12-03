@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -38,11 +39,12 @@ const (
 
 // Login keeps the provider's device code and PKCE verifier inside this package.
 type Login struct {
-	QRCode   []byte
-	uid      string
-	time     int64
-	sign     string
-	verifier string
+	QRContent string
+	QRCode    []byte
+	uid       string
+	time      int64
+	sign      string
+	verifier  string
 }
 
 type Tokens struct {
@@ -92,21 +94,32 @@ func (client *Client) BeginLogin(ctx context.Context) (*Login, error) {
 }
 
 func (client *Client) LoginStatus(ctx context.Context, login *Login) (LoginState, error) {
-	data, err := authRequest[struct {
-		Status int `json:"status"`
-	}](client, client.http.R().SetContext(ctx).SetQueryParams(map[string]string{
-		"uid":  login.uid,
-		"time": strconv.FormatInt(login.time, 10),
-		"sign": login.sign,
+	response, err := client.request(client.http.R().SetContext(ctx).SetQueryParams(map[string]string{
+		"uid": login.uid, "time": strconv.FormatInt(login.time, 10), "sign": login.sign,
 	}), http.MethodGet, qrcodeURL+"/get/status/")
 	if err != nil {
 		return "", err
+	}
+	var result authResponse[struct {
+		Status int `json:"status"`
+	}]
+	if err = json.Unmarshal(response.Body(), &result); err != nil {
+		return "", fmt.Errorf("decode 115 login status: %w", err)
+	}
+	if login.QRContent != "" && (result.Message == "key invalid" || result.Error == "key invalid") {
+		return LoginExpired, nil
+	}
+	if result.Error != "" {
+		return "", &apiError{Code: result.Errno, Message: result.Error}
+	}
+	if result.State != 1 || result.Code != 0 {
+		return "", &apiError{Code: result.Code, Message: result.Message}
 	}
 	// Only the statuses below say anything about the login. Everything else —
 	// an empty payload, or a value we do not recognize — is a successful answer
 	// that carries no news, so it must not abort a login the user is still
 	// completing. The caller bounds how long it keeps waiting.
-	switch data.Status {
+	switch result.Data.Status {
 	case 1:
 		return LoginScanned, nil
 	case 2:

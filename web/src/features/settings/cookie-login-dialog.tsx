@@ -46,8 +46,8 @@ export function CookieLoginDialog({ accountID, onAuthorized }: {
     <Dialog open={open} onOpenChange={next => {
       if (!pending) { setOpen(next); setError('') }
     }}>
-      <DialogTrigger render={<Button variant="outline" size="sm" className="mb-3" />}>
-        验证 Cookie
+      <DialogTrigger render={<Button variant="outline" size="sm" />}>
+        粘贴 Cookie
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>

@@ -27,8 +27,9 @@ type qrLogin struct {
 
 // LoginSession represents an active QR code login attempt.
 type LoginSession struct {
-	ID     string `json:"id"`
-	QRCode string `json:"qr_code"`
+	ID        string `json:"id"`
+	QRCode    string `json:"qr_code,omitempty"`
+	QRCodeURL string `json:"qr_code_url,omitempty"`
 }
 
 // LoginStatus represents the current state of a QR login session.
@@ -37,25 +38,39 @@ type LoginStatus struct {
 	AccountID string         `json:"account_id,omitempty"`
 }
 
+type cookieQRClient interface {
+	BeginCookieQR(context.Context) (*pan.Login, error)
+	ExchangeCookie(context.Context, *pan.Login, string) (string, error)
+}
+
 type loginSession struct {
-	id        string
-	accountID string
-	login     *pan.Login
-	state     pan.LoginState
-	err       error
-	startedAt time.Time
-	work      singleflight.Group
+	app             string
+	expectedAccount string
+	id              string
+	accountID       string
+	login           *pan.Login
+	state           pan.LoginState
+	err             error
+	startedAt       time.Time
+	work            singleflight.Group
 }
 
 func (d *Drive) BeginLogin(ctx context.Context) (LoginSession, error) {
-	return d.login.begin(ctx)
+	return d.login.begin(ctx, "", "")
+}
+
+func (d *Drive) BeginCookieLogin(ctx context.Context, app, expectedID string) (LoginSession, error) {
+	if !pan.ValidCookieApp(app) {
+		return LoginSession{}, domain.E(domain.KindInvalid, "不支持的 115 登录客户端", nil)
+	}
+	return d.login.begin(ctx, app, expectedID)
 }
 
 func (d *Drive) LoginStatus(ctx context.Context, id string) (LoginStatus, error) {
 	return d.login.status(ctx, id)
 }
 
-func (l *qrLogin) begin(ctx context.Context) (LoginSession, error) {
+func (l *qrLogin) begin(ctx context.Context, app, expectedID string) (LoginSession, error) {
 	d := l.drive
 	if err := d.commit.Lock(ctx); err != nil {
 		return LoginSession{}, err
@@ -66,12 +81,20 @@ func (l *qrLogin) begin(ctx context.Context) (LoginSession, error) {
 		d.commit.Unlock()
 		return LoginSession{}, context.Canceled
 	}
-	session := &loginSession{id: uuid.NewString(), state: pan.LoginWaiting, startedAt: time.Now()}
+	session := &loginSession{app: app, expectedAccount: expectedID, id: uuid.NewString(), state: pan.LoginWaiting, startedAt: time.Now()}
 	l.session = session
 	d.mu.Unlock()
 	d.commit.Unlock()
 
-	login, err := d.client.BeginLogin(ctx)
+	var login *pan.Login
+	var err error
+	if app == "" {
+		login, err = d.client.BeginLogin(ctx)
+	} else if client, ok := d.client.(cookieQRClient); ok {
+		login, err = client.BeginCookieQR(ctx)
+	} else {
+		err = domain.E(domain.KindInvalid, "115 客户端不支持 Cookie 扫码", nil)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if l.session != session || d.closed {
@@ -82,6 +105,9 @@ func (l *qrLogin) begin(ctx context.Context) (LoginSession, error) {
 		return LoginSession{}, fmt.Errorf("start 115 login: %w", err)
 	}
 	session.login = login
+	if app != "" {
+		return LoginSession{ID: session.id, QRCodeURL: login.QRContent}, nil
+	}
 	return LoginSession{
 		ID: session.id, QRCode: "data:image/png;base64," + base64.StdEncoding.EncodeToString(login.QRCode),
 	}, nil
@@ -126,9 +152,9 @@ func (l *qrLogin) poll(ctx context.Context, session *loginSession) (LoginStatus,
 		return LoginStatus{State: pan.LoginExpired}, nil
 	}
 	if session.err != nil || session.state != pan.LoginWaiting && session.state != pan.LoginScanned {
-		state, err := session.state, session.err
+		state, err, accountID := session.state, session.err, session.accountID
 		d.mu.Unlock()
-		return LoginStatus{State: state}, err
+		return LoginStatus{State: state, AccountID: accountID}, err
 	}
 	if time.Since(session.startedAt) > loginLifetime {
 		session.state = pan.LoginExpired
@@ -184,6 +210,14 @@ func (l *qrLogin) complete(ctx context.Context, session *loginSession, login *pa
 	d.mu.Unlock()
 	if !current {
 		return nil
+	}
+	if session.app != "" {
+		cookie, err := d.client.(cookieQRClient).ExchangeCookie(ctx, login, session.app)
+		if err != nil {
+			return err
+		}
+		_, err = d.loginCookie(ctx, cookie, session.expectedAccount, session)
+		return err
 	}
 	tokens, err := d.client.ExchangeToken(ctx, login)
 	if err != nil {

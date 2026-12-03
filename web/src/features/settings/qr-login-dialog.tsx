@@ -12,6 +12,9 @@ import {
   type LoginProvider,
   type LoginSession
 } from '@/api/pan'
+import { describeApiError } from '@/api/client'
+import { Field, FieldLabel } from '@/components/ui/field'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import {
@@ -23,7 +26,21 @@ import {
   DialogTrigger
 } from '@/components/ui/dialog'
 
+const cookieApps: Record<string, string> = {
+  alipaymini: '支付宝小程序', wechatmini: '微信小程序', web: '网页端', android: 'Android',
+  ios: 'iPhone', ipad: 'iPad', tv: '电视端', apple_tv: 'Apple TV', os_windows: 'Windows',
+  os_mac: 'macOS', os_linux: 'Linux', harmony: '鸿蒙'
+}
+
 const loginConfig = {
+  cookie: {
+    title: '扫码获取 115 Cookie',
+    description: '选择要登录的客户端，再用 115 手机 App 扫码确认。',
+    expiredMessage: '二维码已过期，请重新获取。',
+    canceledMessage: '已取消登录，可以重新扫码。',
+    refreshExpired: false,
+    deferAuthorized: false
+  },
   pan: {
     title: '登录 115 网盘',
     description: '请使用 115 手机客户端扫码，并在手机上确认登录。',
@@ -45,16 +62,19 @@ const loginConfig = {
 export function QrLoginDialog({
   provider,
   children,
+  accountID,
   onAuthorized
 }: {
   provider: LoginProvider
   children: ReactElement
+  accountID?: string
   onAuthorized?: (accountID: string) => void
 }) {
   const config = loginConfig[provider]
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
-  const login = useBeginLogin(provider)
+  const [cookieApp, setCookieApp] = useState('alipaymini')
+  const login = useBeginLogin(provider, accountID)
   // Binding the Guangya account switches the source card away from its login
   // branch, which unmounts this dialog. Report the account only after the exit
   // animation completes.
@@ -66,7 +86,7 @@ export function QrLoginDialog({
       // Reset before starting a new session so the previous QR is not shown,
       // but keep it mounted while closing so the exit animation stays stable.
       login.reset()
-      login.mutate()
+      if (provider !== 'cookie') login.mutate()
     } else {
       void queryClient.invalidateQueries({ queryKey: panKeys.accounts })
     }
@@ -102,15 +122,33 @@ export function QrLoginDialog({
           <DialogTitle>{config.title}</DialogTitle>
           <DialogDescription>{config.description}</DialogDescription>
         </DialogHeader>
-        {/* Keep the login content mounted through DialogContent's exit animation. */}
-        <LoginContent
-          provider={provider}
-          session={login.data}
-          pending={login.isPending}
-          failed={login.isError}
-          onRetry={() => login.mutate()}
-          onAuthorized={completeLogin}
-        />
+        {provider === 'cookie' && (
+          <Field>
+            <FieldLabel>登录客户端</FieldLabel>
+            <Select value={cookieApp} disabled={login.isPending} onValueChange={next => {
+              if (!next || next === cookieApp) return
+              setCookieApp(next)
+              if (login.data || login.isError) login.mutate(next)
+            }}>
+              <SelectTrigger aria-label="登录客户端"><SelectValue>{cookieApps[cookieApp]}</SelectValue></SelectTrigger>
+              <SelectContent>{Object.entries(cookieApps).map(([app, label]) => (
+                <SelectItem key={app} value={app}>{label}</SelectItem>
+              ))}</SelectContent>
+            </Select>
+          </Field>
+        )}
+        {provider === 'cookie' && !login.data && !login.isPending && !login.isError ? (
+          <Button onClick={() => login.mutate(cookieApp)}>生成二维码</Button>
+        ) : (
+          <LoginContent
+            provider={provider}
+            session={open ? login.data : undefined}
+            pending={login.isPending}
+            failed={login.isError}
+            onRetry={() => login.mutate(provider === 'cookie' ? cookieApp : undefined)}
+            onAuthorized={completeLogin}
+          />
+        )}
       </DialogContent>
     </Dialog>
   )
@@ -172,7 +210,7 @@ function LoginContent({
   } else if (failed) {
     message = '二维码获取失败，请检查后端服务和网络后重试。'
   } else if (exhausted) {
-    message = '登录未完成，请重新获取二维码。'
+    message = provider === 'cookie' ? describeApiError(status.error) : '登录未完成，请重新获取二维码。'
   } else if (state === 'expired') {
     message = config.expiredMessage
   } else if (state === 'canceled') {
@@ -207,7 +245,7 @@ function LoginContent({
                 level="M"
                 bgColor="#ffffff"
                 fgColor="#000000"
-                title="光鸭登录二维码"
+                title={config.title}
                 className="size-full"
               />
             </div>

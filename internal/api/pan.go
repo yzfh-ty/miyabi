@@ -10,6 +10,7 @@ import (
 )
 
 type DriveManager interface {
+	BeginCookieLogin(context.Context, string, string) (drive.LoginSession, error)
 	LoginCookie(context.Context, string, string) (string, error)
 	Accounts(context.Context) ([]drive.AccountStatus, error)
 	AccountStatusFor(context.Context, string) (drive.AccountStatus, error)
@@ -164,5 +165,19 @@ func panCookieLoginHandler(manager DriveManager) gin.HandlerFunc {
 		}
 		id, err := manager.LoginCookie(c.Request.Context(), input.Cookie, input.AccountID)
 		respond(c, gin.H{"account_id": id}, err)
+	}
+}
+
+func panBeginCookieLoginHandler(manager DriveManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		input, ok := bindJSON[struct {
+			App       string `json:"app" binding:"required"`
+			AccountID string `json:"account_id"`
+		}](c)
+		if !ok {
+			return
+		}
+		session, err := manager.BeginCookieLogin(c.Request.Context(), input.App, input.AccountID)
+		respond(c, session, err)
 	}
 }

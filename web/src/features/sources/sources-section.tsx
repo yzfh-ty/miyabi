@@ -277,14 +277,21 @@ function PanSourceCard({
       </CardHeader>
       <CardContent>
         {provider === '115' ? (
-          <CookieLoginDialog accountID={accountID} onAuthorized={onBind} />
+          <div className="mb-3 flex flex-wrap gap-2">
+            <QrLoginDialog provider="cookie" accountID={accountID} onAuthorized={id => {
+              if (!accountID) onBind(id)
+            }}>
+              <Button size="sm"><QrCodeIcon />扫码获取 Cookie</Button>
+            </QrLoginDialog>
+            <CookieLoginDialog accountID={accountID} onAuthorized={onBind} />
+          </div>
         ) : null}
         {!accountID ? (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">未绑定账号</span>
             {login(
-              <Button size="icon" aria-label={`登录${providerLabel}`}>
-                <QrCodeIcon />
+              <Button size={provider === '115' ? 'sm' : 'icon'} variant="outline" aria-label={provider === '115' ? 'OpenAPI 扫码授权' : `登录${providerLabel}`}>
+                <QrCodeIcon />{provider === '115' && 'OpenAPI 授权'}
               </Button>
             )}
           </div>

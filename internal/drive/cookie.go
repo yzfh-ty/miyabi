@@ -23,6 +23,10 @@ func (d *Drive) clientFor(record accountRecord) (accountClient, error) {
 
 // LoginCookie verifies the upstream identity before changing the account row.
 func (d *Drive) LoginCookie(ctx context.Context, raw, expectedID string) (string, error) {
+	return d.loginCookie(ctx, raw, expectedID, nil)
+}
+
+func (d *Drive) loginCookie(ctx context.Context, raw, expectedID string, session *loginSession) (string, error) {
 	cookie := strings.TrimSpace(raw)
 	if _, err := http.ParseCookie(cookie); err != nil || cookie == "" || strings.ContainsAny(raw, "\r\n") {
 		return "", domain.E(domain.KindInvalid, "请输入有效的 115 Cookie", nil)
@@ -42,6 +46,14 @@ func (d *Drive) LoginCookie(ctx context.Context, raw, expectedID string) (string
 		return "", err
 	}
 	defer d.commit.Unlock()
+	if session != nil {
+		d.mu.Lock()
+		current := d.login.session == session && !d.closed
+		d.mu.Unlock()
+		if !current {
+			return "", ErrSourceChanged
+		}
+	}
 	record, err := d.accountRecord(ctx, account.ID)
 	if err != nil {
 		return "", err
@@ -56,6 +68,11 @@ func (d *Drive) LoginCookie(ctx context.Context, raw, expectedID string) (string
 	d.invalidateAccountStatus(account.ID)
 	d.bumpAccountCredential(account.ID)
 	d.bumpAccountAuthorization(account.ID)
+	if session != nil {
+		d.mu.Lock()
+		session.accountID = account.ID
+		d.mu.Unlock()
+	}
 	return account.ID, nil
 }
 

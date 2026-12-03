@@ -51,7 +51,7 @@ type PanFilePage = {
   has_more: boolean
 }
 
-export type LoginProvider = 'pan' | 'guangya'
+export type LoginProvider = 'pan' | 'guangya' | 'cookie'
 
 export type PanLoginSession = {
   id: string
@@ -67,7 +67,7 @@ export type GuangyaLoginSession = {
 
 export type LoginSession =
   | ({ provider: 'pan' } & PanLoginSession)
-  | ({ provider: 'guangya' } & GuangyaLoginSession)
+  | ({ provider: 'guangya' | 'cookie' } & GuangyaLoginSession)
 
 type PanLoginStatus = {
   state: PanLoginState
@@ -76,6 +76,7 @@ type PanLoginStatus = {
 
 const loginProviderConfig = {
   pan: { path: '/api/pan/login', queryKey: panKeys.login, pollInterval: 1500 },
+  cookie: { path: '/api/pan/login', queryKey: panKeys.login, pollInterval: 1500 },
   guangya: { path: '/api/pan/guangya/login', queryKey: panKeys.guangyaLogin, pollInterval: 2000 }
 } as const
 
@@ -87,9 +88,13 @@ export function invalidatePanSource(queryClient: QueryClient) {
   void resetMovieStates(queryClient)
 }
 
-export function useBeginLogin(provider: LoginProvider) {
+export function useBeginLogin(provider: LoginProvider, accountID?: string) {
   return useMutation({
-    mutationFn: async (): Promise<LoginSession> => {
+    mutationFn: async (cookieApp?: string): Promise<LoginSession> => {
+      if (provider === 'cookie') {
+        const session = await apiPost<GuangyaLoginSession>('/api/pan/cookie/login', { app: cookieApp, account_id: accountID })
+        return { provider, ...session }
+      }
       if (provider === 'pan') {
         const session = await apiPost<PanLoginSession>(loginProviderConfig.pan.path)
         return { provider: 'pan', ...session }
