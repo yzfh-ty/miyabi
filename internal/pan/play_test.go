@@ -8,7 +8,33 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ppxb/miyabi/internal/domain"
 )
+
+func TestAccountRecognizesRateLimitWithArrayData(t *testing.T) {
+	client := New()
+	defer client.Close()
+	client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"state":false,"code":770004,"message":"upstream limit","data":[]}`)), Request: r}, nil
+	}))
+	_, err := client.Account(t.Context(), "fixture-token")
+	if !domain.IsKind(err, domain.KindRateLimited) || domain.PublicMessage(err) != "upstream limit" {
+		t.Fatalf("account error = %v", err)
+	}
+}
+
+func TestAccountPreservesExplicitRejectionWithoutCode(t *testing.T) {
+	client := New()
+	defer client.Close()
+	client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"state":false,"message":"declined","data":[]}`)), Request: r}, nil
+	}))
+	_, err := client.Account(t.Context(), "fixture-token")
+	if !domain.IsKind(err, domain.KindUpstream) || domain.PublicMessage(err) != "declined" {
+		t.Fatalf("account error = %v", err)
+	}
+}
 
 func TestPlayURLDecodesOfficialResponses(t *testing.T) {
 	for _, test := range []struct {
@@ -59,6 +85,10 @@ func TestDownloadURLDecodesMetadataSources(t *testing.T) {
 		wantSentinel error
 	}{
 		{name: "metadata", body: `{"state":true,"code":0,"data":{"42":{"url":{"url":"https://cdn.example/sidecar?sign=fixture"}}}}`},
+		{name: "single download in a list", body: `{"state":true,"code":0,"data":[{"url":{"url":"https://cdn.example/sidecar?sign=fixture"}}]}`},
+		{name: "empty list", body: `{"state":true,"code":0,"data":[]}`, wantErr: true, wantSentinel: ErrDownloadUnavailable},
+		{name: "multiple downloads in list", body: `{"state":true,"code":0,"data":[{"url":{"url":"https://cdn.example/one"}},{"url":{"url":"https://cdn.example/two"}}]}`, wantErr: true},
+		{name: "api error with empty list", body: `{"state":false,"code":430004,"message":"not found","data":[]}`, wantErr: true, wantSentinel: ErrNotFound},
 		{name: "missing download", body: `{"state":true,"code":0,"data":{}}`, wantErr: true, wantSentinel: ErrDownloadUnavailable},
 		{name: "empty download URL", body: `{"state":true,"code":0,"data":{"42":{"url":{"url":""}}}}`, wantErr: true, wantSentinel: ErrDownloadUnavailable},
 	} {

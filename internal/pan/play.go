@@ -2,6 +2,7 @@ package pan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -20,11 +21,7 @@ type PlaySource struct {
 func (client *Client) DownloadURL(ctx context.Context, accessToken, pickCode, userAgent string) (string, error) {
 	type downloadURLWire struct {
 		apiResponse
-		Data map[string]struct {
-			URL struct {
-				URL string `json:"url"`
-			} `json:"url"`
-		} `json:"data"`
+		Data json.RawMessage `json:"data"`
 	}
 	ua := strings.TrimSpace(userAgent)
 	req := client.http.R().SetContext(ctx).SetAuthToken(accessToken).
@@ -44,16 +41,35 @@ func (client *Client) DownloadURL(ctx context.Context, accessToken, pickCode, us
 	if err != nil {
 		return "", err
 	}
-	if len(result.Data) == 0 {
+	data := result.Data
+	if len(data) == 0 {
 		return "", ErrDownloadUnavailable
 	}
-	if len(result.Data) != 1 {
+	type downloadEntry struct {
+		URL struct {
+			URL string `json:"url"`
+		} `json:"url"`
+	}
+	var entries []downloadEntry
+	if data[0] == '[' {
+		err = json.Unmarshal(data, &entries)
+	} else {
+		var byID map[string]downloadEntry
+		err = json.Unmarshal(data, &byID)
+		for _, entry := range byID {
+			entries = append(entries, entry)
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("decode 115 download URL data: %w", err)
+	}
+	if len(entries) == 0 {
+		return "", ErrDownloadUnavailable
+	}
+	if len(entries) != 1 {
 		return "", fmt.Errorf("115 returned no unique download URL")
 	}
-	var address string
-	for _, item := range result.Data {
-		address = item.URL.URL
-	}
+	address := entries[0].URL.URL
 	if address == "" {
 		return "", ErrDownloadUnavailable
 	}

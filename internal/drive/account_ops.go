@@ -48,6 +48,14 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 	account, err := accountWithToken(ctx, session, func(token string) (pan.Account, error) {
 		return session.client.Account(ctx, token)
 	})
+	if domain.IsKind(err, domain.KindRateLimited) {
+		status := AccountStatus{AccountID: accountID, Provider: session.provider, RateLimited: true}
+		if session.source.Directory.ID != "" {
+			status.Directory = &session.source.Directory
+			status.DownloadDirectory = session.source.DownloadDirectory
+		}
+		return status, nil
+	}
 	if err != nil {
 		return AccountStatus{}, fmt.Errorf("get 115 account: %w", err)
 	}

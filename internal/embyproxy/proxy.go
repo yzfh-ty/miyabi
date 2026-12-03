@@ -242,6 +242,10 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, cfg em
 	}
 
 	redirectURL, ok, err := p.resolveRedirectURL(r.Context(), cfg, itemID, mediaSourceID, apiKey, r.UserAgent(), r.Host)
+	if domain.IsKind(err, domain.KindRateLimited) {
+		http.Error(w, domain.PublicMessage(err), http.StatusTooManyRequests)
+		return
+	}
 	if err != nil {
 		p.logger.WarnContext(r.Context(), "resolve emby 302 redirect failed; falling back to upstream",
 			"item_id", itemID, "media_source_id", mediaSourceID, "error", err)

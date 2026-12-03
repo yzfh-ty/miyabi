@@ -132,6 +132,15 @@ func apiRequest[T apiPayload](client *Client, request *resty.Request, method, en
 		return result, err
 	}
 	if err := json.Unmarshal(response.Body(), &result); err != nil {
+		// On rejection 115 can return data:[] even when success uses an object.
+		var envelope struct {
+			State   *bool  `json:"state"`
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(response.Body(), &envelope) == nil && (envelope.Code != 0 || (envelope.State != nil && !*envelope.State)) {
+			return result, &apiError{Code: envelope.Code, Message: envelope.Message}
+		}
 		return result, fmt.Errorf("decode 115 %s: %w", action, err)
 	}
 	return result, result.err()

@@ -30,6 +30,8 @@ func (err *apiError) PublicMessage() string {
 
 func (err *apiError) DomainKind() domain.Kind {
 	switch {
+	case err.Code == 770004:
+		return domain.KindRateLimited
 	case err.Is(ErrUnauthorized):
 		return domain.KindUnauthorized
 	case err.Is(ErrNotFound):

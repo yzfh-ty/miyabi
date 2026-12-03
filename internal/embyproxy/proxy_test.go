@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/emby"
 )
 
@@ -122,6 +123,12 @@ func TestEmbyProxyRedirectsMiyabiSTRMInProcessWithClientUA(t *testing.T) {
 	}
 	if itemsQueries != 1 {
 		t.Fatalf("expected item lookup cache hit across 3 requests, got %d queries", itemsQueries)
+	}
+	relay.err = domain.E(domain.KindRateLimited, "upstream limit", nil)
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/Videos/42/stream?MediaSourceId=42&api_key=k1", nil))
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Location") != "" {
+		t.Fatalf("rate-limited stream status = %d, expected 429 without redirect", rec.Code)
 	}
 }
 

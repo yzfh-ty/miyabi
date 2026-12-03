@@ -36,6 +36,7 @@ export type PanAccountStatus = {
   account_id?: string
   provider?: string
   connected: boolean
+  rate_limited?: boolean
   account?: PanAccount
   directory?: PanDirectory
   download_directory?: PanDirectory
@@ -167,7 +168,7 @@ export function usePanAccountStatus(accountID: string) {
       ),
     enabled: accountID !== '',
     // The profile comes from a remote provider call and rarely changes.
-    staleTime: 6 * 60 * 60 * 1000
+    staleTime: query => (query.state.data?.rate_limited ? 0 : 6 * 60 * 60 * 1000)
   })
 }
 

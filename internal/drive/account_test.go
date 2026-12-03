@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -24,6 +25,27 @@ func TestAccountsAndStatus(t *testing.T) {
 	status, err := d.AccountStatusFor(t.Context(), testSource.AccountID)
 	if err != nil || !status.Connected || status.Account == nil || status.Account.ID != testSource.AccountID {
 		t.Fatalf("status = %+v err=%v", status, err)
+	}
+}
+
+func TestRateLimitedAccountKeepsSavedMountsUntilProfileRecovers(t *testing.T) {
+	d, client := mountedTestDrive(t)
+	ctx := t.Context()
+	staging := domain.LibraryDirectory{ID: "200", Path: "/staging"}
+	if err := d.saveAccountMount(ctx, testSource.AccountID, mountRecord{AccountID: testSource.AccountID, LibraryDirectory: testSource.Directory}, staging); err != nil {
+		t.Fatal(err)
+	}
+	client.account = func(context.Context, string) (pan.Account, error) {
+		return pan.Account{}, domain.E(domain.KindRateLimited, "upstream limit", nil)
+	}
+	status, err := d.AccountStatusFor(ctx, testSource.AccountID)
+	if err != nil || !status.RateLimited || status.Account != nil || status.Directory == nil || *status.Directory != testSource.Directory || status.DownloadDirectory == nil || *status.DownloadDirectory != staging {
+		t.Fatalf("rate-limited status = %+v, err = %v", status, err)
+	}
+	client.account = nil
+	status, err = d.AccountStatusFor(ctx, testSource.AccountID)
+	if err != nil || !status.Connected || status.RateLimited || status.Account == nil {
+		t.Fatalf("recovered status = %+v, err = %v", status, err)
 	}
 }
 

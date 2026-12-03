@@ -309,7 +309,7 @@ function PanSourceCard({
           </div>
         ) : status.isPending ? (
           <Spinner className="text-muted-foreground" />
-        ) : status.isError || !profile ? (
+        ) : status.isError || (!profile && !status.data?.rate_limited) ? (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">账号不可用</span>
             <Button variant="outline" onClick={() => onBind('')}>
@@ -319,15 +319,19 @@ function PanSourceCard({
         ) : (
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <Avatar key={profile.avatar} className="size-6">
-                  {profile.avatar ? <AvatarImage src={profile.avatar} /> : null}
-                  <AvatarFallback>
-                    <UserRoundIcon className="size-3.5" />
-                  </AvatarFallback>
-                </Avatar>
-                <span className="truncate text-sm font-medium">{profile.name}</span>
-              </div>
+              {profile ? (
+                <div className="flex min-w-0 items-center gap-2">
+                  <Avatar key={profile.avatar} className="size-6">
+                    {profile.avatar ? <AvatarImage src={profile.avatar} /> : null}
+                    <AvatarFallback>
+                      <UserRoundIcon className="size-3.5" />
+                    </AvatarFallback>
+                  </Avatar>
+                  <span className="truncate text-sm font-medium">{profile.name}</span>
+                </div>
+              ) : (
+                <span className="text-xs text-muted-foreground">网盘访问受限，稍后重试</span>
+              )}
               <Button
                 variant="ghost"
                 size="icon"
@@ -339,13 +343,18 @@ function PanSourceCard({
               </Button>
             </div>
 
-            <PanSpaceBlocks space={profile.space} />
+            {profile ? <PanSpaceBlocks space={profile.space} /> : null}
 
             <div className="flex items-center justify-between gap-2">
               <span className="truncate text-xs text-muted-foreground">
                 {status.data?.directory?.path ?? '未绑定目录'}
               </span>
-              <PanDirectoryDialog accountID={profile.id} directory={status.data?.directory}>
+              <PanDirectoryDialog
+                accountID={accountID}
+                provider={provider}
+                directory={status.data?.directory}
+                downloadDirectory={status.data?.download_directory}
+              >
                 <Button variant="ghost" size="icon" aria-label="修改目录">
                   <FolderOpenIcon />
                 </Button>
