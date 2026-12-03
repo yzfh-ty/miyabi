@@ -30,8 +30,10 @@ type jsonTransport interface {
 	closeIdleConnections()
 }
 
-// Client is the anonymous JavDB App API client.
+// Client provides JavDB catalogue and optional authenticated category access.
 type Client struct {
+	categorySession atomic.Value // string; used only on the official host
+
 	options       Options
 	limiter       *rate.Limiter
 	cooldownMu    sync.Mutex

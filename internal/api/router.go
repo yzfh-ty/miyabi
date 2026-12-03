@@ -16,6 +16,7 @@ import (
 )
 
 type Dependencies struct {
+	JavDBAccount   JavDBAccountManager
 	Logger         *slog.Logger
 	Access         AccessGate
 	Catalogue      CatalogueManager
@@ -96,6 +97,9 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected := api.Group("", authMiddleware(deps.Access))
 
 	settingsAPI := protected.Group("/settings", noStore())
+	if deps.JavDBAccount != nil {
+		registerJavDBAccount(settingsAPI, deps.JavDBAccount)
+	}
 	settingsAPI.GET("/scraping", metadataSettingsHandler(deps.Metadata))
 	settingsAPI.PUT("/scraping", metadataUpdateHandler(deps.Metadata))
 	settingsAPI.GET("/magnet-sources", magnetSourceSettingsHandler(deps.Catalogue))

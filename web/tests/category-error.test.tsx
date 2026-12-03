@@ -1,3 +1,9 @@
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterContextProvider
+} from '@tanstack/react-router'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 
@@ -20,14 +26,18 @@ vi.mock('@/features/discover/use-category-taxonomy', () => ({
 }))
 
 test('keeps the zone label readable and exposes the classification error', () => {
+  const router = createRouter({ routeTree: createRootRoute(), history: createMemoryHistory() })
   const html = renderToStaticMarkup(
-    <CategoryFilters
-      category={{ zone: 'censored', categoryID: '', tagID: '', main: '' }}
-      updateCategory={() => {}}
-    />
+    <RouterContextProvider router={router}>
+      <CategoryFilters
+        category={{ zone: 'censored', categoryID: '', tagID: '', main: '' }}
+        updateCategory={() => {}}
+      />
+    </RouterContextProvider>
   )
   expect(html).toContain('有码')
   expect(html).not.toContain('>censored<')
   expect(html).toContain('分类加载失败')
   expect(html).toContain('請登錄帳號')
+  expect(html).toContain('href="/settings/metadata"')
 })

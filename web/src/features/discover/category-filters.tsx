@@ -1,3 +1,4 @@
+import { Link } from '@tanstack/react-router'
 import { describeApiError } from '@/api/client'
 import { InlineError } from '@/components/error-state'
 import { OptionSelect } from '@/components/option-select'
@@ -48,7 +49,10 @@ export function CategoryFilters({
           retrying={taxonomy.isFetching}
           retryLabel="重试分类"
         >
-          分类加载失败：{describeApiError(taxonomy.error)}
+          分类加载失败：{describeApiError(taxonomy.error)}{' '}
+          {/登[录錄陸陆]|账号权限/.test(describeApiError(taxonomy.error)) ? (
+            <Link to="/settings/metadata" className="underline">前往 JavDB 账号设置</Link>
+          ) : null}
         </InlineError>
       ) : (
         <>

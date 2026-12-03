@@ -29,13 +29,16 @@ type persistedRoute struct {
 
 // Service combines JavDB catalogue data with Miyabi's local library and workflow state.
 type Service struct {
-	database     *ent.Client
-	local        LocalState
-	javdb        JavDBClient
-	javbus       JavBusSource
-	sukebei      magnet.Source
-	extraMagnets []magnet.Source
-	aggregator   *magnet.Aggregator
+	accountMu     sync.Mutex
+	accountName   string
+	accountClient categoryAccountClient
+	database      *ent.Client
+	local         LocalState
+	javdb         JavDBClient
+	javbus        JavBusSource
+	sukebei       magnet.Source
+	extraMagnets  []magnet.Source
+	aggregator    *magnet.Aggregator
 	// metadata resolves code-based discover details. It is set once during
 	// startup because metadata.Service is constructed after the catalogue.
 	metadata MetadataResolver
@@ -99,6 +102,11 @@ func New(
 	magnetSources = append(magnetSources, extraMagnets...)
 	magnetSources = append(magnetSources, javdb.NewMagnetSource(client))
 	service := newService(db, client, supplement, local, route, sukebei, magnetSources...)
+	service.accountClient = client
+	if err := service.restoreJavDBSession(ctx); err != nil {
+		service.Close()
+		return nil, err
+	}
 	if err := service.restoreMagnetSettings(ctx); err != nil {
 		return nil, err
 	}

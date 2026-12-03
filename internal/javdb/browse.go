@@ -19,7 +19,11 @@ func (c *Client) Browse(ctx context.Context, options domain.BrowseOptions) ([]do
 	}
 
 	var data wireMoviesData
-	if err := c.getJSON(ctx, "/api/v1/movies/tags", params, &data); err != nil {
+	fetch := c.getJSON
+	if options.Zone != "" {
+		fetch = c.categoryJSON
+	}
+	if err := fetch(ctx, "/api/v1/movies/tags", params, &data); err != nil {
 		return nil, err
 	}
 	return moviesFromWire(ctx, data.Movies)

@@ -75,9 +75,16 @@ func (t *transport) getJSON(
 	params url.Values,
 	destination any,
 ) error {
+	return t.requestJSON(ctx, path, params, destination, "")
+}
+
+func (t *transport) requestJSON(ctx context.Context, path string, params url.Values, destination any, token string) error {
 	request, err := t.newRequest(ctx, path, params, time.Now().Unix())
 	if err != nil {
 		return err
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := t.client.Do(request)
 	if err != nil {
