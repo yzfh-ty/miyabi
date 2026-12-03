@@ -13,6 +13,8 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/domain/download"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
+	"github.com/ppxb/miyabi/internal/ent/file"
+	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
@@ -84,7 +86,10 @@ func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySo
 			videos[i] = item.file
 			metaByID[item.file.ID] = item
 		}
-		named := namedOrganizeVideos(code, videos)
+		named, err := d.namedOrganizeVideos(ctx, source, code, videos)
+		if err != nil {
+			return nil, err
+		}
 		plan := make([]download.OrganizeFile, 0, len(named))
 		seenParents := make(map[string]bool)
 		var candidateSubs []stagingEntry
@@ -321,7 +326,10 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 		if len(videos) == 0 {
 			return nil, ErrNoOrganizeVideos
 		}
-		named := namedOrganizeVideos(code, videos)
+		named, err := d.namedOrganizeVideos(ctx, source, code, videos)
+		if err != nil {
+			return nil, err
+		}
 		plan := make([]download.OrganizeFile, 0, len(named)+len(subtitles))
 		for _, video := range named {
 			plan = append(plan, download.OrganizeFile{ID: video.ID, Name: video.Name})
@@ -761,7 +769,7 @@ func (idx organizeNameIndex) check(fileID, name string) error {
 }
 
 // namedOrganizeVideos applies natural ordering and -cdN numbering matching STRM export.
-func namedOrganizeVideos(code string, videos []pan.File) []pan.File {
+func (d *Drive) namedOrganizeVideos(ctx context.Context, source domain.LibrarySource, code string, videos []pan.File) ([]pan.File, error) {
 	result := slices.Clone(videos)
 	slices.SortFunc(result, func(a, b pan.File) int {
 		if c := naturalCompareName(a.Name, b.Name); c != 0 {
@@ -770,15 +778,63 @@ func namedOrganizeVideos(code string, videos []pan.File) []pan.File {
 		return cmp.Compare(a.ID, b.ID)
 	})
 	stem := nfo.FileStem(code)
+	used := make(map[int]bool)
+	if len(result) > 1 {
+		names, err := d.database.File.Query().Where(file.AccountIDEQ(source.AccountID), file.RootIDEQ(source.Directory.ID), file.HasMovieWith(movie.CodeEQ(code))).Select(file.FieldName).Strings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			disc := domain.ExplicitDiscNumber(name, code)
+			if disc == 0 {
+				disc = 1
+			}
+			used[disc] = true
+		}
+	}
+	// A contiguous marked batch can arrive out of order. For a fresh torrent
+	// with sparse labels (e.g. part2 and part10), retain natural-order numbering.
+	markers := make(map[int]bool)
+	discs := make([]int, len(result))
+	low, high := 100, 0
+	for i, v := range result {
+		n := domain.ExplicitDiscNumber(v.Name, code)
+		if n != 0 {
+			markers[n] = true
+			low = min(low, n)
+			high = max(high, n)
+		}
+		discs[i] = n
+	}
+	preserve := len(used) > 0 || len(markers) > 0 && high-low+1 == len(markers)
+	if preserve {
+		for _, n := range discs {
+			if n != 0 {
+				used[n] = true
+			}
+		}
+	}
+	next := 1
 	for i := range result {
 		ext := filepath.Ext(result[i].Name)
 		name := stem
-		if len(result) > 1 {
-			name = fmt.Sprintf("%s-cd%d", stem, i+1)
+		n := discs[i]
+		if !preserve || n == 0 {
+			n = 0
+			if len(result) > 1 {
+				for used[next] {
+					next++
+				}
+				n = next
+				next++
+			}
+		}
+		if n != 0 {
+			name = fmt.Sprintf("%s-cd%d", stem, n)
 		}
 		result[i].Name = name + ext
 	}
-	return result
+	return result, nil
 }
 
 func naturalCompareName(a, b string) int {

@@ -155,7 +155,7 @@ func (s *Service) EnsureChinese(ctx context.Context, id int) (result AutoResult,
 		result.Message = "未找到可用的影片导出目录或本地目录"
 		return result, nil
 	}
-	if len(targets) > 1 {
+	if discTargets(targets) {
 		return s.ensureMultiPartChinese(ctx, id, record, uncensored, targets, result)
 	}
 	target := targets[0]
@@ -290,14 +290,14 @@ func (s *Service) ensureMultiPartChinese(ctx context.Context, id int, record *en
 	var lastTrack *Track
 	var failures []error
 	for _, target := range missing {
-		part := subtitlePartNumber(target.Stem)
+		part := subtitlePartNumber(target.Stem, target.Code)
 		if part == 0 {
 			continue
 		}
 		saved := false
 		for _, language := range []subtitlemeta.Language{subtitlemeta.LangSimplifiedChinese, subtitlemeta.LangTraditionalChinese} {
 			for _, candidate := range candidates {
-				if candidate.Language != language || subtitlePartNumber(candidate.Name) != part {
+				if candidate.Language != language || subtitlePartNumber(candidate.Name, target.Code) != part {
 					continue
 				}
 				track, saveErr := s.savePartSubtitle(ctx, id, target, Offer{

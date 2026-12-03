@@ -1,6 +1,7 @@
 package export
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,5 +175,31 @@ func TestWriteMedia_MultiVideoOrder(t *testing.T) {
 	}
 	if !strings.Contains(string(cd2Bytes), "vid-part2") {
 		t.Fatalf("expected cd2 strm to contain vid-part2, got %s", string(cd2Bytes))
+	}
+}
+
+func TestWriteMediaPreservesLateDiscNumber(t *testing.T) {
+	cfg := Config{EmbyDir: t.TempDir(), PublicURL: "http://localhost:8080", STRMToken: "fixture"}
+	code := "TEST-123"
+	late := pan.File{ID: "second", Name: code + "-cd2.mp4"}
+	first := pan.File{ID: "first", Name: code + ".mp4"}
+	for _, files := range [][]pan.File{{late}, {late, first}} {
+		if _, err := WriteMedia(cfg, code, nfo.Movie{Code: code}, files, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		dir := EmbyMovieDir(cfg.EmbyDir, code)
+		for i, id := range []string{"first", "second"} {
+			p := filepath.Join(dir, fmt.Sprintf("%s-cd%d.strm", code, i+1))
+			b, err := os.ReadFile(p)
+			if i == 0 && len(files) == 1 {
+				if !os.IsNotExist(err) {
+					t.Fatal("cd1 must not exist before first disc arrives")
+				}
+				continue
+			}
+			if err != nil || string(b) != string(STRMContent(cfg.PublicURL, id, cfg.STRMToken)) {
+				t.Fatalf("disc %d has wrong target: err=%v", i+1, err)
+			}
+		}
 	}
 }

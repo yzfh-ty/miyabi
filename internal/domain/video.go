@@ -2,8 +2,25 @@ package domain
 
 import (
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 )
+
+var explicitDisc = regexp.MustCompile(`(?i)(?:^|[-_. ])(?:cd|disc|part)[-_ ]?0*([1-9][0-9]?)(?:[^a-z0-9]|$)`)
+
+// ExplicitDiscNumber recognizes disc markers without interpreting catalogue numbers as discs.
+func ExplicitDiscNumber(name, code string) int {
+	if code != "" {
+		name = strings.ReplaceAll(strings.ToUpper(name), strings.ToUpper(code), " ")
+	}
+	match := explicitDisc.FindStringSubmatch(name)
+	if match == nil {
+		return 0
+	}
+	number, _ := strconv.Atoi(match[1])
+	return number
+}
 
 // MinVideoSize is the minimum file size to qualify for video identification (100MB).
 const MinVideoSize int64 = 100 << 20

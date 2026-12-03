@@ -139,8 +139,8 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 	}
 	stem := nfo.FileStem(record.Code)
 	part := 0
-	if len(targets) > 1 {
-		if p := subtitlePartNumber(offer.Name); p > 0 {
+	if discTargets(targets) {
+		if p := subtitlePartNumber(offer.Name, record.Code); p > 0 {
 			part = p
 			stem = fmt.Sprintf("%s-cd%d", stem, p)
 		}
@@ -192,7 +192,7 @@ func (s *Service) Save(ctx context.Context, movieID int, offer Offer) (Track, er
 	// The track is saved either way; a failed copy is restored by the next
 	// export's SyncExport rather than reported as a failed download.
 	for _, target := range targets {
-		if len(targets) > 1 && !trackMatchesPartTarget(offer.Name, target.Stem) {
+		if discTargets(targets) && !trackMatchesPartTarget(offer.Name, target) {
 			continue
 		}
 		if err := copySubtitle(saved.StoragePath, target.Path(kind)); err != nil {
@@ -292,7 +292,7 @@ func (s *Service) Delete(ctx context.Context, movieID, trackID int) error {
 	}
 	var notifyDirs []string
 	for _, target := range targets {
-		if len(targets) > 1 && !trackMatchesPartTarget(track.Name, target.Stem) {
+		if discTargets(targets) && !trackMatchesPartTarget(track.Name, target) {
 			continue
 		}
 		exported := target.Path(trackKind(track))
@@ -338,7 +338,7 @@ func (s *Service) SyncExport(ctx context.Context, movieID int) error {
 	for _, target := range targets {
 		copied := false
 		for _, track := range tracks {
-			if len(targets) > 1 && !trackMatchesPartTarget(track.Name, target.Stem) {
+			if discTargets(targets) && !trackMatchesPartTarget(track.Name, target) {
 				continue
 			}
 			destination := target.Path(trackKind(track))
@@ -359,9 +359,9 @@ func (s *Service) SyncExport(ctx context.Context, movieID int) error {
 	return errors.Join(errs...)
 }
 
-func trackMatchesPartTarget(trackName, targetStem string) bool {
-	trackPart := subtitlePartNumber(trackName)
-	return trackPart != 0 && trackPart == subtitlePartNumber(targetStem)
+func trackMatchesPartTarget(trackName string, target subtitlemeta.Target) bool {
+	trackPart := subtitlePartNumber(trackName, target.Code)
+	return trackPart != 0 && trackPart == subtitlePartNumber(target.Stem, target.Code)
 }
 
 func (s *Service) movie(ctx context.Context, movieID int) (*ent.Movie, bool, error) {

@@ -244,7 +244,7 @@ func TestCloudOrganizeDirectSingleVideoAndNestedVideos(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if single && (len(files) != 1 || files[0].Name != "ABP-001.mkv" || client.files["42"].ParentID != "30") {
+			if single && (len(files) != 1 || files[0].Name != "ABP-001-cd2.mkv" || client.files["42"].ParentID != "30") {
 				t.Fatalf("direct video included another download: %+v", files)
 			}
 			if !single && (len(files) != 2 || files[0].Name != "ABP-001-cd1.mkv" || files[1].Name != "ABP-001-cd2.mp4") {
@@ -358,5 +358,47 @@ func TestCloudOrganizeAvoidsRedundantDirectoryLists(t *testing.T) {
 	}
 	if listsByDir["30"] != 1 {
 		t.Fatalf("staging folder 30 listed %d times, want 1", listsByDir["30"])
+	}
+}
+
+func TestSeparatelyStagedDiscsKeepDistinctNames(t *testing.T) {
+	d, client, source := organizeDriveFixture(t)
+	for i, id := range []string{"41", "42"} {
+		entry := client.files[id]
+		entry.Name = fmt.Sprintf("ABP-001 part%d.mp4", i+1)
+		client.files[id] = entry
+		plan, err := d.PlanOrganizeOffline(t.Context(), source, id, "20", "ABP-001")
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan)
+		want := fmt.Sprintf("ABP-001-cd%d.mp4", i+1)
+		if err != nil || len(moved) != 1 || moved[0].Name != want {
+			t.Fatalf("disc %d: moved=%v err=%v", i+1, moved, err)
+		}
+	}
+}
+
+func TestLateBatchUsesSourceDiscNumbers(t *testing.T) {
+	d, _, source := organizeDriveFixture(t)
+	ctx := t.Context()
+	const code = "CD-12"
+	firstBatch, err := d.namedOrganizeVideos(ctx, source, code, []pan.File{{Name: "part3.mp4"}, {Name: "part2.mp4"}})
+	if err != nil || firstBatch[0].Name != "CD-12-cd2.mp4" || firstBatch[1].Name != "CD-12-cd3.mp4" {
+		t.Fatalf("out-of-order initial batch = %v, err=%v", firstBatch, err)
+	}
+	film := d.database.Movie.Create().SetCode(code).SaveX(ctx)
+	d.database.File.Create().SetMovieID(film.ID).SetFileID("old").SetAccountID(source.AccountID).SetRootID(source.Directory.ID).SetName(code + ".mp4").SetSize(domain.MinVideoSize).SaveX(ctx)
+	batch, err := d.namedOrganizeVideos(ctx, source, code, []pan.File{{Name: code + " part3.mp4"}, {Name: code + " part2.mp4"}})
+	if err != nil || len(batch) != 2 || batch[0].Name != "CD-12-cd2.mp4" || batch[1].Name != "CD-12-cd3.mp4" {
+		t.Fatalf("late batch=%v err=%v", batch, err)
+	}
+	mixed, err := d.namedOrganizeVideos(ctx, source, code, []pan.File{{Name: "a-part2.mp4"}, {Name: "z.mp4"}})
+	if err != nil || mixed[0].Name != "CD-12-cd2.mp4" || mixed[1].Name != "CD-12-cd3.mp4" {
+		t.Fatalf("mixed=%v err=%v", mixed, err)
+	}
+	whole, err := d.namedOrganizeVideos(ctx, source, code, []pan.File{{Name: code + ".mp4"}})
+	if err != nil || whole[0].Name != code+".mp4" {
+		t.Fatal("catalogue number was treated as a disc")
 	}
 }

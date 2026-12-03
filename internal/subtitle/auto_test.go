@@ -244,7 +244,7 @@ func TestSubtitlePartNumberHandlesEdgeCases(t *testing.T) {
 		{"ABP-123 part 3.ass", 3},
 	}
 	for _, tc := range cases {
-		if got := subtitlePartNumber(tc.name); got != tc.want {
+		if got := subtitlePartNumber(tc.name, ""); got != tc.want {
 			t.Errorf("subtitlePartNumber(%q) = %d, want %d", tc.name, got, tc.want)
 		}
 	}
