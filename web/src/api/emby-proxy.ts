@@ -25,8 +25,7 @@ export const embyProxyKeys = {
 export function useEmbyProxyStatus() {
   return useQuery({
     queryKey: embyProxyKeys.status,
-    queryFn: ({ signal }) =>
-      apiGet<EmbyProxyStatus>('/api/settings/emby-proxy', undefined, signal),
+    queryFn: ({ signal }) => apiGet<EmbyProxyStatus>('/api/settings/emby-proxy', undefined, signal),
     staleTime: 15_000
   })
 }

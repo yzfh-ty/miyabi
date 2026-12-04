@@ -244,7 +244,12 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 	}
 	if found {
 		state.RemovalStarted = true
-		if err := sess.Commit(ctx, func(tx *ent.Tx) error { return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).Exec(ctx) }); err != nil {
+		if state.OrganizeTargetID != "" && remote.FileID != "" && (remote.DirectoryID == "" || remote.DirectoryID == record.DirectoryID) {
+			state.Attempts[len(state.Attempts)-1].OutputID = remote.FileID
+		}
+		if err := sess.Commit(ctx, func(tx *ent.Tx) error {
+			return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).Exec(ctx)
+		}); err != nil {
 			return err
 		}
 		if err := sess.RemoveOffline(ctx, hash); err != nil {

@@ -13,7 +13,13 @@ import {
 } from '@/api/pan'
 import { describeApiError } from '@/api/client'
 import { Field, FieldLabel } from '@/components/ui/field'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from '@/components/ui/select'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import {
@@ -26,9 +32,18 @@ import {
 } from '@/components/ui/dialog'
 
 const cookieApps: Record<string, string> = {
-  alipaymini: '支付宝小程序', wechatmini: '微信小程序', web: '网页端', android: 'Android',
-  ios: 'iPhone', ipad: 'iPad', tv: '电视端', apple_tv: 'Apple TV', os_windows: 'Windows',
-  os_mac: 'macOS', os_linux: 'Linux', harmony: '鸿蒙'
+  alipaymini: '支付宝小程序',
+  wechatmini: '微信小程序',
+  web: '网页端',
+  android: 'Android',
+  ios: 'iPhone',
+  ipad: 'iPad',
+  tv: '电视端',
+  apple_tv: 'Apple TV',
+  os_windows: 'Windows',
+  os_mac: 'macOS',
+  os_linux: 'Linux',
+  harmony: '鸿蒙'
 }
 
 const loginConfig = {
@@ -114,15 +129,25 @@ export function QrLoginDialog({
         {provider === 'cookie' && (
           <Field>
             <FieldLabel>登录客户端</FieldLabel>
-            <Select value={cookieApp} disabled={login.isPending} onValueChange={next => {
-              if (!next || next === cookieApp) return
-              setCookieApp(next)
-              if (login.data || login.isError) login.mutate(next)
-            }}>
-              <SelectTrigger aria-label="登录客户端"><SelectValue>{cookieApps[cookieApp]}</SelectValue></SelectTrigger>
-              <SelectContent>{Object.entries(cookieApps).map(([app, label]) => (
-                <SelectItem key={app} value={app}>{label}</SelectItem>
-              ))}</SelectContent>
+            <Select
+              value={cookieApp}
+              disabled={login.isPending}
+              onValueChange={next => {
+                if (!next || next === cookieApp) return
+                setCookieApp(next)
+                if (login.data || login.isError) login.mutate(next)
+              }}
+            >
+              <SelectTrigger aria-label="登录客户端">
+                <SelectValue>{cookieApps[cookieApp]}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {Object.entries(cookieApps).map(([app, label]) => (
+                  <SelectItem key={app} value={app}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
             </Select>
           </Field>
         )}
@@ -187,7 +212,8 @@ function LoginContent({
   } else if (failed) {
     message = '二维码获取失败，请检查后端服务和网络后重试。'
   } else if (exhausted) {
-    message = provider === 'cookie' ? describeApiError(status.error) : '登录未完成，请重新获取二维码。'
+    message =
+      provider === 'cookie' ? describeApiError(status.error) : '登录未完成，请重新获取二维码。'
   } else if (state === 'expired') {
     message = config.expiredMessage
   } else if (state === 'canceled') {
@@ -206,17 +232,17 @@ function LoginContent({
         {pending ? (
           <Spinner className="size-8 text-muted-foreground" />
         ) : showQR ? (
-            <div className="size-full bg-white p-3">
-              <QRCodeSVG
-                value={session.qr_code_url}
-                size={256}
-                level="M"
-                bgColor="#ffffff"
-                fgColor="#000000"
-                title={config.title}
-                className="size-full"
-              />
-            </div>
+          <div className="size-full bg-white p-3">
+            <QRCodeSVG
+              value={session.qr_code_url}
+              size={256}
+              level="M"
+              bgColor="#ffffff"
+              fgColor="#000000"
+              title={config.title}
+              className="size-full"
+            />
+          </div>
         ) : (
           <QrCodeIcon className="size-12 text-muted-foreground" />
         )}

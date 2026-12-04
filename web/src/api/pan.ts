@@ -82,7 +82,10 @@ export function useBeginLogin(provider: LoginProvider, accountID?: string) {
   return useMutation({
     mutationFn: async (cookieApp?: string): Promise<LoginSession> => {
       if (provider === 'cookie') {
-        return apiPost<LoginSession>(loginProviderConfig.cookie.path, { app: cookieApp, account_id: accountID })
+        return apiPost<LoginSession>(loginProviderConfig.cookie.path, {
+          app: cookieApp,
+          account_id: accountID
+        })
       }
       return apiPost<LoginSession>(loginProviderConfig.guangya.path)
     },

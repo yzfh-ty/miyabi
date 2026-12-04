@@ -10,6 +10,7 @@ import (
 type Attempt struct {
 	Hash      string    `json:"hash"`
 	InfoHash  string    `json:"info_hash,omitempty"`
+	OutputID  string    `json:"output_id,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 }

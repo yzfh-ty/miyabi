@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -38,6 +39,77 @@ func stagingFixture(t *testing.T) (*Service, *panStub, map[string]pan.File, doma
 		t.Fatal(err)
 	}
 	return s, client, files, source, plans
+}
+
+func TestCancelledDownloadStagingIsNotOrganized(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		t.Run(map[bool]string{true: "known output", false: "missing output ID"}[known], func(t *testing.T) {
+			ctx := t.Context()
+			s, client, files, moves := cloudOfflineFixture(t)
+			item, err := s.AddForAccount(ctx, "100", "ABP-001", offlineHashA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := s.database.OfflineDownload.GetX(ctx, item.TaskID)
+			for _, id := range []string{"41", "42"} {
+				video := files[id]
+				video.Name, video.UploadTime = "ABP-001-"+id+".mp4", original.CreatedAt.Unix()
+				files[id] = video
+			}
+			remote := pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, DirectoryID: "10"}
+			originalParent := "30"
+			if known {
+				state := *original.Recovery
+				state.Attempts = nil // Existing database rows can predate attempts.
+				s.database.OfflineDownload.UpdateOneID(item.TaskID).SetRecovery(&state).ExecX(ctx)
+				remote.FileID, originalParent = "31", "32"
+				files["31"] = pan.File{ID: "31", ParentID: "30", Name: "cancelled output", IsDirectory: true}
+				files["32"] = pan.File{ID: "32", ParentID: "31", Name: "nested videos", IsDirectory: true}
+				for _, id := range []string{"41", "42", "43", "44"} {
+					entry := files[id]
+					entry.ParentID = originalParent
+					files[id] = entry
+				}
+			}
+			client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+				return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{remote}}, nil
+			}
+			client.removeOffline = func(context.Context, string, string) error { return nil }
+			if cancelled, err := s.Cancel(ctx, item.TaskID); err != nil || cancelled.Status != "cancelled" {
+				t.Fatalf("cancel: %v %v", cancelled.Status, err)
+			}
+			if known {
+				state := s.database.OfflineDownload.GetX(ctx, item.TaskID).Recovery
+				if state.Attempts[0].OutputID != "31" {
+					t.Fatal("cancel did not persist the remote folder ID")
+				}
+			}
+			source, _, err := s.drive.Mount(ctx, "100")
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := stagingCheckpoint{Source: source, Plans: map[string][]download.OrganizeFile{
+				"ABP-001": {{ID: "41", Name: "ABP-001.mp4", ParentID: originalParent, ContainerID: "30"}},
+			}, PendingCleanup: []string{"30"}}
+			if err := s.saveStagingCheckpoint(ctx, checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.OrganizeStaging(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if *moves != 0 || s.database.File.Query().CountX(ctx) != 0 || files["41"].ParentID != originalParent {
+				t.Fatalf("cancelled output was moved or indexed: moves=%d, index=%d, parent=%s", *moves, s.database.File.Query().CountX(ctx), files["41"].ParentID)
+			}
+			files["99"] = pan.File{ID: "99", ParentID: "10", Name: "ABP-001.mp4", Size: domain.MinVideoSize, Complete: true, UploadTime: time.Now().Add(time.Minute).Unix()}
+			if err := s.OrganizeStaging(ctx); err != nil {
+				t.Fatal(err)
+			}
+			indexed := s.database.File.Query().AllX(ctx)
+			if len(indexed) != 1 || indexed[0].FileID != "99" || indexed[0].Name != "ABP-001.mp4" || files["41"].ParentID != originalParent {
+				t.Fatal("later upload was not organized separately from cancelled output")
+			}
+		})
+	}
 }
 
 func TestStagingPartialConflictIndexesSuccessfulPartAndContinuesDiscovery(t *testing.T) {

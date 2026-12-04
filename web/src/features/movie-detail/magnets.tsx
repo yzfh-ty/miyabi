@@ -90,9 +90,12 @@ export function MovieMagnets({
   const accounts: OfflineAccount[] = unauthorized
     ? []
     : (panAccounts.data ?? [])
-        .filter(status =>
-          status.connected && status.account && status.directory &&
-          (status.provider === 'guangya' || status.download_directory)
+        .filter(
+          status =>
+            status.connected &&
+            status.account &&
+            status.directory &&
+            (status.provider === 'guangya' || status.download_directory)
         )
         .map(status => ({
           id: status.account!.id,

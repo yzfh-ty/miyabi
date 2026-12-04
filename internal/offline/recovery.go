@@ -54,6 +54,9 @@ func recovery(record *ent.OfflineDownload, prefs magnet.Preferences) *download.R
 	if record.Recovery != nil {
 		state := *record.Recovery
 		state.Attempts = slices.Clone(state.Attempts)
+		if len(state.Attempts) == 0 {
+			state.Attempts = []download.Attempt{{Hash: currentHash(record), InfoHash: record.InfoHash, StartedAt: record.CreatedAt}}
+		}
 		return &state
 	}
 	return &download.Recovery{

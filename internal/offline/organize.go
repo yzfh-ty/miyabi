@@ -79,6 +79,21 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 				return
 			}
 			s.cleanupOrganizedTasks(ctx, source)
+			cancelled, err := s.cancelledStagingOutputs(ctx, source)
+			if err != nil {
+				errs = append(errs, err)
+				return
+			}
+			if found && sameStagingSource(checkpoint.Source, source) && (len(checkpoint.Plans) > 0 || len(checkpoint.PendingCleanup) > 0) {
+				changed, err := s.excludeCancelledStaging(ctx, source, cancelled, checkpoint.Plans, &checkpoint.PendingCleanup)
+				if err == nil && changed {
+					err = s.saveStagingCheckpoint(ctx, checkpoint)
+				}
+				if err != nil {
+					errs = append(errs, err)
+					return
+				}
+			}
 			if found && len(checkpoint.Plans) > 0 {
 				checkpoint, err = s.resumeStagingPlans(ctx, checkpoint)
 				if err != nil {
@@ -120,7 +135,12 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 				errs = append(errs, err)
 				return
 			}
-			plans, err := s.drive.PlanStagingOrganize(ctx, source, skipDirs)
+			for id := range cancelledOutputIDs(cancelled, source.OfflineDirectory().ID) {
+				skipDirs[id] = true
+			}
+			plans, err := s.drive.PlanStagingOrganizeFiltered(ctx, source, skipDirs, func(code string, file pan.File) bool {
+				return cancelledDuringUpload(cancelled, code, file.UploadTime)
+			})
 			if err != nil {
 				if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 					return
@@ -303,6 +323,14 @@ func (s *Service) drainPendingCleanups(ctx context.Context, checkpoint stagingCh
 	if len(checkpoint.PendingCleanup) == 0 {
 		return checkpoint, nil
 	}
+	cancelled, err := s.cancelledStagingOutputs(ctx, checkpoint.Source)
+	if err != nil {
+		return checkpoint, err
+	}
+	prior := len(checkpoint.PendingCleanup)
+	if _, err := s.excludeCancelledStaging(ctx, checkpoint.Source, cancelled, nil, &checkpoint.PendingCleanup); err != nil {
+		return checkpoint, err
+	}
 	var stillPending []string
 	var stopErr error
 	for i, containerID := range checkpoint.PendingCleanup {
@@ -318,7 +346,7 @@ func (s *Service) drainPendingCleanups(ctx context.Context, checkpoint stagingCh
 	}
 	next := checkpoint
 	next.PendingCleanup = stillPending
-	if len(stillPending) != len(checkpoint.PendingCleanup) {
+	if len(stillPending) != prior {
 		if err := s.saveStagingCheckpoint(ctx, next); err != nil {
 			return checkpoint, errors.Join(stopErr, err)
 		}
@@ -384,6 +412,114 @@ func (s *Service) cleanupOrganizedTasks(ctx context.Context, source domain.Libra
 			return
 		}
 	}
+}
+
+// 115 can omit an output ID for a task that already created a staging file.
+// In that case avoid organizing a matching code uploaded during that task's
+// lifetime. Later manual uploads remain eligible for ordinary staging scans.
+func (s *Service) cancelledStagingOutputs(ctx context.Context, source domain.LibrarySource) ([]*ent.OfflineDownload, error) {
+	records, err := s.database.OfflineDownload.Query().Where(
+		offlinedownload.AccountIDEQ(source.AccountID),
+		offlinedownload.DirectoryIDEQ(source.OfflineDirectory().ID),
+		offlinedownload.StatusEQ(offlinedownload.StatusCancelled),
+	).All(ctx)
+	return slices.DeleteFunc(records, func(record *ent.OfflineDownload) bool {
+		return !taskMatchesSource(record, &source)
+	}), err
+}
+
+func cancelledOutputIDs(records []*ent.OfflineDownload, root string) map[string]bool {
+	ids := make(map[string]bool)
+	for _, record := range records {
+		ids[record.FileID] = true
+		if record.Recovery != nil {
+			for _, attempt := range record.Recovery.Attempts {
+				ids[attempt.OutputID] = true
+			}
+		}
+	}
+	delete(ids, "")
+	delete(ids, "0")
+	delete(ids, root)
+	return ids
+}
+
+func cancelledDuringUpload(records []*ent.OfflineDownload, code string, uploaded int64) bool {
+	return slices.ContainsFunc(records, func(record *ent.OfflineDownload) bool {
+		return code != "" && codeid.Normalize(record.Code) == code &&
+			(uploaded == 0 || uploaded >= record.CreatedAt.Unix() && uploaded <= record.UpdatedAt.Unix())
+	})
+}
+
+func (s *Service) excludeCancelledStaging(ctx context.Context, source domain.LibrarySource, cancelled []*ent.OfflineDownload, plans map[string][]download.OrganizeFile, cleanup *[]string) (bool, error) {
+	if len(cancelled) == 0 {
+		return false, nil
+	}
+	root := source.OfflineDirectory().ID
+	blocked := cancelledOutputIDs(cancelled, root)
+	var sess drive.Session
+	fileInfo := func(id string) (pan.FileInfo, error) {
+		if sess == nil {
+			var err error
+			sess, err = s.drive.OpenSource(ctx, source)
+			if err != nil {
+				return pan.FileInfo{}, err
+			}
+		}
+		return sess.Info(ctx, id)
+	}
+	cleanupBlocked := make(map[string]bool)
+	if cleanup != nil && len(*cleanup) > 0 {
+		for id := range blocked {
+			info, err := fileInfo(id)
+			if err != nil && !errors.Is(err, pan.ErrNotFound) {
+				return false, err
+			}
+			if err == nil && drive.WithinSource(info, source.DownloadSource()) {
+				for _, parent := range info.Path {
+					cleanupBlocked[parent.ID] = true
+				}
+			}
+		}
+	}
+	changed := false
+	for code, plan := range plans {
+		kept := make([]download.OrganizeFile, 0, len(plan))
+		for _, entry := range plan {
+			protected := blocked[entry.ID] || blocked[entry.ParentID] || blocked[entry.ContainerID]
+			if !protected && (len(blocked) > 0 || cancelledDuringUpload(cancelled, code, 0)) {
+				info, err := fileInfo(entry.ID)
+				if err != nil && !errors.Is(err, pan.ErrNotFound) {
+					return false, err
+				}
+				if err == nil {
+					protected = cancelledDuringUpload(cancelled, code, info.UploadTime) || slices.ContainsFunc(info.Path, func(parent pan.Directory) bool {
+						return blocked[parent.ID]
+					})
+				}
+			}
+			if protected {
+				changed = true
+				if entry.ContainerID != "" && cleanup != nil {
+					id := entry.ContainerID
+					*cleanup = slices.DeleteFunc(*cleanup, func(candidate string) bool { return candidate == id })
+				}
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		if len(kept) == 0 {
+			delete(plans, code)
+		} else {
+			plans[code] = kept
+		}
+	}
+	if cleanup != nil {
+		before := len(*cleanup)
+		*cleanup = slices.DeleteFunc(*cleanup, func(id string) bool { return blocked[id] || cleanupBlocked[id] })
+		changed = changed || len(*cleanup) != before
+	}
+	return changed, nil
 }
 
 // reservedStagingDirIDs returns cloud file/folder IDs owned by tracked offline

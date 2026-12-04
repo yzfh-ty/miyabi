@@ -274,10 +274,17 @@ function PanSourceCard({
       <CardContent>
         {provider === '115' ? (
           <div className="mb-3 flex flex-wrap gap-2">
-            <QrLoginDialog provider="cookie" accountID={accountID} onAuthorized={id => {
-              if (!accountID) onBind(id)
-            }}>
-              <Button size="sm"><QrCodeIcon />扫码获取 Cookie</Button>
+            <QrLoginDialog
+              provider="cookie"
+              accountID={accountID}
+              onAuthorized={id => {
+                if (!accountID) onBind(id)
+              }}
+            >
+              <Button size="sm">
+                <QrCodeIcon />
+                扫码获取 Cookie
+              </Button>
             </QrLoginDialog>
             <CookieLoginDialog accountID={accountID} onAuthorized={onBind} />
           </div>
@@ -297,7 +304,11 @@ function PanSourceCard({
           <Spinner className="text-muted-foreground" />
         ) : status.isError || (!profile && !status.data?.rate_limited) ? (
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-muted-foreground">{provider === '115' && isPanUnauthorized(status.error) ? '请为同一账号重新绑定 Cookie' : '账号不可用'}</span>
+            <span className="text-xs text-muted-foreground">
+              {provider === '115' && isPanUnauthorized(status.error)
+                ? '请为同一账号重新绑定 Cookie'
+                : '账号不可用'}
+            </span>
             <Button variant="outline" onClick={() => onBind('')}>
               {provider === '115' ? '更换绑定账号' : '重新绑定'}
             </Button>
@@ -343,7 +354,9 @@ function PanSourceCard({
                     </dd>
                   </>
                 )}
-                <dt className="text-muted-foreground">{provider === '115' ? '整理后目录' : '媒体目录'}</dt>
+                <dt className="text-muted-foreground">
+                  {provider === '115' ? '整理后目录' : '媒体目录'}
+                </dt>
                 <dd className="truncate" title={status.data?.directory?.path}>
                   {status.data?.directory?.path ?? '未绑定'}
                 </dd>

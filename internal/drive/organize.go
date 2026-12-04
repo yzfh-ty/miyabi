@@ -45,6 +45,16 @@ type stagingEntry struct {
 // and returns a move plan per code without changing the cloud. skipDirs lists
 // folder IDs owned by tracked offline downloads that must not be touched here.
 func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySource, skipDirs ...map[string]bool) (map[string][]download.OrganizeFile, error) {
+	var skip map[string]bool
+	if len(skipDirs) > 0 {
+		skip = skipDirs[0]
+	}
+	return d.PlanStagingOrganizeFiltered(ctx, source, skip, nil)
+}
+
+// PlanStagingOrganizeFiltered applies the exclusion after identifying the
+// catalogue number, before allocating names for any remaining files.
+func (d *Drive) PlanStagingOrganizeFiltered(ctx context.Context, source domain.LibrarySource, skip map[string]bool, exclude func(string, pan.File) bool) (map[string][]download.OrganizeFile, error) {
 	if source.DownloadDirectory == nil || source.DownloadDirectory.ID == source.Directory.ID {
 		return nil, ErrSourceChanged
 	}
@@ -57,13 +67,8 @@ func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySo
 	}); err != nil {
 		return nil, err
 	}
-	var skip map[string]bool
-	if len(skipDirs) > 0 {
-		skip = skipDirs[0]
-	}
-
 	staging := source.DownloadSource()
-	grouped, subsByParent, err := d.collectStagingVideos(ctx, sess, source, staging.Directory.ID, skip)
+	grouped, subsByParent, err := d.collectStagingVideos(ctx, sess, source, staging.Directory.ID, skip, exclude)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +139,7 @@ func (d *Drive) PlanStagingOrganize(ctx context.Context, source domain.LibrarySo
 // collectStagingVideos traverses the staging directory and any non-reserved
 // subdirectories, returning completed qualifying videos grouped by catalogue
 // number together with completed subtitle files indexed by parent directory.
-func (d *Drive) collectStagingVideos(ctx context.Context, sess *accountSession, source domain.LibrarySource, stagingID string, skipDirs map[string]bool) (map[string][]stagingEntry, map[string][]stagingEntry, error) {
+func (d *Drive) collectStagingVideos(ctx context.Context, sess *accountSession, source domain.LibrarySource, stagingID string, skipDirs map[string]bool, exclude func(string, pan.File) bool) (map[string][]stagingEntry, map[string][]stagingEntry, error) {
 	staging := source.DownloadSource()
 	groups := make(map[string][]stagingEntry)
 	subsByParent := make(map[string][]stagingEntry)
@@ -189,6 +194,9 @@ func (d *Drive) collectStagingVideos(ctx context.Context, sess *accountSession, 
 					continue
 				}
 				normalized := codeid.Normalize(code)
+				if exclude != nil && exclude(normalized, entry) {
+					continue
+				}
 				groups[normalized] = append(groups[normalized], stagingEntry{file: entry, containerID: node.containerID})
 			}
 			return true, nil

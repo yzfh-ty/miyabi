@@ -156,7 +156,9 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
         }
         inline
       >
-        <Badge variant={status.running ? 'default' : status.last_error ? 'destructive' : 'secondary'}>
+        <Badge
+          variant={status.running ? 'default' : status.last_error ? 'destructive' : 'secondary'}
+        >
           {status.running ? '运行中' : status.last_error ? '异常' : '已停止'}
         </Badge>
       </SettingRow>
@@ -241,7 +243,11 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
           </SettingRow>
 
           <SettingsActions>
-            <Button type="button" disabled={disabled || (!isDirty && !needsRetry)} onClick={handleSave}>
+            <Button
+              type="button"
+              disabled={disabled || (!isDirty && !needsRetry)}
+              onClick={handleSave}
+            >
               {updateProxy.isPending ? (
                 <Spinner data-icon="inline-start" />
               ) : (

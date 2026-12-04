@@ -51,7 +51,9 @@ export function CategoryFilters({
         >
           分类加载失败：{describeApiError(taxonomy.error)}{' '}
           {/登[录錄陸陆]|账号权限/.test(describeApiError(taxonomy.error)) ? (
-            <Link to="/settings/metadata" className="underline">前往 JavDB 账号设置</Link>
+            <Link to="/settings/metadata" className="underline">
+              前往 JavDB 账号设置
+            </Link>
           ) : null}
         </InlineError>
       ) : (

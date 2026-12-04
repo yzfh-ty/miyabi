@@ -98,7 +98,12 @@ function DirectoryPicker({
     const chosen: PanDirectory = {
       id: location.id,
       name: current.name,
-      path: '/' + path.filter(entry => entry.id !== '0').map(entry => entry.name).join('/')
+      path:
+        '/' +
+        path
+          .filter(entry => entry.id !== '0')
+          .map(entry => entry.name)
+          .join('/')
     }
     if (target === 'download') {
       setStaging(chosen)
@@ -114,10 +119,12 @@ function DirectoryPicker({
     <div className="min-w-0 space-y-4">
       {cloud ? (
         <div className="grid min-w-0 grid-cols-2 gap-2">
-          {([
-            ['download', '临时目录', staging],
-            ['organized', '整理后目录', organized]
-          ] as const).map(([value, label, selected]) => (
+          {(
+            [
+              ['download', '临时目录', staging],
+              ['organized', '整理后目录', organized]
+            ] as const
+          ).map(([value, label, selected]) => (
             <Button
               key={value}
               type="button"
@@ -131,7 +138,10 @@ function DirectoryPicker({
               }}
             >
               <span className="text-sm font-medium">{label}</span>
-              <span className="w-full truncate text-xs text-muted-foreground" title={selected?.path}>
+              <span
+                className="w-full truncate text-xs text-muted-foreground"
+                title={selected?.path}
+              >
                 {selected?.path ?? '未选择'}
               </span>
             </Button>
@@ -183,37 +193,58 @@ function DirectoryPicker({
             <Button
               type="button"
               variant="outline"
-              disabled={location.id === '0' || !files.data || files.isError || files.isFetching || select.isPending}
+              disabled={
+                location.id === '0' ||
+                !files.data ||
+                files.isError ||
+                files.isFetching ||
+                select.isPending
+              }
               onClick={chooseCurrent}
             >
               选择为{target === 'download' ? '临时目录' : '整理后目录'}
             </Button>
             <Button
               type="button"
-              disabled={!staging || !organized || staging.id === organized.id || unchanged || select.isPending}
+              disabled={
+                !staging ||
+                !organized ||
+                staging.id === organized.id ||
+                unchanged ||
+                select.isPending
+              }
               onClick={() => {
                 if (staging && organized) {
-                  select.mutate({ id: organized.id, download_id: staging.id }, { onSuccess: onSelected })
+                  select.mutate(
+                    { id: organized.id, download_id: staging.id },
+                    { onSuccess: onSelected }
+                  )
                 }
               }}
             >
-              {select.isPending ? <Spinner data-icon="inline-start" /> : <FolderIcon data-icon="inline-start" />}
+              {select.isPending ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <FolderIcon data-icon="inline-start" />
+              )}
               保存挂载
             </Button>
           </>
         ) : (
-        <Button
-          type="button"
-          disabled={mounted || !files.data || files.isError || files.isFetching || select.isPending}
-          onClick={() => select.mutate(location.id, { onSuccess: onSelected })}
-        >
-          {select.isPending ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <FolderIcon data-icon="inline-start" />
-          )}
-          {mounted ? '当前已挂载' : '挂载当前目录'}
-        </Button>
+          <Button
+            type="button"
+            disabled={
+              mounted || !files.data || files.isError || files.isFetching || select.isPending
+            }
+            onClick={() => select.mutate(location.id, { onSuccess: onSelected })}
+          >
+            {select.isPending ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <FolderIcon data-icon="inline-start" />
+            )}
+            {mounted ? '当前已挂载' : '挂载当前目录'}
+          </Button>
         )}
       </div>
     </div>

@@ -75,7 +75,9 @@ test('a failed optimistic view does not remove a concurrent successful view', as
     'fetch',
     vi.fn((_url: string, options: RequestInit) => {
       const { ids } = JSON.parse(options.body as string)
-      return ids[0] === 'first' ? firstResponse.promise : Promise.resolve(new Response(null, { status: 204 }))
+      return ids[0] === 'first'
+        ? firstResponse.promise
+        : Promise.resolve(new Response(null, { status: 204 }))
     })
   )
   const first = record(client, 'first')
