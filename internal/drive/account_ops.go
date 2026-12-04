@@ -51,7 +51,7 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 		status := AccountStatus{AccountID: accountID, Provider: session.provider, RateLimited: true}
 		if session.source.Directory.ID != "" {
 			status.Directory = &session.source.Directory
-			status.DownloadDirectory, status.PrescrapedDirectory = session.source.DownloadDirectory, session.source.PrescrapedDirectory
+			status.DownloadDirectory, status.PrescrapedDirectories = session.source.DownloadDirectory, session.source.PrescrapedDirectories
 		}
 		return status, nil
 	}
@@ -62,7 +62,7 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 	if record, err := d.accountRecord(ctx, accountID); err == nil && record.Directory.ID != "" && record.Directory.AccountID == account.ID {
 		directory := record.Directory.LibraryDirectory
 		status.Directory = &directory
-		status.DownloadDirectory, status.PrescrapedDirectory = session.source.DownloadDirectory, session.source.PrescrapedDirectory
+		status.DownloadDirectory, status.PrescrapedDirectories = session.source.DownloadDirectory, session.source.PrescrapedDirectories
 	}
 	d.storeAccountStatus(accountID, status, generation)
 	return status, nil
@@ -111,17 +111,50 @@ func (d *Drive) FilesFor(ctx context.Context, accountID, directoryID string, pag
 
 // SelectDirectoryForAccount mounts a media directory for a stored account.
 func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, directoryID string, downloadID ...string) (domain.LibraryDirectory, error) {
+	var ids []string
+	if len(downloadID) > 1 {
+		ids = downloadID[1:]
+		if len(ids) == 1 && ids[0] == "" {
+			ids = []string{}
+		}
+	}
+	var staging *string
+	if len(downloadID) > 0 {
+		staging = &downloadID[0]
+	}
+	return d.selectDirectories(ctx, accountID, directoryID, staging, ids, nil)
+}
+
+// BindDirectories applies an explicit list, or handles a single-root request from an older client.
+func (d *Drive) BindDirectories(ctx context.Context, accountID, mainID, stagingID string, ids []string, legacy *string) (domain.LibraryDirectory, error) {
+	return d.selectDirectories(ctx, accountID, mainID, &stagingID, ids, legacy)
+}
+
+func (d *Drive) selectDirectories(ctx context.Context, accountID, directoryID string, stagingID *string, ids []string, legacy *string) (domain.LibraryDirectory, error) {
 	session, err := d.accountSessionFor(ctx, accountID)
 	if err != nil {
 		return domain.LibraryDirectory{}, err
 	}
-	if len(downloadID) > 1 && downloadID[1] != "" && session.provider != Provider115 {
+	if ids == nil && legacy != nil {
+		existing := session.source.PrescrapedDirectories
+		if len(existing) > 1 {
+			if *legacy != existing[0].ID {
+				return domain.LibraryDirectory{}, domain.E(domain.KindConflict, "此账号已绑定多个已刮削目录，请刷新页面后修改", nil)
+			}
+		} else {
+			ids = []string{}
+			if *legacy != "" {
+				ids = append(ids, *legacy)
+			}
+		}
+	}
+	if len(ids) > 0 && session.provider != Provider115 {
 		return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "已刮削目录仅支持 115", nil)
 	}
-	paired := len(downloadID) > 0 && downloadID[0] != ""
+	paired := stagingID != nil && *stagingID != ""
 	// API callers always pass downloadID. Omitted arguments remain compatible
 	// with legacy in-process callers, but cannot clear an existing pair.
-	if session.provider == Provider115 && !paired && (len(downloadID) > 0 || session.source.DownloadDirectory != nil) {
+	if session.provider == Provider115 && !paired && (stagingID != nil || session.source.DownloadDirectory != nil) {
 		return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "请选择临时目录和整理后目录", nil)
 	}
 	files, err := session.browseFiles(ctx, directoryID, 0, 1)
@@ -145,54 +178,71 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 			Path: directoryPath(files.Path),
 		}
 	}
-	var downloadDirectory, prescraped domain.LibraryDirectory
+	var downloadDirectory domain.LibraryDirectory
+	var extras []domain.LibraryDirectory
 	if paired {
 		if session.provider != Provider115 {
 			return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "双目录下载整理仅支持 115", nil)
 		}
-		staging, err := session.browseFiles(ctx, downloadID[0], 0, 1)
+		staging, err := session.browseFiles(ctx, *stagingID, 0, 1)
 		if err != nil {
 			return domain.LibraryDirectory{}, fmt.Errorf("get download directory: %w", err)
 		}
-		if err := validateDirectoryPair(staging, files, downloadID[0], directoryID); err != nil {
+		if err := validateDirectoryPair(staging, files, *stagingID, directoryID); err != nil {
 			return domain.LibraryDirectory{}, err
 		}
-		prescrapedID := ""
-		if len(downloadID) > 1 {
-			prescrapedID = downloadID[1]
-		} else if session.source.PrescrapedDirectory != nil {
-			prescrapedID = session.source.PrescrapedDirectory.ID
+		if ids == nil {
+			for _, extra := range session.source.PrescrapedDirectories {
+				ids = append(ids, extra.ID)
+			}
 		}
-		if prescrapedID != "" {
-			if _, err := strconv.ParseUint(prescrapedID, 10, 64); err != nil {
-				return directory, domain.E(domain.KindInvalid, "已刮削目录 ID 无效", err)
-			}
-			page, err := session.browseFiles(ctx, prescrapedID, 0, 1)
-			if err != nil {
-				return directory, err
-			}
-			if validateDirectoryPair(page, staging, prescrapedID, downloadID[0]) != nil || validateDirectoryPair(page, files, prescrapedID, directoryID) != nil || page.Path[len(page.Path)-1].ID != prescrapedID {
-				return directory, domain.E(domain.KindInvalid, "已刮削目录必须与临时目录和整理后目录相互独立", nil)
-			}
-			prescraped = domain.LibraryDirectory{ID: prescrapedID, Name: page.Path[len(page.Path)-1].Name, Path: directoryPath(page.Path)}
+		extras, err = session.resolvePrescrapedRoots(ctx, ids, map[string]pan.FilePage{directoryID: files, *stagingID: staging})
+		if err != nil {
+			return domain.LibraryDirectory{}, err
 		}
-		downloadDirectory = domain.LibraryDirectory{ID: downloadID[0], Name: staging.Path[len(staging.Path)-1].Name, Path: directoryPath(staging.Path)}
+
+		downloadDirectory = domain.LibraryDirectory{ID: *stagingID, Name: staging.Path[len(staging.Path)-1].Name, Path: directoryPath(staging.Path)}
 	}
 	record := mountRecord{AccountID: accountID, Provider: mountProvider, LibraryDirectory: directory}
-	if err := d.saveAccountMount(ctx, accountID, record, downloadDirectory, prescraped); err != nil {
+	if err := d.saveAccountMount(ctx, accountID, record, append([]domain.LibraryDirectory{downloadDirectory}, extras...)...); err != nil {
 		return domain.LibraryDirectory{}, err
 	}
 	// The library queues its scan from this event; a stored mount alone is silent.
 	// The mount above is already persisted, so a failure here is surfaced to the
 	// caller without rolling that change back.
 	source := domain.LibrarySource{Provider: mountProvider, AccountID: accountID, Directory: directory}
-	if prescraped.ID != "" {
-		source.PrescrapedDirectory = &prescraped
-	}
+	source.PrescrapedDirectories = extras
 	if err := d.publishMount(ctx, source); err != nil {
 		return domain.LibraryDirectory{}, err
 	}
 	return directory, nil
+}
+
+func (s *accountSession) resolvePrescrapedRoots(ctx context.Context, ids []string, bound map[string]pan.FilePage) ([]domain.LibraryDirectory, error) {
+	var roots []domain.LibraryDirectory
+	for _, id := range ids {
+		if _, err := strconv.ParseUint(id, 10, 64); err != nil || id == "0" {
+			return nil, domain.E(domain.KindInvalid, "已刮削目录 ID 无效", err)
+		}
+		if _, ok := bound[id]; ok {
+			return nil, domain.E(domain.KindInvalid, "目录不能重复绑定", nil)
+		}
+		page, err := s.browseFiles(ctx, id, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(page.Path) == 0 || page.Path[len(page.Path)-1].ID != id {
+			return nil, domain.E(domain.KindNotFound, "已刮削目录不存在或已被移除", nil)
+		}
+		for other, listing := range bound {
+			if validateDirectoryPair(page, listing, id, other) != nil {
+				return nil, domain.E(domain.KindInvalid, "已刮削目录不能与其他已选目录互相包含", nil)
+			}
+		}
+		bound[id] = page
+		roots = append(roots, domain.LibraryDirectory{ID: id, Name: page.Path[len(page.Path)-1].Name, Path: directoryPath(page.Path)})
+	}
+	return roots, nil
 }
 
 // ClearDirectoryForAccount unmounts a stored account's media directory.

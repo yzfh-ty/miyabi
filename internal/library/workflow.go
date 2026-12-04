@@ -422,14 +422,16 @@ func (s *Service) enqueueScanWith(ctx context.Context, source domain.LibrarySour
 	if err != nil {
 		return domain.TaskInfo{}, err
 	}
-	if extra := source.PrescrapedDirectory; extra != nil && extra.ID != source.Directory.ID {
-		source.Directory = *extra
-		if _, err := ensureScanTask(ctx, s.database.Task, source, false, true, incremental, reusable...); err != nil {
-			return domain.TaskInfo{}, err
+	if _, isExtra := source.PrescrapedRoot(source.Directory.ID); !isExtra {
+		for _, extra := range source.PrescrapedDirectories {
+			source.Directory = extra
+			if _, err := ensureScanTask(ctx, s.database.Task, source, false, true, incremental, reusable...); err != nil {
+				return domain.TaskInfo{}, err
+			}
 		}
 	}
 	s.tasks.NotifyUI()
-	if record.Status == task.StatusQueued || source.PrescrapedDirectory != nil {
+	if record.Status == task.StatusQueued || len(source.PrescrapedDirectories) > 0 {
 		s.tasks.WakePool()
 	}
 	return scanTaskInfo(record)

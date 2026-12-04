@@ -1,5 +1,10 @@
 package domain
 
+import (
+	"encoding/json"
+	"slices"
+)
+
 // LocalAccountID identifies files and scan tasks in the local library.
 const LocalAccountID = "local"
 
@@ -22,12 +27,45 @@ type LibraryDirectory struct {
 
 // LibrarySource uniquely identifies a mounted media storage location and account.
 type LibrarySource struct {
-	Provider            string            `json:"provider,omitempty"`
-	AccountID           string            `json:"account_id"`
-	Directory           LibraryDirectory  `json:"directory"`
-	DownloadDirectory   *LibraryDirectory `json:"download_directory,omitempty"`
-	PrescrapedDirectory *LibraryDirectory `json:"prescraped_directory,omitempty"`
+	Provider              string             `json:"provider,omitempty"`
+	AccountID             string             `json:"account_id"`
+	Directory             LibraryDirectory   `json:"directory"`
+	DownloadDirectory     *LibraryDirectory  `json:"download_directory,omitempty"`
+	PrescrapedDirectories []LibraryDirectory `json:"prescraped_directories,omitempty"`
 }
+
+// UnmarshalJSON also accepts the root stored in scan jobs created before multi-directory support.
+func (s *LibrarySource) UnmarshalJSON(data []byte) error {
+	type plain LibrarySource
+	var wire struct {
+		plain
+		Legacy *LibraryDirectory `json:"prescraped_directory"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*s = LibrarySource(wire.plain)
+	if s.PrescrapedDirectories == nil && wire.Legacy != nil {
+		s.PrescrapedDirectories = []LibraryDirectory{*wire.Legacy}
+	}
+	return nil
+}
+
+func (s LibrarySource) PrescrapedRoot(id string) (LibraryDirectory, bool) {
+	for _, dir := range s.PrescrapedDirectories {
+		if dir.ID == id {
+			return dir, true
+		}
+	}
+	return LibraryDirectory{}, false
+}
+
+func (s LibrarySource) Equal(other LibrarySource) bool {
+	return s.AccountID == other.AccountID && s.Provider == other.Provider && s.Directory == other.Directory &&
+		equalDirectory(s.DownloadDirectory, other.DownloadDirectory) && slices.Equal(s.PrescrapedDirectories, other.PrescrapedDirectories)
+}
+
+func equalDirectory(a, b *LibraryDirectory) bool { return a == b || a != nil && b != nil && *a == *b }
 
 // OfflineDirectory is the staging directory, or the legacy single mount.
 func (s LibrarySource) OfflineDirectory() LibraryDirectory {

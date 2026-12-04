@@ -12,7 +12,7 @@ func TestRebuildQueuesFreshScanAndDeduplicatesRepeatedRequests(t *testing.T) {
 	lib, ordinary, source := libraryFixture(t)
 	ctx := t.Context()
 	first, err := lib.StartRebuild(ctx)
-	if err != nil || !first.Rebuild || first.ID == ordinary.ID || first.Source != source.Source {
+	if err != nil || !first.Rebuild || first.ID == ordinary.ID || !first.Source.Equal(source.Source) {
 		t.Fatalf("rebuild reused an ordinary scan: %+v %v", first, err)
 	}
 	for _, status := range []task.Status{task.StatusQueued, task.StatusRunning} {

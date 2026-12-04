@@ -22,14 +22,14 @@ export function PanDirectoryDialog({
   provider = '115',
   directory,
   downloadDirectory,
-  prescrapedDirectory,
+  prescrapedDirectories,
   children
 }: {
   accountID: string
   provider?: '115' | 'guangya'
   directory?: PanDirectory
   downloadDirectory?: PanDirectory
-  prescrapedDirectory?: PanDirectory
+  prescrapedDirectories?: PanDirectory[]
   children: ReactElement
 }) {
   const [open, setOpen] = useState(false)
@@ -43,7 +43,7 @@ export function PanDirectoryDialog({
           <DialogTitle>{cloud ? '选择下载与整理目录' : '选择媒体目录'}</DialogTitle>
           <DialogDescription>
             {cloud
-              ? '云下载先存入临时目录，完成后按番号存入整理后目录。'
+              ? '云下载完成后从临时目录移入整理后目录。已有 NFO、封面或字幕的媒体可添加到已刮削目录。'
               : '进入目标文件夹后，点击“挂载当前目录”。'}
           </DialogDescription>
         </DialogHeader>
@@ -55,7 +55,7 @@ export function PanDirectoryDialog({
           cloud={cloud}
           directory={directory}
           downloadDirectory={downloadDirectory}
-          prescrapedDirectory={prescrapedDirectory}
+          prescrapedDirectories={prescrapedDirectories}
           onSelected={() => setOpen(false)}
         />
       </DialogContent>
@@ -70,7 +70,7 @@ function DirectoryPicker({
   cloud,
   directory,
   downloadDirectory,
-  prescrapedDirectory,
+  prescrapedDirectories,
   onSelected
 }: {
   accountID: string
@@ -79,21 +79,22 @@ function DirectoryPicker({
   cloud: boolean
   directory?: PanDirectory
   downloadDirectory?: PanDirectory
-  prescrapedDirectory?: PanDirectory
+  prescrapedDirectories?: PanDirectory[]
   onSelected: () => void
 }) {
   const [location, setLocation] = useState({ id: initialID, page: 1 })
   const [target, setTarget] = useState<'download' | 'organized' | 'prescraped'>('download')
   const [staging, setStaging] = useState(downloadDirectory)
   const [organized, setOrganized] = useState(directory)
-  const [prescraped, setPrescraped] = useState(prescrapedDirectory)
+  const [prescraped, setPrescraped] = useState(prescrapedDirectories ?? [])
   const files = usePanAccountFiles(accountID, location.id, location.page)
   const select = useSelectPanAccountDirectory(accountID)
   const mounted = location.id === mountedID
   const unchanged =
     staging?.id === downloadDirectory?.id &&
     organized?.id === directory?.id &&
-    prescraped?.id === prescrapedDirectory?.id
+    prescraped.length === (prescrapedDirectories?.length ?? 0) &&
+    prescraped.every(dir => prescrapedDirectories?.some(initial => initial.id === dir.id))
 
   function navigate(id: string, page = 1) {
     select.reset()
@@ -119,7 +120,7 @@ function DirectoryPicker({
       setTarget('organized')
       navigate(organized?.id ?? '0')
     } else if (target === 'prescraped') {
-      setPrescraped(chosen)
+      setPrescraped(list => (list.some(dir => dir.id === chosen.id) ? list : [...list, chosen]))
     } else {
       setOrganized(chosen)
       select.reset()
@@ -134,7 +135,7 @@ function DirectoryPicker({
             [
               ['download', '临时目录', staging],
               ['organized', '整理后目录', organized],
-              ['prescraped', '已刮削目录（可选）', prescraped]
+              ['prescraped', '已刮削目录（可多选）', undefined]
             ] as const
           ).map(([value, label, selected]) => (
             <Button
@@ -154,20 +155,32 @@ function DirectoryPicker({
                 className="w-full truncate text-xs text-muted-foreground"
                 title={selected?.path}
               >
-                {selected?.path ?? '未选择'}
+                {value === 'prescraped'
+                  ? `已选 ${prescraped.length} 个目录`
+                  : (selected?.path ?? '未选择')}
               </span>
             </Button>
           ))}
         </div>
       ) : null}
-      {cloud && target === 'prescraped' && prescraped ? (
-        <Button
-          variant="outline"
-          disabled={select.isPending}
-          onClick={() => setPrescraped(undefined)}
-        >
-          解除已刮削目录绑定
-        </Button>
+      {cloud && target === 'prescraped' && prescraped.length > 0 ? (
+        <ul aria-label="已选的已刮削目录" className="space-y-1">
+          {prescraped.map(dir => (
+            <li key={dir.id} className="flex items-center gap-2">
+              <span className="min-w-0 flex-1 text-sm break-all">{dir.path}</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                aria-label={`移除 ${dir.path}`}
+                disabled={select.isPending}
+                onClick={() => setPrescraped(list => list.filter(item => item.id !== dir.id))}
+              >
+                移除
+              </Button>
+            </li>
+          ))}
+        </ul>
       ) : null}
       <DirectoryBreadcrumbs
         path={files.data?.path}
@@ -216,6 +229,7 @@ function DirectoryPicker({
               variant="outline"
               disabled={
                 location.id === '0' ||
+                (target === 'prescraped' && prescraped.some(dir => dir.id === location.id)) ||
                 !files.data ||
                 files.isError ||
                 files.isFetching ||
@@ -223,12 +237,13 @@ function DirectoryPicker({
               }
               onClick={chooseCurrent}
             >
-              选择为
-              {target === 'download'
-                ? '临时目录'
-                : target === 'organized'
-                  ? '整理后目录'
-                  : '已刮削目录'}
+              {target === 'prescraped'
+                ? prescraped.some(dir => dir.id === location.id)
+                  ? '已添加当前目录'
+                  : '添加当前目录'
+                : target === 'download'
+                  ? '选择为临时目录'
+                  : '选择为整理后目录'}
             </Button>
             <Button
               type="button"
@@ -245,7 +260,7 @@ function DirectoryPicker({
                     {
                       id: organized.id,
                       download_id: staging.id,
-                      prescraped_id: prescraped?.id ?? ''
+                      prescraped_ids: prescraped.map(dir => dir.id)
                     },
                     { onSuccess: onSelected }
                   )

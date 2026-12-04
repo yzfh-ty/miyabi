@@ -9,6 +9,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -19,8 +20,8 @@ func (a *App) queuePrescraped(ctx context.Context) error {
 	}
 	var errs []error
 	for _, source := range sources {
-		if dir := source.PrescrapedDirectory; dir != nil {
-			source.Directory = *dir
+		for _, dir := range source.PrescrapedDirectories {
+			source.Directory = dir
 			_, err := a.library.EnqueueScan(ctx, source)
 			errs = append(errs, err)
 		}
@@ -65,8 +66,8 @@ func (a *App) pollSourceLife(ctx context.Context, source domain.LibrarySource) e
 		return err
 	}
 	staging := map[string]bool{}
-	imports := map[string]bool{}
-	var fullImport, organized bool
+	imports := map[string]map[string]bool{}
+	var organized bool
 	for _, event := range events {
 		switch event.Type {
 		case 1, 2, 5, 6, 14, 17, 18, 20, 23, 24:
@@ -93,22 +94,41 @@ func (a *App) pollSourceLife(ctx context.Context, source domain.LibrarySource) e
 			}
 			staging[id] = true
 		}
-		if dir := source.PrescrapedDirectory; dir != nil {
-			target := source
-			target.Directory = *dir
-			if drive.WithinSource(info, target) {
-				if event.Type == 20 || event.Type == 24 || event.Type == 5 || event.Type == 6 {
-					fullImport = true
-				}
-				id := info.ParentID
-				if info.IsDirectory {
-					id = info.ID
-				}
-				imports[id] = true
-			} else if event.Type == 5 || event.Type == 6 {
-				fullImport = true
+		moved := event.Type == 5 || event.Type == 6
+		oldRoot := ""
+		if moved && !info.IsDirectory && domain.IsVideo(info.Name) && len(source.PrescrapedDirectories) > 0 {
+			old, err := a.store.Client.File.Query().Where(file.AccountIDEQ(source.AccountID), file.FileIDEQ(info.ID)).Select(file.FieldRootID).First(ctx)
+			if err != nil && !ent.IsNotFound(err) {
+				return err
+			}
+			if old != nil {
+				oldRoot = old.RootID
 			}
 		}
+		for _, dir := range source.PrescrapedDirectories {
+			target := source
+			target.Directory = dir
+			inside := drive.WithinSource(info, target)
+			// The event gives the destination. Only videos have a durable old-root index.
+			previous := moved && (oldRoot == dir.ID || oldRoot == "" && (info.IsDirectory || !domain.IsVideo(info.Name)))
+			if !inside && !previous {
+				continue
+			}
+			if imports[dir.ID] == nil {
+				imports[dir.ID] = map[string]bool{}
+			}
+			targets := imports[dir.ID]
+			if moved || event.Type == 20 || event.Type == 24 {
+				targets[dir.ID] = true
+				continue
+			}
+			id := info.ParentID
+			if info.IsDirectory {
+				id = info.ID
+			}
+			targets[id] = true
+		}
+
 		if event.Type == 20 || event.Type == 24 {
 			organized = organized || drive.WithinSource(info, source)
 		}
@@ -124,13 +144,14 @@ func (a *App) pollSourceLife(ctx context.Context, source domain.LibrarySource) e
 				return err
 			}
 		}
-		if dir := source.PrescrapedDirectory; dir != nil {
+		for _, dir := range source.PrescrapedDirectories {
 			target := source
-			target.Directory = *dir
-			if fullImport || imports[dir.ID] {
-				imports = map[string]bool{"": true}
+			target.Directory = dir
+			targets := imports[dir.ID]
+			if targets[dir.ID] {
+				targets = map[string]bool{"": true}
 			}
-			for id := range imports {
+			for id := range targets {
 				if _, err := a.library.EnqueueTargetedScan(ctx, tx, target, id, 0, ""); err != nil {
 					return err
 				}

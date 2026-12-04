@@ -52,14 +52,13 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if err != nil {
 		return nil, err
 	}
-	if mounted.Directory.ID == "" || (mounted.Directory.ID != expected.Directory.ID && (mounted.PrescrapedDirectory == nil || mounted.PrescrapedDirectory.ID != expected.Directory.ID)) {
-		return nil, ErrSourceChanged
-	}
-	if expected.PrescrapedDirectory != nil && expected.Directory.ID == expected.PrescrapedDirectory.ID && (mounted.PrescrapedDirectory == nil || mounted.PrescrapedDirectory.ID != expected.Directory.ID) {
+	_, wasPrescraped := expected.PrescrapedRoot(expected.Directory.ID)
+	_, isPrescraped := mounted.PrescrapedRoot(expected.Directory.ID)
+	if mounted.Directory.ID == "" || wasPrescraped != isPrescraped || !isPrescraped && mounted.Directory.ID != expected.Directory.ID {
 		return nil, ErrSourceChanged
 	}
 	downloadDirectory := mounted.DownloadDirectory
-	expected.PrescrapedDirectory = mounted.PrescrapedDirectory
+	expected.PrescrapedDirectories = mounted.PrescrapedDirectories
 	if expected.DownloadDirectory != nil && (downloadDirectory == nil || expected.DownloadDirectory.ID != downloadDirectory.ID) {
 		return nil, ErrSourceChanged
 	}
@@ -106,8 +105,8 @@ func (d *Drive) OpenFileSource(ctx context.Context, accountID, rootID string) (S
 	if err != nil {
 		return nil, domain.LibrarySource{}, err
 	}
-	if ok && source.PrescrapedDirectory != nil && source.PrescrapedDirectory.ID == rootID {
-		source.Directory = *source.PrescrapedDirectory
+	if dir, found := source.PrescrapedRoot(rootID); found {
+		source.Directory = dir
 	}
 	if !ok || source.Directory.ID != rootID {
 		return nil, domain.LibrarySource{}, ErrSourceChanged

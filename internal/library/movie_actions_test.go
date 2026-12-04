@@ -58,7 +58,7 @@ func TestMovieRescrapeIsFreshScopedAndDeduplicated(t *testing.T) {
 			t.Fatalf("duplicate workflow: %d != %d", info.ID, id)
 		}
 		id = info.ID
-		if info.MovieID != record.ID || info.Code != record.Code || !info.Rebuild || info.Status != "queued" || info.Scan.MetadataTotal != 1 || info.Source != source.Source {
+		if info.MovieID != record.ID || info.Code != record.Code || !info.Rebuild || info.Status != "queued" || info.Scan.MetadataTotal != 1 || !info.Source.Equal(source.Source) {
 			t.Fatalf("wrong single-movie workflow: %+v", info)
 		}
 	}
@@ -254,7 +254,7 @@ func TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending(t *testing.T) {
 		return job.ScanTaskID, ok && !job.Rebuild
 	}
 	cloudJob, ok := payloads[failed.ID]
-	if !ok || cloudJob.Rebuild || cloudJob.Source != payload.Source {
+	if !ok || cloudJob.Rebuild || !cloudJob.Source.Equal(payload.Source) {
 		t.Fatalf("115 failed movie job = %+v", cloudJob)
 	}
 	cloudParent := parents[cloudJob.Source.AccountID+"\x00"+cloudJob.Source.Directory.ID]

@@ -74,7 +74,7 @@ func TestStartScanQueuesEnabledSourcesWithoutDrive(t *testing.T) {
 		},
 	})
 	info, err := lib.StartScan(ctx)
-	if err != nil || info.Source != enabled {
+	if err != nil || !info.Source.Equal(enabled) {
 		t.Fatalf("start scan = %+v, %v", info, err)
 	}
 	if count := store.Client.Task.Query().CountX(ctx); count != 1 {

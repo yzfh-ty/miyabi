@@ -191,7 +191,7 @@ func TestNewScrapeTaskEncodesPayload(t *testing.T) {
 	}
 	input, err := tasks.DecodePayload[scrape.Payload](created.Payload)
 	if err != nil || created.Type != tasks.KindScrape.String() || created.ResourceKey != "movie:40" ||
-		input.MovieID != 40 || input.ScanTaskID != 55 || !input.Rebuild || input.Source != enqueueSourceA ||
+		input.MovieID != 40 || input.ScanTaskID != 55 || !input.Rebuild || !input.Source.Equal(enqueueSourceA) ||
 		input.Code != "ABP-001" || input.ManualCode != "ABP-001" {
 		t.Fatalf("task=%+v payload=%+v err=%v", created, input, err)
 	}

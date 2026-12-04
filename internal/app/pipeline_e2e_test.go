@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -798,6 +799,13 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	f.drive.addDirectory("20", "0", "Staging")
 	f.drive.addDirectory("30", "0", "Imported")
 	f.drive.addDirectory("31", "30", "Film")
+	f.drive.addDirectory("40", "0", "Second")
+	f.drive.addFile("401", "40", "Movie.mp4", 1, []byte("v"))
+	for _, pair := range [][]string{{"30", "31"}, {"31", "30"}, {"30", "30"}} {
+		if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", pair, nil); err == nil {
+			t.Fatal("overlapping import roots accepted", pair)
+		}
+	}
 	for _, id := range []string{"10", "20"} {
 		if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "10", "20", id); err == nil {
 			t.Fatalf("overlap accepted for %s", id)
@@ -814,7 +822,7 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	f.drive.mu.Lock()
 	delete(f.drive.contents, "pc-305")
 	f.drive.mu.Unlock()
-	if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "10", "20", "30"); err != nil {
+	if _, err := f.driveService.BindDirectories(ctx, f.source.AccountID, "10", "20", []string{"30", "40"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	run := func(wantFailure bool) {
@@ -878,5 +886,32 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "Renamed", "Movie.mkv.302.strm")); err != nil {
 		t.Fatal(err)
+	}
+
+	second := filepath.Join(f.embyDir, "已刮削", "100", "40", "Movie.strm")
+	if _, err := os.Stat(second); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "30"
+	if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", nil, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "40"); err != nil {
+		t.Fatal("legacy save dropped second root", err)
+	}
+	if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", []string{"40"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "30"); !errors.Is(err, drive.ErrSourceChanged) {
+		t.Fatal("unbound root remained playable", err)
+	}
+	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "40"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", []string{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "40"); !errors.Is(err, drive.ErrSourceChanged) {
+		t.Fatal("empty selection retained a root", err)
 	}
 }

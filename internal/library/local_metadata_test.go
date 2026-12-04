@@ -44,7 +44,7 @@ func TestApplyLocalMetadataModeQueuesAfterPublishedCheckpoint(t *testing.T) {
 			continue
 		}
 		input, err := tasks.DecodePayload[scrapePkg.Payload](job.Payload)
-		if err != nil || job.Status != task.StatusQueued || input.Source != local ||
+		if err != nil || job.Status != task.StatusQueued || !input.Source.Equal(local) ||
 			input.Rebuild || input.MovieID != film.ID || input.ScanTaskID != 7 || input.Code != film.Code {
 			t.Fatalf("job=%+v payload=%+v err=%v", job, input, err)
 		}

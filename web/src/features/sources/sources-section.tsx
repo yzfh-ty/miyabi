@@ -349,8 +349,14 @@ function PanSourceCard({
                 {provider === '115' && (
                   <>
                     <dt className="text-muted-foreground">已刮削目录</dt>
-                    <dd className="truncate" title={status.data?.prescraped_directory?.path}>
-                      {status.data?.prescraped_directory?.path ?? '未绑定'}
+                    <dd className="min-w-0">
+                      {status.data?.prescraped_directories?.length
+                        ? status.data.prescraped_directories.map(dir => (
+                            <div key={dir.id} className="truncate" title={dir.path}>
+                              {dir.path}
+                            </div>
+                          ))
+                        : '未绑定'}
                     </dd>
                     <dt className="text-muted-foreground">临时目录</dt>
                     <dd className="truncate" title={status.data?.download_directory?.path}>
@@ -370,7 +376,7 @@ function PanSourceCard({
                 provider={provider}
                 directory={status.data?.directory}
                 downloadDirectory={status.data?.download_directory}
-                prescrapedDirectory={status.data?.prescraped_directory}
+                prescrapedDirectories={status.data?.prescraped_directories}
               >
                 <Button variant="ghost" size="icon" aria-label="修改目录">
                   <FolderOpenIcon />

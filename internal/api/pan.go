@@ -19,7 +19,7 @@ type DriveManager interface {
 	GuangyaLoginStatus(context.Context, string) (drive.LoginStatus, error)
 	DisconnectAccount(context.Context, string) error
 	FilesFor(context.Context, string, string, int) (pan.FilePage, error)
-	SelectDirectoryForAccount(context.Context, string, string, ...string) (domain.LibraryDirectory, error)
+	BindDirectories(context.Context, string, string, string, []string, *string) (domain.LibraryDirectory, error)
 	ClearDirectoryForAccount(context.Context, string) error
 }
 
@@ -37,9 +37,10 @@ type panFilesQuery struct {
 }
 
 type panDirectoryInput struct {
-	ID           string  `json:"id" binding:"required,number"`
-	PrescrapedID *string `json:"prescraped_id,omitempty"`
-	DownloadID   string  `json:"download_id,omitempty" binding:"omitempty,number"`
+	ID            string   `json:"id" binding:"required,number"`
+	PrescrapedIDs []string `json:"prescraped_ids,omitempty" binding:"omitempty,dive,required,number"`
+	PrescrapedID  *string  `json:"prescraped_id,omitempty"`
+	DownloadID    string   `json:"download_id,omitempty" binding:"omitempty,number"`
 }
 
 func panAccountsHandler(pan DriveManager) gin.HandlerFunc {
@@ -93,11 +94,7 @@ func panAccountSelectDirectoryHandler(pan DriveManager) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		dirs := []string{input.DownloadID}
-		if input.PrescrapedID != nil {
-			dirs = append(dirs, *input.PrescrapedID)
-		}
-		directory, err := pan.SelectDirectoryForAccount(c.Request.Context(), uri.AccountID, input.ID, dirs...)
+		directory, err := pan.BindDirectories(c.Request.Context(), uri.AccountID, input.ID, input.DownloadID, input.PrescrapedIDs, input.PrescrapedID)
 		respond(c, directory, err)
 	}
 }

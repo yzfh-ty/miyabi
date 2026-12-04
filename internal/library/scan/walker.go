@@ -91,7 +91,7 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	source := sess.Source()
 	payload.Source = source
 	run.session = sess
-	if extra := source.PrescrapedDirectory; extra != nil && source.Directory.ID == extra.ID {
+	if _, found := source.PrescrapedRoot(source.Directory.ID); found {
 		return run.importPrescraped(ctx)
 	}
 	if payload.Scan.Stage == "reconciling" {

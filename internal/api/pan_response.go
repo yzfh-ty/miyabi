@@ -26,25 +26,29 @@ type panSpaceAmountResponse struct {
 }
 
 type panAccountStatusResponse struct {
-	AccountID           string                   `json:"account_id,omitempty"`
-	Provider            string                   `json:"provider,omitempty"`
-	Connected           bool                     `json:"connected"`
-	RateLimited         bool                     `json:"rate_limited,omitempty"`
-	Account             *panAccountResponse      `json:"account,omitempty"`
-	Directory           *domain.LibraryDirectory `json:"directory,omitempty"`
-	DownloadDirectory   *domain.LibraryDirectory `json:"download_directory,omitempty"`
-	PrescrapedDirectory *domain.LibraryDirectory `json:"prescraped_directory,omitempty"`
+	AccountID             string                    `json:"account_id,omitempty"`
+	Provider              string                    `json:"provider,omitempty"`
+	Connected             bool                      `json:"connected"`
+	RateLimited           bool                      `json:"rate_limited,omitempty"`
+	Account               *panAccountResponse       `json:"account,omitempty"`
+	Directory             *domain.LibraryDirectory  `json:"directory,omitempty"`
+	DownloadDirectory     *domain.LibraryDirectory  `json:"download_directory,omitempty"`
+	PrescrapedDirectory   *domain.LibraryDirectory  `json:"prescraped_directory,omitempty"`
+	PrescrapedDirectories []domain.LibraryDirectory `json:"prescraped_directories,omitempty"`
 }
 
 func accountResponse(status drive.AccountStatus) panAccountStatusResponse {
 	response := panAccountStatusResponse{
-		AccountID:           status.AccountID,
-		Provider:            status.Provider,
-		Connected:           status.Connected,
-		RateLimited:         status.RateLimited,
-		Directory:           status.Directory,
-		DownloadDirectory:   status.DownloadDirectory,
-		PrescrapedDirectory: status.PrescrapedDirectory,
+		AccountID:             status.AccountID,
+		Provider:              status.Provider,
+		Connected:             status.Connected,
+		RateLimited:           status.RateLimited,
+		Directory:             status.Directory,
+		DownloadDirectory:     status.DownloadDirectory,
+		PrescrapedDirectories: status.PrescrapedDirectories,
+	}
+	if len(status.PrescrapedDirectories) > 0 {
+		response.PrescrapedDirectory = &status.PrescrapedDirectories[0]
 	}
 	if account := status.Account; account != nil {
 		response.Account = &panAccountResponse{

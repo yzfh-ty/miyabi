@@ -109,7 +109,7 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if page.Source == nil || *page.Source != payload.Source || page.Total != 2 || page.HasMore || len(page.Movies) != 2 {
+	if page.Source == nil || !page.Source.Equal(payload.Source) || page.Total != 2 || page.HasMore || len(page.Movies) != 2 {
 		t.Fatalf("library statistics escaped the mounted source: %#v", page)
 	}
 	// One movie query counts the scoped movies and one lists the page; one file

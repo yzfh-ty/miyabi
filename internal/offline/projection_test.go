@@ -214,7 +214,7 @@ func TestOfflineActivityKeepsLatestTasksInCurrentSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if activity.Source == nil || *activity.Source != source || len(activity.Tasks) != 1 {
+	if activity.Source == nil || !activity.Source.Equal(source) || len(activity.Tasks) != 1 {
 		t.Fatalf("activity scope: %+v", activity)
 	}
 	current := activity.Tasks[0]

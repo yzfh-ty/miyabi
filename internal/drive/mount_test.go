@@ -2,7 +2,9 @@ package drive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"github.com/ppxb/miyabi/internal/database"
 	"testing"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -12,11 +14,11 @@ import (
 func TestSelectAndClearDirectoryPerAccount(t *testing.T) {
 	d, _ := mountedTestDrive(t)
 	source, ok, err := d.Mount(t.Context(), testSource.AccountID)
-	if err != nil || !ok || source != testSource {
+	if err != nil || !ok || !source.Equal(testSource) {
 		t.Fatalf("mount = %+v ok=%t err=%v", source, ok, err)
 	}
 	mounts, err := d.Mounts(t.Context())
-	if err != nil || len(mounts) != 1 || mounts[0] != testSource {
+	if err != nil || len(mounts) != 1 || !mounts[0].Equal(testSource) {
 		t.Fatalf("mounts = %+v err=%v", mounts, err)
 	}
 	if err := d.ClearDirectoryForAccount(t.Context(), testSource.AccountID); err != nil {
@@ -61,5 +63,32 @@ func TestSelectDirectoryForAccountIndependent(t *testing.T) {
 	}
 	if source, ok, err := d.Mount(t.Context(), "B"); err != nil || !ok || source.Directory.ID != "20" {
 		t.Fatalf("account B mount = %+v ok=%t err=%v", source, ok, err)
+	}
+}
+
+func TestLegacyPrescrapedSettingsAndTask(t *testing.T) {
+	d, _ := mountedTestDrive(t)
+	ctx := t.Context()
+	const raw = `{"id":"20","name":"stage","prescraped":{"id":"30","name":"import"}}`
+	if err := database.SaveSetting(ctx, d.database, "pan.download_directory."+testSource.AccountID, json.RawMessage(raw)); err != nil {
+		t.Fatal(err)
+	}
+	source, ok, err := d.Mount(ctx, testSource.AccountID)
+	if err != nil || !ok || len(source.PrescrapedDirectories) != 1 || source.PrescrapedDirectories[0].ID != "30" {
+		t.Fatal("legacy binding not restored", err)
+	}
+	var job domain.ScanPayload
+	if err := json.Unmarshal([]byte(`{"source":{"account_id":"100","directory":{"id":"30"},"prescraped_directory":{"id":"30"}}}`), &job); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := job.Source.PrescrapedRoot("30"); !ok {
+		t.Fatal("legacy task lost import mode")
+	}
+	if _, err := d.OpenSource(ctx, job.Source); err != nil {
+		t.Fatal(err)
+	}
+	job.Source.PrescrapedDirectories = nil
+	if _, err := d.OpenSource(ctx, job.Source); !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("stale primary task accepted after role change", err)
 	}
 }

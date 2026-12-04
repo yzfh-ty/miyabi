@@ -42,7 +42,7 @@ export type PanAccountStatus = {
   account?: PanAccount
   directory?: PanDirectory
   download_directory?: PanDirectory
-  prescraped_directory?: PanDirectory
+  prescraped_directories?: PanDirectory[]
 }
 
 type PanFilePage = {
@@ -160,7 +160,7 @@ export function usePanAccountFiles(accountID: string, directoryID: string, page:
 export function useSelectPanAccountDirectory(accountID: string) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: string | { id: string; download_id: string; prescraped_id?: string }) =>
+    mutationFn: (input: string | { id: string; download_id: string; prescraped_ids?: string[] }) =>
       apiPut<PanDirectory>(
         `/api/pan/accounts/${encodeURIComponent(accountID)}/directory`,
         typeof input === 'string' ? { id: input } : input
