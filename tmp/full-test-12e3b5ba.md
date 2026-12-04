@@ -44,3 +44,23 @@ Go 跳过项包括第三方实时源用例、需要额外人像样本的海报�
 - 格式检查涉及 `src/api/emby-proxy.ts`、`src/api/pan.ts`、`src/features/discover/category-filters.tsx`、`src/features/movie-detail/magnets.tsx`、`src/features/settings/cookie-login-dialog.tsx`、`src/features/settings/emby-proxy-section.tsx`、`src/features/settings/pan-directory-dialog.tsx`、`src/features/settings/qr-login-dialog.tsx`、`src/features/sources/sources-section.tsx`、`tests/browse-history.test.ts`、`tests/client.test.ts`。按项目的格式化约定记录结果。
 - 本轮容器实测使用 Emby HTTP 模拟服务。真实 Emby、115、光鸭和其他第三方源的端到端联调需指定测试服务、测试账号注入方式、专用目录和允许的操作。
 - 本机缺少原始 `Dockerfile` 的 `node:24-bookworm-slim` 与 `golang:1.27-bookworm` 镜像，且 Docker 构建阶段包含依赖安装。原始 Dockerfile 的完整发布构建未执行。本轮已用现有依赖完成双架构编译，并构建与启动独立的 amd64 `scratch` 镜像。复现原始构建的命令为 `docker build -t miyabi-cookie:dockerfile-test .`。
+
+## 真实 Emby、115 和刮削联调（2026-12-04）
+
+测试代码为上一轮报告记录的同一运行镜像，工作区基线为 `89b2922a`。使用独立的 Miyabi 测试容器 `miyabi-live-app-8OaRfHSa` 和真实 Emby 测试容器 `miyabi-live-emby-8OaRfHSa`，Emby 版本为 `4.10.2.0`。两个容器共用测试目录 `/media`，配置和数据库分别存放。115 由用户在测试 Miyabi 中扫码登录并绑定成品、暂存目录。光鸭不在本轮范围内。
+
+| 检查 | 结果 |
+| --- | --- |
+| Emby 初始化 | 完成独立管理员、测试电影库和集成 API Key 的设置。Miyabi 用 Emby 容器地址成功完成连通性测试并启用代理。 |
+| 115 登录、目录与扫描 | 测试账号在线，成品与暂存目录均绑定且可读取。成品目录首层 6 项，暂存目录 0 项；Miyabi 递归建立 8 条影片索引，最近一次扫描任务完成。 |
+| 真实刮削与重试 | 初次 2/8 成功。对 6 条失败项批量重试后累计 4/8 成功。最新 4 条失败均报告 JavDB 查询失败，其中 2 条同时报告 FANZA 失败。运行日志记录了 JavDB 超时。测试实例未登录 JavDB。 |
+| 导出 | 共 8 份 STRM、4 份有效 NFO、8 张 JPEG 和 3 份带有效时间轴的 SRT。4 部刮削失败的影片均保留 STRM 并进入 Emby 媒体库。 |
+| Emby NFO 与字幕 | 镜像附带的 NFO 读取器加载后，手动刷新 4 部影片均导入演员和类型，3 部的标题与 NFO 一致，1 部仍显示文件名。Emby 识别 3 条外挂字幕，抽测字幕下载返回 200 并包含有效时间轴。 |
+| Emby 原画直连 | 抽测 2 部刮削成功影片，PlaybackInfo 支持 DirectPlay，禁用转码。经代理请求实际返回 302，115 CDN 的 Range 请求返回 206 并读取到媒体字节。另抽测 2 部刮削失败影片，均返回 302 和 CDN 206。 |
+| Miyabi 原画直连与历史 | 导出 STRM 直连请求返回 302。内置播放器以同一 User-Agent 建立会话和分段读取时返回 206、读到 1,024 字节，播放进度写入历史。测试工具改用不同 User-Agent 的一次请求被 CDN 返回 403。 |
+| 刷新和持久化 | Emby 收录全部 8 条 STRM，日志记录媒体更新请求，Miyabi 通知队列为空。测试 Emby 与 Miyabi 分别重启后，115 会话、目录绑定、影片索引和代理配置恢复。测试 SQLite `PRAGMA quick_check` 通过。 |
+| 真实离线任务 | 列表查询通过，当前无历史任务、暂存目录为空。新增下载、整理移动、自动清理、取消和候选切换未实测，需另选可写且可处置的测试数据。 |
+
+Emby 初次启动时，测试镜像的 `/config/config` 目录缺失，补齐后还需将其交给容器运行用户。`/config/plugins` 也需要该用户可写，修正后重启加载 19 个随镜像提供的插件，包括 NFO 读取器。这些修复仅调整测试实例的数据目录。JavDB 和 FANZA 的外部错误目前没有证据指向可修复的 Miyabi 代码缺陷。Emby 中单条标题回退仍有待定位。
+
+容器保留供继续联调，端口仅绑定 Docker 宿主机回环。记录时 Miyabi、Emby、代理端口分别为 `32777`、`32776`、`32778`。容器重启后可用 `docker port` 查询重新分配的端口。
