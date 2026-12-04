@@ -8,7 +8,7 @@ import (
 	"net/url"
 )
 
-func (c *CookieClient) encryptedRequest(ctx context.Context, cookie, endpoint, ua string, payload map[string]string, target any) error {
+func (c *Client) encryptedRequest(ctx context.Context, cookie, endpoint, ua string, payload map[string]string, target any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -16,7 +16,7 @@ func (c *CookieClient) encryptedRequest(ctx context.Context, cookie, endpoint, u
 	var out struct {
 		Data string `json:"data"`
 	}
-	if err = c.client.cookieRequest(ctx, cookie, endpoint, url.Values{"data": {encodeCookiePayload(body)}}, ua, &out); err != nil {
+	if err = c.cookieRequest(ctx, cookie, endpoint, url.Values{"data": {encodeCookiePayload(body)}}, ua, &out); err != nil {
 		return err
 	}
 	plain, err := decodeCookiePayload(out.Data)
@@ -37,7 +37,7 @@ func videoPayload(cookie, pc string) map[string]string {
 	return payload
 }
 
-func (c *CookieClient) DownloadURL(ctx context.Context, cookie, pc, ua string) (string, error) {
+func (c *Client) DownloadURL(ctx context.Context, cookie, pc, ua string) (string, error) {
 	var out struct {
 		URL string `json:"url"`
 	}
@@ -52,15 +52,15 @@ func (c *CookieClient) DownloadURL(ctx context.Context, cookie, pc, ua string) (
 	return out.URL, nil
 }
 
-func (c *CookieClient) ReadMetadata(ctx context.Context, cookie, pc string, limit int64) ([]byte, error) {
+func (c *Client) ReadMetadata(ctx context.Context, cookie, pc string, limit int64) ([]byte, error) {
 	address, err := c.DownloadURL(ctx, cookie, pc, MediaUserAgent)
 	if err != nil {
 		return nil, err
 	}
-	return c.client.readSignedMetadata(ctx, address, limit)
+	return c.readSignedMetadata(ctx, address, limit)
 }
 
-func (c *CookieClient) PlayURL(ctx context.Context, cookie, pc, ua string) ([]PlaySource, error) {
+func (c *Client) PlayURL(ctx context.Context, cookie, pc, ua string) ([]PlaySource, error) {
 	var out struct {
 		Sources []PlaySource `json:"video_url"`
 	}

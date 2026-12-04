@@ -39,7 +39,7 @@ func TestCookieBrowseAndReplaceCredentials(t *testing.T) {
 	}}
 	d := newTestDrive(t, stub)
 	fixture := &cookieFixture{stubClient: stub}
-	d.cookieClient = fixture
+	d.providers[Provider115] = fixture
 	id, err := d.LoginCookie(ctx, "session=valid", "")
 	if err != nil || id != "42" {
 		t.Fatal("cookie login failed", err)
@@ -63,15 +63,17 @@ func TestCookieBrowseAndReplaceCredentials(t *testing.T) {
 	if _, err = d.database.PanAccount.Update().SetCookie("").Save(ctx); err != nil {
 		t.Fatal(err)
 	}
-	tokens := testTokens("legacy")
-	if err = d.saveAccountTokens(ctx, id, tokens); err != nil {
+	if err = d.database.PanAccount.Update().SetAccessToken("legacy-access").SetRefreshToken("legacy-refresh").Exec(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = d.FilesFor(ctx, id, "0", 1); !errors.Is(err, pan.ErrUnauthorized) {
+		t.Fatalf("legacy credential accepted: %v", err)
 	}
 	if _, err = d.LoginCookie(ctx, "session=valid", id); err != nil {
 		t.Fatal(err)
 	}
-	if got := testToken(t, d, id); got.AccessToken != tokens.AccessToken || got.RefreshToken != tokens.RefreshToken {
-		t.Fatal("legacy credentials changed")
+	if old, err := d.database.PanAccount.Query().Only(ctx); err != nil || old.AccessToken != "" || old.RefreshToken != "" {
+		t.Fatal("legacy credentials were retained", err)
 	}
 	status, err := d.AccountStatusFor(ctx, id)
 	if err != nil || !status.Connected || status.Directory == nil || status.Directory.ID != "20" || status.DownloadDirectory == nil || status.DownloadDirectory.ID != "10" {
@@ -81,29 +83,16 @@ func TestCookieBrowseAndReplaceCredentials(t *testing.T) {
 	if err != nil || len(accounts) != 1 || !accounts[0].Connected {
 		t.Fatal("cookie account missing", err)
 	}
-	// An explicit QR login selects bearer browsing again.
-	if err = d.saveAccountTokens(ctx, id, testTokens("qr"), Provider115); err != nil {
-		t.Fatal(err)
-	}
-	record, err := d.accountRecord(ctx, id)
-	if err != nil || record.Cookie != "" || record.Directory.ID != "20" {
-		t.Fatal("QR login did not restore bearer browsing", err)
-	}
+
 }
 
 func TestCookieOnlyMountedOperations(t *testing.T) {
 	ctx := t.Context()
 	d, client, src := organizeDriveFixture(t)
-	d.cookieClient = client
-	// Remove bearer credentials from the fixture and leave the same mounted account.
-	if err := d.saveAccountTokens(ctx, src.AccountID, pan.Tokens{}); err != nil {
-		t.Fatal(err)
-	}
 	const cookie = "fixture=mounted"
 	if _, err := d.LoginCookie(ctx, cookie, src.AccountID); err != nil {
 		t.Fatal(err)
 	}
-	d.providers[Provider115] = &stubClient{}
 	check := func(v string) {
 		t.Helper()
 		if v != cookie {

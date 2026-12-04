@@ -37,16 +37,30 @@ func recordOf(row *ent.PanAccount) accountRecord {
 	if provider == Provider115 {
 		mountProvider = ""
 	}
-	return accountRecord{
+	record := accountRecord{
 		Provider: provider,
 		Cookie:   row.Cookie,
-		Tokens:   pan.Tokens{AccessToken: row.AccessToken, RefreshToken: row.RefreshToken, ExpiresAt: row.ExpiresAt},
 		Directory: mountRecord{
 			AccountID:        row.AccountID,
 			Provider:         mountProvider,
 			LibraryDirectory: domain.LibraryDirectory{ID: row.DirectoryID, Name: row.DirectoryName, Path: row.DirectoryPath},
 		},
 	}
+	if provider == ProviderGuangya {
+		record.Tokens = pan.Tokens{AccessToken: row.AccessToken, RefreshToken: row.RefreshToken, ExpiresAt: row.ExpiresAt}
+	}
+	return record
+}
+
+func (r accountRecord) authorized() bool {
+	return r.Provider == Provider115 && r.Cookie != "" || r.Provider == ProviderGuangya && r.Tokens.AccessToken != ""
+}
+
+func clearLegacy115Tokens(ctx context.Context, db *ent.Client) error {
+	return db.PanAccount.Update().Where(
+		panaccount.ProviderIn(Provider115, ""),
+		panaccount.Or(panaccount.AccessTokenNEQ(""), panaccount.RefreshTokenNEQ(""), panaccount.ExpiresAtNotNil()),
+	).SetAccessToken("").SetRefreshToken("").ClearExpiresAt().Exec(ctx)
 }
 
 // accountRecord reads one account. A missing account is an empty record.
@@ -70,33 +84,17 @@ func (d *Drive) listAccounts(ctx context.Context) ([]*ent.PanAccount, error) {
 	return d.database.PanAccount.Query().Order(ent.Asc(panaccount.FieldAccountID)).All(ctx)
 }
 
-// saveAccountTokens stores the tokens of a newly authorized account, creating
-// its row when needed. Only login may create accounts.
-func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens pan.Tokens, providers ...string) error {
-	if accountID == "" {
-		return nil
-	}
-	provider := Provider115
-	if len(providers) > 0 && providers[0] != "" {
-		provider = providers[0]
-	}
-	return d.database.PanAccount.Create().
-		SetAccountID(accountID).
-		SetProvider(provider).
-		SetAccessToken(tokens.AccessToken).
-		SetRefreshToken(tokens.RefreshToken).
-		SetExpiresAt(tokens.ExpiresAt).
+// saveGuangyaTokens creates or updates the bearer credentials for a Guangya account.
+func (d *Drive) saveGuangyaTokens(ctx context.Context, accountID string, tokens pan.Tokens) error {
+	return d.database.PanAccount.Create().SetAccountID(accountID).SetProvider(ProviderGuangya).
+		SetAccessToken(tokens.AccessToken).SetRefreshToken(tokens.RefreshToken).SetExpiresAt(tokens.ExpiresAt).
 		OnConflictColumns(panaccount.FieldAccountID).
 		Update(func(u *ent.PanAccountUpsert) {
-			if provider == Provider115 {
-				u.SetCookie("")
-			}
 			u.UpdateAccessToken()
 			u.UpdateRefreshToken()
 			u.UpdateExpiresAt()
 			u.UpdateUpdatedAt()
-		}).
-		Exec(ctx)
+		}).Exec(ctx)
 }
 
 // updateAccountTokens stores refreshed tokens of an existing account. It never
@@ -104,7 +102,7 @@ func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens 
 // disconnected reports ErrUnauthorized instead of resurrecting it.
 func (d *Drive) updateAccountTokens(ctx context.Context, accountID, expectedRefresh string, tokens pan.Tokens) error {
 	updated, err := d.database.PanAccount.Update().
-		Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(expectedRefresh), panaccount.CookieEQ("")).
+		Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(expectedRefresh), panaccount.ProviderEQ(ProviderGuangya)).
 		SetAccessToken(tokens.AccessToken).
 		SetRefreshToken(tokens.RefreshToken).
 		SetExpiresAt(tokens.ExpiresAt).
@@ -273,7 +271,7 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 	for _, row := range rows {
 		id := row.AccountID
 		record := recordOf(row)
-		if record.Cookie == "" && tokensNeedRefresh(record.Tokens) {
+		if record.Provider == ProviderGuangya && tokensNeedRefresh(record.Tokens) {
 			if err := d.refreshAccountTokens(ctx, id); err != nil {
 				slog.Warn("refresh pan account tokens", "account", id, "provider", record.Provider, "error", err)
 				result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
@@ -283,13 +281,17 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 				return nil, err
 			}
 		}
+		if !record.authorized() {
+			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider})
+			continue
+		}
 		client, err := d.clientFor(record)
 		if err != nil {
 			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
 			continue
 		}
 		credential := record.Tokens.AccessToken
-		if record.Cookie != "" {
+		if record.Provider == Provider115 {
 			credential = record.Cookie
 		}
 		account, err := client.Account(ctx, credential)
@@ -354,7 +356,7 @@ func (d *Drive) refreshExpiringAccounts(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		if row.Cookie == "" && tokensNeedRefresh(recordOf(row).Tokens) {
+		if row.Provider == ProviderGuangya && tokensNeedRefresh(recordOf(row).Tokens) {
 			if err := d.refreshAccountTokens(ctx, row.AccountID); err != nil {
 				slog.Warn("refresh 115 account tokens", "account", row.AccountID, "error", err)
 			}

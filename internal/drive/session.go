@@ -45,7 +45,7 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if err != nil {
 		return nil, err
 	}
-	if record.Tokens.AccessToken == "" && record.Cookie == "" {
+	if !record.authorized() {
 		return nil, pan.ErrUnauthorized
 	}
 	if record.Directory.ID != expected.Directory.ID {
@@ -67,8 +67,8 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 		expected.Provider = record.Provider
 	}
 	return &accountSession{
-		drive:       d,
-		usesCookie:  record.Cookie != "",
+		drive: d,
+
 		client:      client,
 		provider:    record.Provider,
 		accountID:   expected.AccountID,

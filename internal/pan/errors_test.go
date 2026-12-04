@@ -17,7 +17,7 @@ func TestAPIErrorExposesPublicMessageWithoutLosingDiagnostics(t *testing.T) {
 	if !strings.Contains(err.Error(), "get 115 playback URL: 115 error 409:") {
 		t.Fatalf("diagnostic context was lost: %v", err)
 	}
-	unauthorized := fmt.Errorf("read account: %w", &apiError{Code: 40140115, Message: "授权已过期"})
+	unauthorized := fmt.Errorf("read account: %w", &apiError{Code: 99, Message: "授权已过期"})
 	if !errors.Is(unauthorized, ErrUnauthorized) || !errors.As(unauthorized, &public) || public.PublicMessage() != "授权已过期" {
 		t.Fatal("public messages changed authorization error handling")
 	}

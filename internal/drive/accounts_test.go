@@ -15,14 +15,10 @@ import (
 func TestAccountRegistryAndMount(t *testing.T) {
 	ctx := t.Context()
 	d := newTestDrive(t, &stubClient{})
-	tokens := testTokens("account")
-	if err := d.saveAccountTokens(ctx, "A", tokens); err != nil {
-		t.Fatal(err)
+	saveTestCookie(t, d, "A", "fixture=account")
+	if record, err := d.accountRecord(ctx, "A"); err != nil || record.Cookie != "fixture=account" {
+		t.Fatal("missing stored cookie", err)
 	}
-	if got := testToken(t, d, "A"); got.AccessToken != tokens.AccessToken {
-		t.Fatalf("cached token = %+v", got)
-	}
-
 	mount := mountRecord{
 		AccountID:        "A",
 		LibraryDirectory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"},
@@ -37,7 +33,7 @@ func TestAccountRegistryAndMount(t *testing.T) {
 	if err := d.removeAccount(ctx, "A"); err != nil {
 		t.Fatal(err)
 	}
-	if testToken(t, d, "A").AccessToken != "" {
+	if record, err := d.accountRecord(ctx, "A"); err != nil || record.Cookie != "" {
 		t.Fatal("account token was not cleared")
 	}
 	if _, ok, err := d.Mount(ctx, "A"); err != nil {
@@ -51,9 +47,7 @@ func TestOpenSourceForRegisteredAccount(t *testing.T) {
 	ctx := t.Context()
 	client := &stubClient{}
 	d := newTestDrive(t, client)
-	if err := d.saveAccountTokens(ctx, "A", testTokens("account")); err != nil {
-		t.Fatal(err)
-	}
+	saveTestCookie(t, d, "A", "fixture=account")
 	mount := mountRecord{
 		AccountID:        "A",
 		LibraryDirectory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"},
@@ -82,7 +76,8 @@ func TestRefreshAccountTokens(t *testing.T) {
 		},
 	}
 	d := newTestDrive(t, client)
-	if err := d.saveAccountTokens(ctx, "A", pan.Tokens{
+	d.providers[ProviderGuangya] = client
+	if err := d.saveGuangyaTokens(ctx, "A", pan.Tokens{
 		AccessToken:  "old-access",
 		RefreshToken: "old-refresh",
 		ExpiresAt:    time.Now(),
@@ -105,7 +100,8 @@ func TestAccountsRefreshesExpiredTokens(t *testing.T) {
 		account:      func(context.Context, string) (pan.Account, error) { return pan.Account{ID: "A", Name: "acc"}, nil },
 	}
 	d := newTestDrive(t, client)
-	if err := d.saveAccountTokens(ctx, "A", pan.Tokens{
+	d.providers[ProviderGuangya] = client
+	if err := d.saveGuangyaTokens(ctx, "A", pan.Tokens{
 		AccessToken:  "old-access",
 		RefreshToken: "old-refresh",
 		ExpiresAt:    time.Now().Add(-time.Minute),
@@ -135,7 +131,8 @@ func TestRefreshExpiringAccountsSkipsFreshTokens(t *testing.T) {
 		},
 	}
 	d := newTestDrive(t, client)
-	if err := d.saveAccountTokens(ctx, "A", testTokens("fresh")); err != nil {
+	d.providers[ProviderGuangya] = client
+	if err := d.saveGuangyaTokens(ctx, "A", testTokens("fresh")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -158,7 +155,7 @@ func TestSaveAccountTokensConcurrentPersistsAll(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			id := fmt.Sprintf("acct-%d", i)
-			if err := d.saveAccountTokens(ctx, id, testTokens(id)); err != nil {
+			if err := d.saveGuangyaTokens(ctx, id, testTokens(id)); err != nil {
 				errs <- err
 			}
 		}(i)
@@ -209,7 +206,8 @@ func TestRemovedAccountStaysRemoved(t *testing.T) {
 		},
 	}
 	d = newTestDrive(t, client)
-	if err := d.saveAccountTokens(ctx, "A", pan.Tokens{AccessToken: "old-access", RefreshToken: "old-refresh", ExpiresAt: time.Now()}); err != nil {
+	d.providers[ProviderGuangya] = client
+	if err := d.saveGuangyaTokens(ctx, "A", pan.Tokens{AccessToken: "old-access", RefreshToken: "old-refresh", ExpiresAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 

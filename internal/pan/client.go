@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	passportURL = "https://passportapi.115.com"
-	qrcodeURL   = "https://qrcodeapi.115.com"
-	apiURL      = "https://proapi.115.com"
+	qrcodeURL = "https://qrcodeapi.115.com"
+	apiURL    = "https://proapi.115.com"
 )
 
 type Client struct {
@@ -42,7 +41,7 @@ const (
 func New() *Client {
 	// The transport starts the I/O timeout after shared throttling; a Client
 	// timeout here would also count Retry-After waits against the I/O budget.
-	httpClient := netx.NewRestyClient(nil, netx.RestyOptions{}).SetPreRequestHook(preserveEmptyUserAgent)
+	httpClient := netx.NewRestyClient(nil, netx.RestyOptions{})
 	httpClient.SetTransport(netx.NewThrottleTransport(netx.ThrottleOptions{
 		Base:         httpClient.GetClient().Transport,
 		Limiter:      rate.NewLimiter(rate.Every(requestGap), 1),
@@ -106,53 +105,4 @@ func authRequest[T any](client *Client, request *resty.Request, method, endpoint
 		return result.Data, &apiError{Code: result.Code, Message: result.Message}
 	}
 	return result.Data, nil
-}
-
-type apiResponse struct {
-	State   bool   `json:"state"`
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-func (response apiResponse) err() error {
-	if !response.State || response.Code != 0 {
-		return &apiError{Code: response.Code, Message: response.Message}
-	}
-	return nil
-}
-
-type apiPayload interface {
-	err() error
-}
-
-func apiRequest[T apiPayload](client *Client, request *resty.Request, method, endpoint, action string) (T, error) {
-	var result T
-	response, err := client.request(request, method, endpoint)
-	if err != nil {
-		return result, err
-	}
-	if err := json.Unmarshal(response.Body(), &result); err != nil {
-		// On rejection 115 can return data:[] even when success uses an object.
-		var envelope struct {
-			State   *bool  `json:"state"`
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		}
-		if json.Unmarshal(response.Body(), &envelope) == nil && (envelope.Code != 0 || (envelope.State != nil && !*envelope.State)) {
-			return result, &apiError{Code: envelope.Code, Message: envelope.Message}
-		}
-		return result, fmt.Errorf("decode 115 %s: %w", action, err)
-	}
-	return result, result.err()
-}
-
-// Resty fills empty UA headers; this private marker preserves an explicit empty UA.
-const emptyUserAgentSentinel = "__EMPTY__"
-
-// Clear the marker after Resty builds the request, before handing it to the transport.
-func preserveEmptyUserAgent(_ *resty.Client, req *http.Request) error {
-	if req.Header.Get("User-Agent") == emptyUserAgentSentinel {
-		req.Header.Set("User-Agent", "")
-	}
-	return nil
 }

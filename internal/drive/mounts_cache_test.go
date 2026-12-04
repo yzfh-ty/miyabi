@@ -12,9 +12,7 @@ import (
 func TestMountsCacheFollowsMountVersion(t *testing.T) {
 	ctx := t.Context()
 	d := newTestDrive(t, &stubClient{})
-	if err := d.saveAccountTokens(ctx, "A", testTokens("account")); err != nil {
-		t.Fatal(err)
-	}
+	saveTestCookie(t, d, "A", "fixture=mounted")
 	mount := mountRecord{
 		AccountID:        "A",
 		LibraryDirectory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"},

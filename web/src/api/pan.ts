@@ -51,23 +51,14 @@ type PanFilePage = {
   has_more: boolean
 }
 
-export type LoginProvider = 'pan' | 'guangya' | 'cookie'
-
-export type PanLoginSession = {
-  id: string
-  qr_code: string
-}
+export type LoginProvider = 'guangya' | 'cookie'
 
 export type PanLoginState = 'waiting' | 'scanned' | 'authorized' | 'expired' | 'canceled'
 
-export type GuangyaLoginSession = {
+export type LoginSession = {
   id: string
   qr_code_url: string
 }
-
-export type LoginSession =
-  | ({ provider: 'pan' } & PanLoginSession)
-  | ({ provider: 'guangya' | 'cookie' } & GuangyaLoginSession)
 
 type PanLoginStatus = {
   state: PanLoginState
@@ -75,8 +66,7 @@ type PanLoginStatus = {
 }
 
 const loginProviderConfig = {
-  pan: { path: '/api/pan/login', queryKey: panKeys.login, pollInterval: 1500 },
-  cookie: { path: '/api/pan/login', queryKey: panKeys.login, pollInterval: 1500 },
+  cookie: { path: '/api/pan/cookie/login', queryKey: panKeys.login, pollInterval: 1500 },
   guangya: { path: '/api/pan/guangya/login', queryKey: panKeys.guangyaLogin, pollInterval: 2000 }
 } as const
 
@@ -92,15 +82,9 @@ export function useBeginLogin(provider: LoginProvider, accountID?: string) {
   return useMutation({
     mutationFn: async (cookieApp?: string): Promise<LoginSession> => {
       if (provider === 'cookie') {
-        const session = await apiPost<GuangyaLoginSession>('/api/pan/cookie/login', { app: cookieApp, account_id: accountID })
-        return { provider, ...session }
+        return apiPost<LoginSession>(loginProviderConfig.cookie.path, { app: cookieApp, account_id: accountID })
       }
-      if (provider === 'pan') {
-        const session = await apiPost<PanLoginSession>(loginProviderConfig.pan.path)
-        return { provider: 'pan', ...session }
-      }
-      const session = await apiPost<GuangyaLoginSession>(loginProviderConfig.guangya.path)
-      return { provider: 'guangya', ...session }
+      return apiPost<LoginSession>(loginProviderConfig.guangya.path)
     },
     gcTime: 0
   })

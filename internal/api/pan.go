@@ -14,8 +14,7 @@ type DriveManager interface {
 	LoginCookie(context.Context, string, string) (string, error)
 	Accounts(context.Context) ([]drive.AccountStatus, error)
 	AccountStatusFor(context.Context, string) (drive.AccountStatus, error)
-	BeginLogin(context.Context) (drive.LoginSession, error)
-	LoginStatus(context.Context, string) (drive.LoginStatus, error)
+	CookieLoginStatus(context.Context, string) (drive.LoginStatus, error)
 	BeginGuangyaLogin(context.Context) (drive.GuangyaLoginSession, error)
 	GuangyaLoginStatus(context.Context, string) (drive.LoginStatus, error)
 	DisconnectAccount(context.Context, string) error
@@ -118,20 +117,13 @@ func panAccountDisconnectHandler(pan DriveManager) gin.HandlerFunc {
 	}
 }
 
-func panBeginLoginHandler(pan DriveManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		session, err := pan.BeginLogin(c.Request.Context())
-		respond(c, session, err)
-	}
-}
-
-func panLoginStatusHandler(pan DriveManager) gin.HandlerFunc {
+func panCookieLoginStatusHandler(pan DriveManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[panLoginURI](c)
 		if !ok {
 			return
 		}
-		status, err := pan.LoginStatus(c.Request.Context(), uri.ID)
+		status, err := pan.CookieLoginStatus(c.Request.Context(), uri.ID)
 		respond(c, status, err)
 	}
 }

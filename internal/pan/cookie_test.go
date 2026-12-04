@@ -33,33 +33,33 @@ func TestCookieAccountAndFilePage(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	}))
 	body = `{"state":1,"data":{"user_id":"9007199254740993","user_name":"fixture"}}`
-	a, err := client.CookieOperations().Account(t.Context(), cookie)
+	a, err := client.Account(t.Context(), cookie)
 	if err != nil || a.ID != "9007199254740993" || a.Name != "fixture" {
 		t.Fatal("profile decoding failed", err)
 	}
 	body = `{"state":1,"cid":"20","count":"105","path":[{"cid":0,"name":"根目录"},{"cid":"20","name":"媒体"}],"data":[{"fid":"30","pid":"20","fc":"0","fn":"子目录"},{"fid":"40","pid":"20","fc":"1","fn":"电影","fs":"42","pc":"pick","sha1":"sha","fta":1,"upt":"1234"}]}`
-	page, err := client.CookieOperations().List(t.Context(), cookie, "20", 100, 100)
+	page, err := client.List(t.Context(), cookie, "20", 100, 100)
 	if err != nil || !page.HasMore || page.Total != 105 || len(page.Files) != 2 || !page.Files[0].IsDirectory || page.Files[0].ID != "30" || page.Files[1].IsDirectory || !page.Files[1].Complete || page.Files[1].UploadTime != 1234 || page.Files[1].Size != 42 || page.Files[1].PickCode != "pick" || len(page.Path) != 2 {
 		t.Fatal("file page mapping failed", err)
 	}
 	body = `{"state":1,"cid":"20","count":-1,"path":[{"cid":"20"}],"data":[]}`
-	if _, err = client.CookieOperations().List(t.Context(), cookie, "20", 100, 100); err == nil {
+	if _, err = client.List(t.Context(), cookie, "20", 100, 100); err == nil {
 		t.Fatal("accepted negative count")
 	}
 	body = `{"state":true,"cid":"20","count":1,"path":[{"cid":"20"}],"data":[{"fid":"40","pid":"99","fc":"1"}]}`
-	if _, err = client.CookieOperations().List(t.Context(), cookie, "20", 100, 100); err == nil {
+	if _, err = client.List(t.Context(), cookie, "20", 100, 100); err == nil {
 		t.Fatal("accepted entry outside requested directory")
 	}
 	body = `{"state":true,"count":0,"path":[{"cid":0}],"data":[]}`
-	if _, err = client.CookieOperations().List(t.Context(), cookie, "20", 100, 100); err == nil {
+	if _, err = client.List(t.Context(), cookie, "20", 100, 100); err == nil {
 		t.Fatal("accepted wrong directory")
 	}
 	body = `{"state":false,"error":"请先登录,后操作！","data":null}`
-	if _, err = client.CookieOperations().Account(t.Context(), cookie); !errors.Is(err, ErrUnauthorized) {
+	if _, err = client.Account(t.Context(), cookie); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal("expected expired cookie")
 	}
 	body = `{"state":false,"errno":99,"data":[]}`
-	if _, err = client.CookieOperations().List(t.Context(), cookie, "20", 100, 100); !errors.Is(err, ErrUnauthorized) {
+	if _, err = client.List(t.Context(), cookie, "20", 100, 100); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal("expected listing authorization failure")
 	}
 }
@@ -93,7 +93,7 @@ func TestCookieListFallbackAfter405(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(test.body))}, nil
 			}))
-			page, err := client.CookieOperations().List(t.Context(), "fixture=account", "20", test.offset, test.limit)
+			page, err := client.List(t.Context(), "fixture=account", "20", test.offset, test.limit)
 			if test.ok && (err != nil || len(page.Files) != 1 || page.Files[0].ID != "41" || !page.Files[0].Complete || page.HasMore != (test.limit == 1)) || !test.ok && err == nil {
 				t.Fatalf("unexpected result: %+v, %v", page, err)
 			}

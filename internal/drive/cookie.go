@@ -6,16 +6,13 @@ import (
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
 func (d *Drive) clientFor(record accountRecord) (accountClient, error) {
-	if record.Cookie != "" {
-		if record.Provider == Provider115 && d.cookieClient != nil {
-			return d.cookieClient, nil
-		}
-	} else if client, ok := d.providerClient(record.Provider); ok {
+	if client, ok := d.providerClient(record.Provider); ok {
 		return client, nil
 	}
 	return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
@@ -61,7 +58,13 @@ func (d *Drive) loginCookie(ctx context.Context, raw, expectedID string, session
 	if record.Provider != "" && record.Provider != Provider115 {
 		return "", domain.E(domain.KindConflict, "账号已绑定其他网盘", nil)
 	}
-	err = d.database.PanAccount.Create().SetAccountID(account.ID).SetProvider(Provider115).SetCookie(cookie).OnConflictColumns(panaccount.FieldAccountID).UpdateCookie().Exec(ctx)
+	err = d.database.PanAccount.Create().SetAccountID(account.ID).SetProvider(Provider115).SetCookie(cookie).OnConflictColumns(panaccount.FieldAccountID).Update(func(u *ent.PanAccountUpsert) {
+		u.UpdateCookie()
+		u.SetAccessToken("")
+		u.SetRefreshToken("")
+		u.ClearExpiresAt()
+		u.UpdateUpdatedAt()
+	}).Exec(ctx)
 	if err != nil {
 		return "", err
 	}

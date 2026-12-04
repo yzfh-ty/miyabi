@@ -1,12 +1,9 @@
 package pan
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
-	"strconv"
 )
 
 type OfflineTask struct {
@@ -58,88 +55,7 @@ func (wire offlineTaskWire) task() (OfflineTask, error) {
 }
 
 // RemoveOffline removes one offline task while preserving its source files.
-func (client *Client) RemoveOffline(ctx context.Context, accessToken, hash string) error {
-	_, err := apiRequest[apiResponse](
-		client,
-		client.http.R().SetContext(ctx).SetAuthToken(accessToken).SetFormData(map[string]string{
-			"info_hash": hash, "del_source_file": "0",
-		}),
-		http.MethodPost,
-		apiURL+"/open/offline/del_task",
-		"offline removal",
-	)
-	return err
-}
-
 type OfflinePage struct {
 	PageCount int
 	Tasks     []OfflineTask
-}
-
-func (client *Client) AddOffline(ctx context.Context, accessToken, uri, directoryID string) (string, error) {
-	type addOfflineWire struct {
-		apiResponse
-		Data []struct {
-			apiResponse
-			Hash string `json:"info_hash"`
-		} `json:"data"`
-	}
-	result, err := apiRequest[addOfflineWire](
-		client,
-		client.http.R().SetContext(ctx).SetAuthToken(accessToken).SetMultipartFormData(map[string]string{
-			"urls": uri, "wp_path_id": directoryID,
-		}),
-		http.MethodPost,
-		apiURL+"/open/offline/add_task_urls",
-		"offline submission",
-	)
-	if err != nil {
-		return "", err
-	}
-	if len(result.Data) != 1 {
-		return "", fmt.Errorf("115 returned %d results for one offline task", len(result.Data))
-	}
-	item := result.Data[0]
-	if err := item.err(); err != nil {
-		return "", err
-	}
-	if item.Hash == "" {
-		return "", fmt.Errorf("115 offline submission is missing info_hash")
-	}
-	return item.Hash, nil
-}
-
-func (client *Client) OfflineTasks(ctx context.Context, accessToken string, page int) (OfflinePage, error) {
-	type offlineTasksWire struct {
-		apiResponse
-		Data *struct {
-			PageCount int               `json:"page_count"`
-			Tasks     []offlineTaskWire `json:"tasks"`
-		} `json:"data"`
-	}
-	result, err := apiRequest[offlineTasksWire](
-		client,
-		client.http.R().SetContext(ctx).SetAuthToken(accessToken).SetQueryParam("page", strconv.Itoa(page)),
-		http.MethodGet,
-		apiURL+"/open/offline/get_task_list",
-		"offline tasks",
-	)
-	if err != nil {
-		return OfflinePage{}, err
-	}
-	if result.Data == nil {
-		return OfflinePage{}, fmt.Errorf("115 offline task list is missing data")
-	}
-	pageResult := OfflinePage{PageCount: result.Data.PageCount}
-	if result.Data.Tasks != nil {
-		pageResult.Tasks = make([]OfflineTask, len(result.Data.Tasks))
-	}
-	for i, wire := range result.Data.Tasks {
-		task, err := wire.task()
-		if err != nil {
-			return OfflinePage{}, err
-		}
-		pageResult.Tasks[i] = task
-	}
-	return pageResult, nil
 }

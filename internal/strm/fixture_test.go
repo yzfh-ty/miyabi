@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/drive"
@@ -15,12 +14,11 @@ import (
 // Any other call panics through the nil embedded client.
 type panStub struct {
 	drive.Client
-	account      func(context.Context, string) (pan.Account, error)
-	info         func(context.Context, string, string) (pan.FileInfo, error)
-	downloadURL  func(context.Context, string, string, string) (string, error)
-	playURL      func(context.Context, string, string, string) ([]pan.PlaySource, error)
-	openMedia    func(context.Context, string, string, http.Header) (*http.Response, error)
-	refreshToken func(context.Context, string) (pan.Tokens, error)
+	account     func(context.Context, string) (pan.Account, error)
+	info        func(context.Context, string, string) (pan.FileInfo, error)
+	downloadURL func(context.Context, string, string, string) (string, error)
+	playURL     func(context.Context, string, string, string) ([]pan.PlaySource, error)
+	openMedia   func(context.Context, string, string, http.Header) (*http.Response, error)
 }
 
 func (*panStub) Close() {}
@@ -30,25 +28,6 @@ func (client *panStub) Account(ctx context.Context, token string) (pan.Account, 
 		return client.account(ctx, token)
 	}
 	return pan.Account{ID: "100"}, nil
-}
-
-func (*panStub) BeginLogin(context.Context) (*pan.Login, error) {
-	return &pan.Login{QRCode: []byte("fixture")}, nil
-}
-
-func (*panStub) LoginStatus(context.Context, *pan.Login) (pan.LoginState, error) {
-	return pan.LoginAuthorized, nil
-}
-
-func (*panStub) ExchangeToken(context.Context, *pan.Login) (pan.Tokens, error) {
-	return pan.Tokens{AccessToken: "access", RefreshToken: "refresh", ExpiresAt: time.Now().Add(time.Hour)}, nil
-}
-
-func (client *panStub) RefreshToken(ctx context.Context, token string) (pan.Tokens, error) {
-	if client.refreshToken != nil {
-		return client.refreshToken(ctx, token)
-	}
-	return pan.Tokens{AccessToken: "refreshed-access", RefreshToken: "refreshed-refresh", ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 
 func (*panStub) List(_ context.Context, _, directoryID string, _, _ int) (pan.FilePage, error) {
@@ -92,12 +71,8 @@ func relayFixture(t *testing.T, pickCode string) (*Relay, *panStub) {
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Close)
-	login, err := d.BeginLogin(ctx)
-	if err != nil {
+	if _, err := d.LoginCookie(ctx, "fixture=login", ""); err != nil {
 		t.Fatal(err)
-	}
-	if status, err := d.LoginStatus(ctx, login.ID); err != nil || status.State != pan.LoginAuthorized {
-		t.Fatalf("fixture login = %+v, %v", status, err)
 	}
 	if _, err := d.SelectDirectoryForAccount(ctx, "100", "10"); err != nil {
 		t.Fatal(err)

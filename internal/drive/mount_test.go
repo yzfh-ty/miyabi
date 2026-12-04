@@ -45,17 +45,14 @@ func TestSelectDirectoryForAccountIndependent(t *testing.T) {
 	client := &stubClient{}
 	d := newTestDrive(t, client)
 	client.account = func(_ context.Context, token string) (pan.Account, error) {
-		if token == "a-access" {
+		if token == "fixture=a" {
 			return pan.Account{ID: "A"}, nil
 		}
 		return pan.Account{ID: "B"}, nil
 	}
 	// Log two accounts in (persist tokens into the account registry).
 	for _, id := range []string{"A", "B"} {
-		tokens := pan.Tokens{AccessToken: string(id) + "-access", RefreshToken: string(id) + "-refresh", ExpiresAt: futureTime()}
-		if err := d.saveAccountTokens(t.Context(), id, tokens); err != nil {
-			t.Fatal(err)
-		}
+		saveTestCookie(t, d, id, "fixture="+id)
 	}
 	selectTestDirectory(t, d, client, "A", domain.LibraryDirectory{ID: "10", Name: "A", Path: "/A"})
 	selectTestDirectory(t, d, client, "B", domain.LibraryDirectory{ID: "20", Name: "B", Path: "/B"})

@@ -15,7 +15,6 @@ import (
 // accountSession is a 115 account session backed by the account registry, with
 // its own token cache/refresh and credential/authorization version guards.
 type accountSession struct {
-	usesCookie  bool
 	drive       *Drive
 	client      accountClient
 	provider    string
@@ -48,10 +47,10 @@ func (s *accountSession) checkCredentials(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if (record.Cookie != "") != s.usesCookie {
+	if record.Provider != s.provider {
 		return ErrSourceChanged
 	}
-	if record.Cookie == "" && record.Tokens.AccessToken == "" {
+	if !record.authorized() {
 		return pan.ErrUnauthorized
 	}
 	return nil
@@ -68,10 +67,13 @@ func accountWithCredential[T any](ctx context.Context, s *accountSession, reques
 
 func useCredential[T any](ctx context.Context, s *accountSession, record accountRecord, request func(string) (T, error)) (T, error) {
 	var zero T
-	if s.usesCookie != (record.Cookie != "") {
+	if s.provider != record.Provider {
 		return zero, ErrSourceChanged
 	}
-	if s.usesCookie {
+	if record.Provider == Provider115 {
+		if record.Cookie == "" {
+			return zero, pan.ErrUnauthorized
+		}
 		return request(record.Cookie)
 	}
 	tokens := record.Tokens
@@ -97,7 +99,7 @@ func useCredential[T any](ctx context.Context, s *accountSession, record account
 		if err != nil {
 			return zero, err
 		}
-		if next.Cookie != "" {
+		if next.Provider != ProviderGuangya {
 			return zero, ErrSourceChanged
 		}
 		tokens = next.Tokens
@@ -114,8 +116,8 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 			return nil, err
 		}
 		tokens := record.Tokens
-		if record.Cookie != "" {
-			return nil, ErrSourceChanged
+		if record.Provider != ProviderGuangya {
+			return nil, pan.ErrUnauthorized
 		}
 		if tokens.RefreshToken == "" {
 			return nil, pan.ErrUnauthorized
@@ -124,10 +126,16 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 		if !ok {
 			return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 		}
-		next, err := client.RefreshToken(refreshContext, tokens.RefreshToken)
+		refresher, ok := client.(interface {
+			RefreshToken(context.Context, string) (pan.Tokens, error)
+		})
+		if !ok {
+			return nil, domain.E(domain.KindInvalid, "光鸭客户端不支持刷新凭据", nil)
+		}
+		next, err := refresher.RefreshToken(refreshContext, tokens.RefreshToken)
 		if err != nil {
 			if errors.Is(err, pan.ErrUnauthorized) {
-				_ = d.removeAccountWhere(refreshContext, accountID, d.database.PanAccount.Delete().Where(panaccount.CookieEQ(""), panaccount.RefreshTokenEQ(tokens.RefreshToken)))
+				_ = d.removeAccountWhere(refreshContext, accountID, d.database.PanAccount.Delete().Where(panaccount.ProviderEQ(ProviderGuangya), panaccount.RefreshTokenEQ(tokens.RefreshToken)))
 			}
 			return nil, fmt.Errorf("refresh pan credentials: %w", err)
 		}

@@ -117,9 +117,7 @@ func organizeDriveFixture(t *testing.T) (*Drive, *organizeTestClient, domain.Lib
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Close)
-	if err := d.saveAccountTokens(t.Context(), "100", testTokens("fixture")); err != nil {
-		t.Fatal(err)
-	}
+	saveTestCookie(t, d, "100", "fixture=mounted")
 	if _, err := d.SelectDirectoryForAccount(t.Context(), "100", "20", "10"); err != nil {
 		t.Fatal(err)
 	}

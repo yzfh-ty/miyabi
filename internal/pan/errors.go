@@ -54,8 +54,7 @@ func (err *apiError) Is(target error) bool {
 		return false
 	}
 	switch err.Code {
-	case 99, 40140114, 40140115, 40140116, 40140119, 40140120,
-		40140123, 40140124, 40140125, 40140126:
+	case 99:
 		return true
 	default:
 		return false

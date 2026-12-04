@@ -58,7 +58,7 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 	t.Cleanup(func() { cookieRSAModulus = previous })
 	client := New()
 	defer client.Close()
-	c := client.CookieOperations()
+	c := client
 	const cookie = "UID=42_fixture"
 	ctx := t.Context()
 	client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -158,7 +158,7 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 func TestCookieFileOperations(t *testing.T) {
 	client := New()
 	defer client.Close()
-	c := client.CookieOperations()
+	c := client
 	ctx := t.Context()
 	const cookie = "UID=42_fixture"
 	expectedHost := "webapi.115.com"
@@ -204,7 +204,7 @@ func TestCookieFileOperations(t *testing.T) {
 func TestCookieFileInfoRetainsMountAncestry(t *testing.T) {
 	client := New()
 	defer client.Close()
-	c := client.CookieOperations()
+	c := client
 	calls := 0
 	client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
 		var body string

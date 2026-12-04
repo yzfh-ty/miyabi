@@ -24,22 +24,22 @@ func TestCookieQRBindsConfirmedClientAndExpectedAccount(t *testing.T) {
 	d := newTestDrive(t, &stubClient{})
 	f := &cookieQRFixture{stubClient: &stubClient{}}
 	d.client = f
-	d.cookieClient = &cookieFixture{stubClient: &stubClient{}}
+	d.providers[Provider115] = &cookieFixture{stubClient: &stubClient{}}
 	begin := func(app, expected string) LoginSession {
 		t.Helper()
 		s, err := d.BeginCookieLogin(ctx, app, expected)
-		if err != nil || s.QRCodeURL == "" || s.QRCode != "" {
+		if err != nil || s.QRCodeURL == "" {
 			t.Fatal("cookie QR not issued", err)
 		}
 		return s
 	}
 	old := begin("web", "")
 	current := begin("ipad", "42")
-	if s, err := d.LoginStatus(ctx, old.ID); err != nil || s.State != pan.LoginExpired {
+	if s, err := d.CookieLoginStatus(ctx, old.ID); err != nil || s.State != pan.LoginExpired {
 		t.Fatal("replaced login still active")
 	}
 	for i := 0; i < 2; i++ {
-		s, err := d.LoginStatus(ctx, current.ID)
+		s, err := d.CookieLoginStatus(ctx, current.ID)
 		if err != nil || s.State != pan.LoginAuthorized || s.AccountID != "42" {
 			t.Fatal("confirmed login lost identity", err)
 		}
@@ -52,7 +52,7 @@ func TestCookieQRBindsConfirmedClientAndExpectedAccount(t *testing.T) {
 		t.Fatal("incorrect credential stored")
 	}
 	wrong := begin("android", "99")
-	if _, err = d.LoginStatus(ctx, wrong.ID); !domain.IsKind(err, domain.KindConflict) {
+	if _, err = d.CookieLoginStatus(ctx, wrong.ID); !domain.IsKind(err, domain.KindConflict) {
 		t.Fatal("accepted wrong account")
 	}
 }

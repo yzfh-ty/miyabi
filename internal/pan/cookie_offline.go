@@ -10,7 +10,7 @@ import (
 
 const cookieOfflineURL = "https://clouddownload.115.com"
 
-func (c *CookieClient) AddOffline(ctx context.Context, cookie, uri, dir string) (string, error) {
+func (c *Client) AddOffline(ctx context.Context, cookie, uri, dir string) (string, error) {
 	const version = "36.2.28"
 	var out struct {
 		State  *bool       `json:"state"`
@@ -40,8 +40,8 @@ func (c *CookieClient) AddOffline(ctx context.Context, cookie, uri, dir string) 
 	}
 	return item.Hash, nil
 }
-func (c *CookieClient) RemoveOffline(ctx context.Context, cookie, hash string) error {
-	return c.client.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"task_del"}, "hash[0]": {hash}, "flag": {"0"}}, MediaUserAgent, nil)
+func (c *Client) RemoveOffline(ctx context.Context, cookie, hash string) error {
+	return c.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"task_del"}, "hash[0]": {hash}, "flag": {"0"}}, MediaUserAgent, nil)
 }
 
 // Older 115 tasks can use an empty string for an unknown file or directory ID.
@@ -60,7 +60,7 @@ func (id *offlineID) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (c *CookieClient) OfflineTasks(ctx context.Context, cookie string, page int) (OfflinePage, error) {
+func (c *Client) OfflineTasks(ctx context.Context, cookie string, page int) (OfflinePage, error) {
 	var out struct {
 		PageCount json.Number `json:"page_count"`
 		Tasks     []struct {
@@ -72,7 +72,7 @@ func (c *CookieClient) OfflineTasks(ctx context.Context, cookie string, page int
 			DirectoryID offlineID   `json:"wp_path_id"`
 		} `json:"tasks"`
 	}
-	err := c.client.cookieGET(ctx, cookie, cookieOfflineURL+"/web/?ac=task_lists&page_size=30&page="+strconv.Itoa(page), &out)
+	err := c.cookieGET(ctx, cookie, cookieOfflineURL+"/web/?ac=task_lists&page_size=30&page="+strconv.Itoa(page), &out)
 	if err != nil {
 		return OfflinePage{}, err
 	}

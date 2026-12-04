@@ -2,7 +2,6 @@ import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2Icon, QrCodeIcon, RefreshCwIcon } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import { useEffect, useEffectEvent, useRef, useState, type ReactElement } from 'react'
-import { toast } from 'sonner'
 
 import {
   invalidatePanSource,
@@ -38,15 +37,6 @@ const loginConfig = {
     description: '选择要登录的客户端，再用 115 手机 App 扫码确认。',
     expiredMessage: '二维码已过期，请重新获取。',
     canceledMessage: '已取消登录，可以重新扫码。',
-    refreshExpired: false,
-    deferAuthorized: false
-  },
-  pan: {
-    title: '登录 115 网盘',
-    description: '请使用 115 手机客户端扫码，并在手机上确认登录。',
-    expiredMessage: '二维码已过期，正在刷新。',
-    canceledMessage: '已取消授权，可以重新扫码。',
-    refreshExpired: true,
     deferAuthorized: false
   },
   guangya: {
@@ -54,7 +44,6 @@ const loginConfig = {
     description: '请使用光鸭 App 扫码，并在手机上确认登录。',
     expiredMessage: '二维码已过期，请重新获取。',
     canceledMessage: '已取消授权或会话已被替换，请重新扫码。',
-    refreshExpired: false,
     deferAuthorized: true
   }
 } as const
@@ -182,7 +171,6 @@ function LoginContent({
   // at, and it may still be live once the connection recovers.
   const showQR = session !== undefined && !deadCode
   const needsRetry = exhausted || deadCode
-  const refreshedSessionId = useRef<string | null>(null)
   // onAuthorized changes identity on every parent render; an effect event reads
   // the latest one without re-running the effect. The status query stops polling
   // once authorized, so this runs once per login session.
@@ -192,17 +180,6 @@ function LoginContent({
     if (state !== 'authorized' || !session?.id) return
     onAuthorizedEvent(status.data?.account_id ?? '')
   }, [state, status.data?.account_id, session?.id])
-
-  // An expired code is the provider saying this QR is dead, so replacing it
-  // costs the user nothing. Only the 115 flow refreshes automatically; a
-  // cancellation is always the user's own doing.
-  useEffect(() => {
-    if (!config.refreshExpired || state !== 'expired' || !session?.id) return
-    if (refreshedSessionId.current === session.id) return
-    refreshedSessionId.current = session.id
-    toast.info('二维码已过期，已刷新')
-    onRetry()
-  }, [config.refreshExpired, state, session?.id, onRetry])
 
   let message = '等待扫码'
   if (pending) {
@@ -229,15 +206,6 @@ function LoginContent({
         {pending ? (
           <Spinner className="size-8 text-muted-foreground" />
         ) : showQR ? (
-          session.provider === 'pan' ? (
-            <img
-              src={session.qr_code}
-              width={256}
-              height={256}
-              alt="登录二维码"
-              className="size-full bg-white object-contain p-3"
-            />
-          ) : (
             <div className="size-full bg-white p-3">
               <QRCodeSVG
                 value={session.qr_code_url}
@@ -249,7 +217,6 @@ function LoginContent({
                 className="size-full"
               />
             </div>
-          )
         ) : (
           <QrCodeIcon className="size-12 text-muted-foreground" />
         )}

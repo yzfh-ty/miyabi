@@ -428,18 +428,6 @@ func formatBytes(bytes int64) string {
 	return fmt.Sprintf("%.1f %s", value, units[index])
 }
 
-func (c *Client) BeginLogin(context.Context) (*pan.Login, error) {
-	return nil, domain.E(domain.KindInvalid, "光鸭使用扫码登录", nil)
-}
-
-func (c *Client) LoginStatus(context.Context, *pan.Login) (pan.LoginState, error) {
-	return pan.LoginExpired, domain.E(domain.KindInvalid, "光鸭使用扫码登录", nil)
-}
-
-func (c *Client) ExchangeToken(context.Context, *pan.Login) (pan.Tokens, error) {
-	return pan.Tokens{}, domain.E(domain.KindInvalid, "光鸭使用扫码登录", nil)
-}
-
 func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (pan.Tokens, error) {
 	var result struct {
 		AccessToken  string `json:"access_token"`

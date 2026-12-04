@@ -20,14 +20,10 @@ const (
 	ProviderGuangya = "guangya"
 )
 
-// Client abstracts the upstream 115 API calls.
+// Client abstracts authenticated cloud storage operations.
 type Client interface {
 	Close()
 	accountClient
-	BeginLogin(context.Context) (*pan.Login, error)
-	LoginStatus(context.Context, *pan.Login) (pan.LoginState, error)
-	ExchangeToken(context.Context, *pan.Login) (pan.Tokens, error)
-	RefreshToken(context.Context, string) (pan.Tokens, error)
 	OpenMedia(context.Context, string, string, http.Header) (*http.Response, error)
 }
 
@@ -66,11 +62,10 @@ func (r mountRecord) source() domain.LibrarySource {
 // Drive coordinates the registry of 115 accounts and their mounts. Every account
 // is independent; there is no primary account.
 type Drive struct {
-	database     *ent.Client
-	client       Client
-	cookieClient accountClient
-	providers    map[string]Client
-	guangya      *guangya.Client
+	database  *ent.Client
+	client    Client
+	providers map[string]Client
+	guangya   *guangya.Client
 
 	mu     sync.Mutex
 	commit syncx.ContextLock
@@ -100,11 +95,19 @@ type Drive struct {
 }
 
 func New(ctx context.Context, db *ent.Client) (*Drive, error) {
+	// The shared token columns still serve Guangya. Retire only the legacy
+	// 115 credentials so account IDs, mounts and existing playback URLs survive.
+	if err := clearLegacy115Tokens(ctx, db); err != nil {
+		return nil, err
+	}
 	gy := guangya.New()
-	return newDrive(ctx, db, map[string]Client{
-		Provider115:     pan.New(),
-		ProviderGuangya: gy,
-	}, gy)
+	client := pan.New()
+	d, err := newDrive(ctx, db, map[string]Client{Provider115: client, ProviderGuangya: gy}, gy)
+	if err != nil {
+		client.Close()
+		gy.Close()
+	}
+	return d, err
 }
 
 // NewWithClient keeps the 115-only constructor used by tests.
@@ -123,9 +126,6 @@ func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy
 		accountAuthVersions: make(map[string]uint64),
 		accountStatuses:     make(map[string]accountStatusCacheEntry),
 		now:                 time.Now,
-	}
-	if client, ok := d.client.(*pan.Client); ok {
-		d.cookieClient = client.CookieOperations()
 	}
 	d.login.drive = d
 	d.guangyaLogin.drive = d

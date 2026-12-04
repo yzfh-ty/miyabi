@@ -18,7 +18,7 @@ func (d *Drive) accountSessionFor(ctx context.Context, accountID string) (*accou
 	if err != nil {
 		return nil, err
 	}
-	if record.Tokens.AccessToken == "" && record.Cookie == "" {
+	if !record.authorized() {
 		return nil, pan.ErrUnauthorized
 	}
 	client, err := d.clientFor(record)
@@ -30,7 +30,7 @@ func (d *Drive) accountSessionFor(ctx context.Context, accountID string) (*accou
 		return nil, err
 	}
 	return &accountSession{
-		drive: d, client: client, provider: record.Provider, usesCookie: record.Cookie != "",
+		drive: d, client: client, provider: record.Provider,
 		accountID: accountID, source: source,
 	}, nil
 }

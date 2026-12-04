@@ -1,4 +1,4 @@
-import { useState, type ReactElement } from 'react'
+import { useState } from 'react'
 import {
   FolderOpenIcon,
   HardDriveIcon,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 
 import { useDisconnectPanAccount, usePanAccountStatus, type PanAccount } from '@/api/pan'
+import { isPanUnauthorized } from '@/api/client'
 import { useSaveSources, useSources, type SourceKind, type StorageSource } from '@/api/sources'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { InlineError } from '@/components/error-state'
@@ -258,11 +259,6 @@ function PanSourceCard({
   const disconnect = useDisconnectPanAccount(accountID)
   const profile = status.data?.account
   const providerLabel = KIND_LABELS[provider]
-  const login = (trigger: ReactElement) => (
-    <QrLoginDialog provider={provider === 'guangya' ? 'guangya' : 'pan'} onAuthorized={onBind}>
-      {trigger}
-    </QrLoginDialog>
-  )
 
   return (
     <Card size="sm">
@@ -289,19 +285,21 @@ function PanSourceCard({
         {!accountID ? (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">未绑定账号</span>
-            {login(
-              <Button size={provider === '115' ? 'sm' : 'icon'} variant="outline" aria-label={provider === '115' ? 'OpenAPI 扫码授权' : `登录${providerLabel}`}>
-                <QrCodeIcon />{provider === '115' && 'OpenAPI 授权'}
-              </Button>
+            {provider === 'guangya' && (
+              <QrLoginDialog provider="guangya" onAuthorized={onBind}>
+                <Button size="icon" variant="outline" aria-label={`登录${providerLabel}`}>
+                  <QrCodeIcon />
+                </Button>
+              </QrLoginDialog>
             )}
           </div>
         ) : status.isPending ? (
           <Spinner className="text-muted-foreground" />
         ) : status.isError || (!profile && !status.data?.rate_limited) ? (
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-muted-foreground">账号不可用</span>
+            <span className="text-xs text-muted-foreground">{provider === '115' && isPanUnauthorized(status.error) ? '请为同一账号重新绑定 Cookie' : '账号不可用'}</span>
             <Button variant="outline" onClick={() => onBind('')}>
-              重新绑定
+              {provider === '115' ? '更换绑定账号' : '重新绑定'}
             </Button>
           </div>
         ) : (

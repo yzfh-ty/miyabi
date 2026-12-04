@@ -22,11 +22,8 @@ import (
 
 type panStub struct {
 	drive.Client
-	account       func(context.Context, string) (pan.Account, error)
-	beginLogin    func(context.Context) (*pan.Login, error)
-	loginStatus   func(context.Context, *pan.Login) (pan.LoginState, error)
-	exchangeToken func(context.Context, *pan.Login) (pan.Tokens, error)
-	refreshToken  func(context.Context, string) (pan.Tokens, error)
+	account func(context.Context, string) (pan.Account, error)
+
 	list          func(context.Context, string, string, int, int) (pan.FilePage, error)
 	info          func(context.Context, string, string) (pan.FileInfo, error)
 	readMetadata  func(context.Context, string, string, int64) ([]byte, error)
@@ -51,46 +48,6 @@ func (client *panStub) Account(ctx context.Context, token string) (pan.Account, 
 		return client.Client.Account(ctx, token)
 	}
 	return pan.Account{}, nil
-}
-
-func (client *panStub) BeginLogin(ctx context.Context) (*pan.Login, error) {
-	if client.beginLogin != nil {
-		return client.beginLogin(ctx)
-	}
-	if client.Client != nil {
-		return client.Client.BeginLogin(ctx)
-	}
-	return &pan.Login{QRCode: []byte("fixture")}, nil
-}
-
-func (client *panStub) LoginStatus(ctx context.Context, login *pan.Login) (pan.LoginState, error) {
-	if client.loginStatus != nil {
-		return client.loginStatus(ctx, login)
-	}
-	if client.Client != nil {
-		return client.Client.LoginStatus(ctx, login)
-	}
-	return pan.LoginAuthorized, nil
-}
-
-func (client *panStub) ExchangeToken(ctx context.Context, login *pan.Login) (pan.Tokens, error) {
-	if client.exchangeToken != nil {
-		return client.exchangeToken(ctx, login)
-	}
-	if client.Client != nil {
-		return client.Client.ExchangeToken(ctx, login)
-	}
-	return panTestTokens("login"), nil
-}
-
-func (client *panStub) RefreshToken(ctx context.Context, token string) (pan.Tokens, error) {
-	if client.refreshToken != nil {
-		return client.refreshToken(ctx, token)
-	}
-	if client.Client != nil {
-		return client.Client.RefreshToken(ctx, token)
-	}
-	return panTestTokens("refreshed"), nil
 }
 
 func (client *panStub) List(ctx context.Context, token, directory string, offset, limit int) (pan.FilePage, error) {
@@ -173,10 +130,6 @@ func (client *panStub) OpenMedia(ctx context.Context, method, address string, he
 	return pan.New().OpenMedia(ctx, method, address, headers)
 }
 
-func panTestTokens(prefix string) pan.Tokens {
-	return pan.Tokens{AccessToken: prefix + "-access", RefreshToken: prefix + "-refresh", ExpiresAt: time.Now().Add(time.Hour)}
-}
-
 // directoryPage is what 115 answers when a directory is listed: its ancestry.
 // Mounting it yields exactly the given LibraryDirectory.
 func directoryPage(directory domain.LibraryDirectory) pan.FilePage {
@@ -199,12 +152,8 @@ func directoryPage(directory domain.LibraryDirectory) pan.FilePage {
 func loginAccount(t testing.TB, d *drive.Drive, client *panStub, accountID string) {
 	t.Helper()
 	client.account = func(context.Context, string) (pan.Account, error) { return pan.Account{ID: accountID}, nil }
-	login, err := d.BeginLogin(t.Context())
-	if err != nil {
+	if _, err := d.LoginCookie(t.Context(), "fixture=login", ""); err != nil {
 		t.Fatal(err)
-	}
-	if status, err := d.LoginStatus(t.Context(), login.ID); err != nil || status.State != pan.LoginAuthorized {
-		t.Fatalf("fixture login = %+v, %v", status, err)
 	}
 }
 

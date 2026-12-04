@@ -226,12 +226,8 @@ func TestStreamCacheFollowsAuthorizationAndMountChanges(t *testing.T) {
 	}
 	login := func() {
 		t.Helper()
-		pending, err := relay.drive.BeginLogin(t.Context())
-		if err != nil {
+		if _, err := relay.drive.LoginCookie(t.Context(), "fixture=reauthorized", ""); err != nil {
 			t.Fatal(err)
-		}
-		if status, err := relay.drive.LoginStatus(t.Context(), pending.ID); err != nil || status.State != pan.LoginAuthorized {
-			t.Fatalf("login status=%v error=%v", status, err)
 		}
 	}
 	check(1)
@@ -271,12 +267,8 @@ func TestStreamLookupRejectsSourceChangeDuringRequest(t *testing.T) {
 		finished := make(chan error, 1)
 		go func() { _, err := relay.StreamURL(t.Context(), "101", ""); finished <- err }()
 		synctest.Wait()
-		pending, err := relay.drive.BeginLogin(t.Context())
-		if err != nil {
+		if _, err := relay.drive.LoginCookie(t.Context(), "fixture=reauthorized", ""); err != nil {
 			t.Fatal(err)
-		}
-		if status, err := relay.drive.LoginStatus(t.Context(), pending.ID); err != nil || status.State != pan.LoginAuthorized {
-			t.Fatalf("login status=%v error=%v", status, err)
 		}
 		if _, err := relay.StreamURL(t.Context(), "101", ""); err != nil || calls.Load() != 2 {
 			t.Fatalf("new source joined old lookup: calls=%d err=%v", calls.Load(), err)

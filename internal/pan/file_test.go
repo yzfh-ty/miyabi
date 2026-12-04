@@ -10,58 +10,6 @@ import (
 	"github.com/ppxb/miyabi/internal/netx"
 )
 
-func TestCloudOrganizeMutationRequests(t *testing.T) {
-	for _, operation := range []string{"create", "rename", "move"} {
-		t.Run(operation, func(t *testing.T) {
-			client := New()
-			defer client.Close()
-			calls := 0
-			client.http.SetTransport(offlineRoundTrip(func(request *http.Request) (*http.Response, error) {
-				calls++
-				if request.Method != http.MethodPost {
-					t.Fatalf("mutation method = %s", request.Method)
-				}
-				if err := request.ParseForm(); err != nil {
-					t.Fatal(err)
-				}
-				body := `{"state":true,"code":0}`
-				switch operation {
-				case "create":
-					if request.URL.Path != "/open/folder/add" || request.PostForm.Get("pid") != "20" || request.PostForm.Get("file_name") != "ABP-001" || len(request.PostForm) != 2 {
-						t.Fatalf("create request: %s %#v", request.URL.Path, request.PostForm)
-					}
-					body = `{"state":true,"code":0,"data":{"file_id":"30","file_name":"ABP-001"}}`
-				case "rename":
-					if request.URL.Path != "/open/ufile/update" || request.PostForm.Get("file_id") != "41" || request.PostForm.Get("file_name") != "ABP-001.mkv" || len(request.PostForm) != 2 {
-						t.Fatalf("rename request: %s %#v", request.URL.Path, request.PostForm)
-					}
-				case "move":
-					if request.URL.Path != "/open/ufile/move" || request.PostForm.Get("file_ids") != "41" || request.PostForm.Get("to_cid") != "30" || len(request.PostForm) != 2 {
-						t.Fatalf("move request: %s %#v", request.URL.Path, request.PostForm)
-					}
-				}
-				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
-			}))
-			var err error
-			switch operation {
-			case "create":
-				var directory Directory
-				directory, err = client.CreateDirectory(t.Context(), "fixture", "20", "ABP-001")
-				if err == nil && (directory.ID != "30" || directory.Name != "ABP-001") {
-					t.Fatalf("created directory = %+v", directory)
-				}
-			case "rename":
-				err = client.Rename(t.Context(), "fixture", "41", "ABP-001.mkv")
-			case "move":
-				err = client.Move(t.Context(), "fixture", "41", "30")
-			}
-			if err != nil || calls != 1 {
-				t.Fatalf("mutation: calls=%d error=%v", calls, err)
-			}
-		})
-	}
-}
-
 func TestFileListDecodesNumericAndStringCountsAndSizes(t *testing.T) {
 	for _, test := range []struct {
 		name           string
@@ -162,7 +110,7 @@ func TestClientRetryPolicy(t *testing.T) {
 			return nil, io.ErrUnexpectedEOF
 		})
 
-		_, err := client.RefreshToken(t.Context(), "sample-refresh-token")
+		err := client.Move(t.Context(), "fixture=auth", "41", "20")
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}
@@ -221,29 +169,18 @@ func TestClientRetryPolicy(t *testing.T) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"state":1,"code":0,"data":{"access_token":"a","refresh_token":"r","expires_in":3600}}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"state":true}`)),
 					Request:    request,
 				}, nil
 			})
 
-			tokens, err := client.RefreshToken(t.Context(), "sample-refresh-token")
+			err := client.Move(t.Context(), "fixture=auth", "41", "20")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if calls != 2 || tokens.AccessToken != "a" {
+			if calls != 2 {
 				t.Fatalf("expected POST to retry on 429 (calls = %d, want 2)", calls)
 			}
 		})
 	})
-}
-
-func TestOpen115AppIDReadsEnvOverride(t *testing.T) {
-	t.Setenv("MIYABI_115_APP_ID", "")
-	if got := open115AppID(); got != openListAppID {
-		t.Fatalf("default open115AppID() = %q, want %q", got, openListAppID)
-	}
-	t.Setenv("MIYABI_115_APP_ID", " 100199999 ")
-	if got := open115AppID(); got != "100199999" {
-		t.Fatalf("override open115AppID() = %q, want %q", got, "100199999")
-	}
 }

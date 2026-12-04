@@ -207,8 +207,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	panAPI.DELETE("/accounts/:accountID", panAccountDisconnectHandler(deps.Drive))
 	panAPI.POST("/cookie/login", panBeginCookieLoginHandler(deps.Drive))
 	panAPI.POST("/cookie", panCookieLoginHandler(deps.Drive))
-	panAPI.POST("/login", panBeginLoginHandler(deps.Drive))
-	panAPI.GET("/login/:id", panLoginStatusHandler(deps.Drive))
+	panAPI.GET("/cookie/login/:id", panCookieLoginStatusHandler(deps.Drive))
 	panAPI.POST("/guangya/login", panBeginGuangyaLoginHandler(deps.Drive))
 	panAPI.GET("/guangya/login/:id", panGuangyaLoginStatusHandler(deps.Drive))
 

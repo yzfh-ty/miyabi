@@ -1,13 +1,10 @@
 package pan
 
 import (
-	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"strconv"
 	"strings"
 )
 
@@ -61,27 +58,6 @@ type fileListWire struct {
 	} `json:"path"`
 }
 
-func (client *Client) List(ctx context.Context, accessToken, directoryID string, offset, limit int) (FilePage, error) {
-	type openFileList struct {
-		apiResponse
-		fileListWire
-	}
-	result, err := apiRequest[openFileList](
-		client,
-		client.http.R().SetContext(ctx).SetAuthToken(accessToken).SetQueryParams(map[string]string{
-			"cid": directoryID, "offset": strconv.Itoa(offset), "limit": strconv.Itoa(limit),
-			"show_dir": "1", "stdir": "1", "cur": "1", "o": "file_name", "asc": "1",
-		}),
-		http.MethodGet,
-		apiURL+"/open/ufile/files",
-		"file list",
-	)
-	if err != nil {
-		return FilePage{}, err
-	}
-	return result.page(directoryID, offset)
-}
-
 func (result fileListWire) page(directoryID string, offset int) (FilePage, error) {
 	if result.CID.String() != directoryID || len(result.Path) == 0 || result.Path[len(result.Path)-1].ID.String() != directoryID {
 		return FilePage{}, fmt.Errorf("115 returned a different directory than requested")
@@ -126,53 +102,4 @@ func (result fileListWire) page(directoryID string, offset int) (FilePage, error
 func SHA1(body []byte) string {
 	sum := sha1.Sum(body)
 	return strings.ToUpper(hex.EncodeToString(sum[:]))
-}
-
-// Move moves a single file or folder without renaming it.
-// 115 Open API: POST /open/ufile/move (file_ids, to_cid).
-func (client *Client) Move(ctx context.Context, token, fileID, targetID string) error {
-	_, err := apiRequest[apiResponse](client, client.http.R().SetContext(ctx).SetAuthToken(token).SetFormData(map[string]string{"file_ids": fileID, "to_cid": targetID}), http.MethodPost, apiURL+"/open/ufile/move", "file move")
-	return err
-}
-
-// CreateDirectory uses the 115 Open API folder creation endpoint.
-func (client *Client) CreateDirectory(ctx context.Context, token, parentID, name string) (Directory, error) {
-	type mkdirWire struct {
-		apiResponse
-		Data struct {
-			ID   string `json:"file_id"`
-			Name string `json:"file_name"`
-		} `json:"data"`
-	}
-	result, err := apiRequest[mkdirWire](client, client.http.R().SetContext(ctx).SetAuthToken(token).
-		SetFormData(map[string]string{"pid": parentID, "file_name": name}), http.MethodPost, apiURL+"/open/folder/add", "create directory")
-	if err != nil {
-		return Directory{}, err
-	}
-	if result.Data.ID == "" {
-		return Directory{}, fmt.Errorf("115 did not return the created directory ID")
-	}
-	return Directory{ID: result.Data.ID, Name: result.Data.Name}, nil
-}
-
-// Rename changes a file name while preserving its cloud ID.
-func (client *Client) Rename(ctx context.Context, token, fileID, name string) error {
-	_, err := apiRequest[apiResponse](client, client.http.R().SetContext(ctx).SetAuthToken(token).
-		SetFormData(map[string]string{"file_id": fileID, "file_name": name}), http.MethodPost, apiURL+"/open/ufile/update", "rename file")
-	return err
-}
-
-// Delete removes one or more files or folders from 115 cloud storage.
-// 115 Open API: POST /open/ufile/delete (file_ids, parent_id).
-func (client *Client) Delete(ctx context.Context, token, parentID string, fileIDs ...string) error {
-	if len(fileIDs) == 0 {
-		return nil
-	}
-	form := map[string]string{"file_ids": strings.Join(fileIDs, ",")}
-	if parentID != "" {
-		form["parent_id"] = parentID
-	}
-	_, err := apiRequest[apiResponse](client, client.http.R().SetContext(ctx).SetAuthToken(token).
-		SetFormData(form), http.MethodPost, apiURL+"/open/ufile/delete", "delete file")
-	return err
 }

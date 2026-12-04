@@ -730,9 +730,6 @@ func TestRecoveryStopsSourceOnAccountAuthError(t *testing.T) {
 	r.poll(0)
 
 	removeCalls := 0
-	r.client.refreshToken = func(context.Context, string) (pan.Tokens, error) {
-		return pan.Tokens{}, pan.ErrUnauthorized
-	}
 	r.client.removeOffline = func(_ context.Context, _, hash string) error {
 		removeCalls++
 		if hash != offlineHashA {
@@ -743,7 +740,8 @@ func TestRecoveryStopsSourceOnAccountAuthError(t *testing.T) {
 
 	r.poll(30 * time.Second)
 	r.poll(30 * time.Second)
-
+	// A remote authorization failure does not remove a Cookie account or its mount.
+	// This sync pass must stop before processing the next task.
 	if removeCalls != 1 {
 		t.Fatalf("expected recovery to abort source on ErrUnauthorized, got %d remove calls", removeCalls)
 	}

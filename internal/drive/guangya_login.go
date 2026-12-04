@@ -190,7 +190,14 @@ func (d *Drive) acceptGuangyaLogin(ctx context.Context, session *guangyaLoginSes
 	if !current {
 		return LoginStatus{State: pan.LoginCanceled}, nil
 	}
-	if err := d.saveAccountTokens(ctx, account.ID, tokens, ProviderGuangya); err != nil {
+	record, err := d.accountRecord(ctx, account.ID)
+	if err != nil {
+		return LoginStatus{}, err
+	}
+	if record.Provider != "" && record.Provider != ProviderGuangya {
+		return LoginStatus{}, domain.E(domain.KindConflict, "账号已绑定其他网盘", nil)
+	}
+	if err := d.saveGuangyaTokens(ctx, account.ID, tokens); err != nil {
 		return LoginStatus{}, err
 	}
 	d.bumpAccountCredential(account.ID)

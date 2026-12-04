@@ -13,11 +13,6 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 )
 
-// CookieClient implements the account operations using only the supplied Cookie.
-type CookieClient struct{ client *Client }
-
-func (c *Client) CookieOperations() *CookieClient { return &CookieClient{client: c} }
-
 // Cookie requests share the 115 rate limiter, but never use a shared cookie jar.
 func (client *Client) cookieGET(ctx context.Context, cookie, endpoint string, target any) error {
 	return client.cookieRequest(ctx, cookie, endpoint, nil, MediaUserAgent, target)
@@ -74,6 +69,8 @@ func (client *Client) cookieRequest(ctx context.Context, cookie, endpoint string
 			switch code.String() {
 			case "99", "401", "990001":
 				return ErrUnauthorized
+			case "770004":
+				return domain.E(domain.KindRateLimited, "115 请求过于频繁，请稍后重试", nil)
 			case "10008":
 				return ErrOfflineExists
 			case "20018", "20009", "90008":
@@ -91,7 +88,7 @@ func (client *Client) cookieRequest(ctx context.Context, cookie, endpoint string
 	return nil
 }
 
-func (client *CookieClient) Account(ctx context.Context, cookie string) (Account, error) {
+func (client *Client) Account(ctx context.Context, cookie string) (Account, error) {
 	var result struct {
 		Data struct {
 			UserID json.Number `json:"user_id"`
@@ -99,7 +96,7 @@ func (client *CookieClient) Account(ctx context.Context, cookie string) (Account
 			Face   string      `json:"face"`
 		} `json:"data"`
 	}
-	if err := client.client.cookieGET(ctx, cookie, "https://my.115.com/?ct=ajax&ac=nav", &result); err != nil {
+	if err := client.cookieGET(ctx, cookie, "https://my.115.com/?ct=ajax&ac=nav", &result); err != nil {
 		return Account{}, err
 	}
 	id := result.Data.UserID
@@ -109,10 +106,10 @@ func (client *CookieClient) Account(ctx context.Context, cookie string) (Account
 	return Account{ID: id.String(), Name: result.Data.Name, Avatar: result.Data.Face}, nil
 }
 
-func (client *CookieClient) List(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
+func (client *Client) List(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
 	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
 	var result fileListWire
-	if err := client.client.cookieGET(ctx, cookie, apiURL+"/android/2.0/ufile/files?"+params.Encode(), &result); err != nil {
+	if err := client.cookieGET(ctx, cookie, apiURL+"/android/2.0/ufile/files?"+params.Encode(), &result); err != nil {
 		var response *domain.HTTPError
 		if offset != 0 || !errors.As(err, &response) || response.StatusCode != http.StatusMethodNotAllowed {
 			return FilePage{}, err
@@ -133,7 +130,7 @@ func (client *CookieClient) List(ctx context.Context, cookie, directoryID string
 // A blocked App listing can use the natural-sort endpoint for a complete page.
 // Never blend partial pages from endpoints with different ordering.
 // A one-entry request is used to inspect the directory path, not walk pages.
-func (client *CookieClient) listNaturalPage(ctx context.Context, cookie, dirID string, params url.Values, limit int) (FilePage, error) {
+func (client *Client) listNaturalPage(ctx context.Context, cookie, dirID string, params url.Values, limit int) (FilePage, error) {
 	var result struct {
 		CID   json.Number `json:"cid"`
 		Count json.Number `json:"count"`
@@ -143,7 +140,7 @@ func (client *CookieClient) listNaturalPage(ctx context.Context, cookie, dirID s
 		} `json:"path"`
 		Data []cookieFile `json:"data"`
 	}
-	if err := client.client.cookieGET(ctx, cookie, "https://aps.115.com/natsort/files.php?"+params.Encode(), &result); err != nil {
+	if err := client.cookieGET(ctx, cookie, "https://aps.115.com/natsort/files.php?"+params.Encode(), &result); err != nil {
 		return FilePage{}, err
 	}
 	total, err := strconv.Atoi(result.Count.String())

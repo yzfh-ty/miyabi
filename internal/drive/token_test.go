@@ -1,40 +1,34 @@
 package drive
 
 import (
-	"context"
+	"github.com/ppxb/miyabi/internal/ent/panaccount"
 	"testing"
 	"time"
-
-	"github.com/ppxb/miyabi/internal/pan"
 )
 
-func futureTime() time.Time { return time.Now().Add(time.Hour) }
-
-func TestAccountTokenRefresh(t *testing.T) {
-	d, client := mountedTestDrive(t)
-	// Expire the account token so the next read refreshes it first.
-	tokens := testToken(t, d, testSource.AccountID)
-	tokens.ExpiresAt = time.Now()
-	if err := d.saveAccountTokens(t.Context(), testSource.AccountID, tokens); err != nil {
+func TestLegacy115CredentialsAreClearedWithoutRemovingMount(t *testing.T) {
+	ctx := t.Context()
+	d := newTestDrive(t, &stubClient{})
+	for _, provider := range []string{"", Provider115, ProviderGuangya} {
+		id := "fixture-" + provider
+		if err := d.database.PanAccount.Create().SetAccountID(id).SetProvider(provider).SetAccessToken("fixture-access").SetRefreshToken("fixture-refresh").SetExpiresAt(time.Now()).SetDirectoryID("10").Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := clearLegacy115Tokens(ctx, d.database); err != nil {
 		t.Fatal(err)
 	}
-
-	var used string
-	client.list = func(_ context.Context, token, _ string, _, _ int) (pan.FilePage, error) {
-		used = token
-		return pan.FilePage{}, nil
-	}
-	sess, err := d.OpenSource(t.Context(), testSource)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sess.List(t.Context(), "10", 0); err != nil {
-		t.Fatal(err)
-	}
-	if used != "refreshed-access" {
-		t.Fatalf("read used token %q, want refreshed token", used)
-	}
-	if got := testToken(t, d, testSource.AccountID).AccessToken; got != "refreshed-access" {
-		t.Fatalf("refreshed token not persisted: %q", got)
+	for _, provider := range []string{"", Provider115, ProviderGuangya} {
+		row, err := d.database.PanAccount.Query().Where(panaccount.AccountID("fixture-" + provider)).Only(ctx)
+		if err != nil || row.DirectoryID != "10" {
+			t.Fatal("lost mount", err)
+		}
+		if provider == ProviderGuangya {
+			if row.AccessToken == "" || row.RefreshToken == "" || row.ExpiresAt.IsZero() {
+				t.Fatal("Guangya credentials affected")
+			}
+		} else if row.AccessToken != "" || row.RefreshToken != "" || !row.ExpiresAt.IsZero() {
+			t.Fatal("legacy credentials retained")
+		}
 	}
 }

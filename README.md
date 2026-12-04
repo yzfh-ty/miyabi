@@ -2,7 +2,7 @@
 
 本项目从 [Miyabi 的 `emby-proxy` 分支](https://github.com/yzfh-ty/miyabi/tree/5d1462ff7defecfaaf2995a55e363dd68f65e4e6) 独立维护。迁移基线是 `5d1462ff`，保留原有数据库结构、STRM 播放地址和导出目录格式。
 
-在「设置 → 存储源」的 115 卡片中选择「扫码获取 Cookie」，选择目标客户端并生成二维码，再用 115 手机 App 扫码确认。已有 Cookie 也可选择「粘贴 Cookie」验证。登录后即可浏览并绑定目录。同一账号可以更新 Cookie，原目录绑定与 STRM 地址继续沿用。媒体扫描、临时目录整理、离线任务和 STRM 原画 302 播放均可使用该账号的 Cookie。扫码账号仍可使用原有 OpenAPI 授权。下文的发布镜像和部署示例来自原项目；本项目尚未发布独立镜像。
+在「设置 → 存储源」的 115 卡片中选择「扫码获取 Cookie」，选择目标客户端并生成二维码，再用 115 手机 App 扫码确认。已有 Cookie 也可选择「粘贴 Cookie」验证。登录后即可浏览并绑定目录。同一账号可以更新 Cookie，原目录绑定与 STRM 地址继续沿用。媒体扫描、临时目录整理、离线任务和 STRM 原画 302 播放均可使用该账号的 Cookie。先前仅使用 115 开放平台授权的账号需重新绑定同一账号的 Cookie，原目录、索引和播放地址会继续沿用。下文的发布镜像和部署示例来自原项目；本项目尚未发布独立镜像。
 
 一站式 Jav 管理平台。
 
@@ -83,8 +83,6 @@ services:
       - MIYABI_ACCESS_PASSWORD=change-this-password
       # 可选：首次启动时默认监听的 Emby 302 反代地址（留空则可在 Web 界面中随时开启）
       # - MIYABI_EMBY_PROXY_LISTEN=:8091
-      # 可选：自定义 115 开放平台应用 ID（留空默认 100197303，避免同 AppID 超过 2 个授权上限）
-      # - MIYABI_115_APP_ID=100197303
 ```
 
 执行启动：
@@ -146,7 +144,6 @@ docker inspect --format 'version={{index .Config.Labels "org.opencontainers.imag
 | `MIYABI_LOG_LEVEL`       | 日志级别，可选 `debug`、`info`、`warn`、`error`        | `info`                                  |
 | `MIYABI_LISTEN`            | HTTP 监听地址                                                   | `:8080`                                 |
 | `MIYABI_EMBY_PROXY_LISTEN` | 内置 Emby 302 反代初始监听地址（亦可在 Web 界面动态启停与修改） | 空（默认关闭，可在 Web 界面开启）       |
-| `MIYABI_115_APP_ID`        | 115 开放平台扫码登录使用的应用 ID（`client_id`）                | `100197303`                             |
 | `MIYABI_DATA_DIR`          | SQLite 与图片缓存目录                                           | 容器内为 `/app/data`，二进制为 `./data` |
 | `MIYABI_EMBY_DIR`          | STRM 与媒体导出目录                                             | `$MIYABI_DATA_DIR/emby`                 |
 
