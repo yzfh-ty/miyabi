@@ -74,7 +74,7 @@ func TestRepeatedScanReusesActiveWorkAndPreservesCompleteExports(t *testing.T) {
 	f.runQueue(t)
 	before := maps.Clone(f.catalogue.calls)
 	stamp := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	dir := filepath.Join(f.embyDir, "ABP", "ABP-123")
+	dir := filepath.Join(f.embyDir, "Miyabi", "ABP", "ABP-123")
 	files := []string{"ABP-123.nfo", "ABP-123.strm", "poster.jpg", "fanart.jpg"}
 	for _, name := range files {
 		if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {
@@ -474,7 +474,7 @@ func TestPipelineScansScrapesAndWritesSidecarsEndToEnd(t *testing.T) {
 	}
 
 	// Sidecars land in the local Emby directory under prefix bucket
-	embyMovieDir := filepath.Join(fixture.embyDir, "ABP", "ABP-123")
+	embyMovieDir := filepath.Join(fixture.embyDir, "Miyabi", "ABP", "ABP-123")
 	strmBytes, err := os.ReadFile(filepath.Join(embyMovieDir, "ABP-123.strm"))
 	if err != nil {
 		t.Fatalf("local strm file not found: %v", err)
@@ -855,7 +855,7 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 		}
 	}
 	run(true)
-	dir := filepath.Join(f.embyDir, "已刮削", "100", "30", "Film")
+	dir := filepath.Join(f.embyDir, "Imported", "Film")
 	for _, name := range []string{"Movie.mkv.302.strm", "Movie.mp4.303.strm", "Movie.nfo"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
@@ -888,7 +888,7 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	second := filepath.Join(f.embyDir, "已刮削", "100", "40", "Movie.strm")
+	second := filepath.Join(f.embyDir, "Second", "Movie.strm")
 	if _, err := os.Stat(second); err != nil {
 		t.Fatal(err)
 	}

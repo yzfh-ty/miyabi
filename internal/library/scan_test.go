@@ -450,7 +450,7 @@ func TestScanReconcile_CleansUpEmbyDirectoryAndNotifiesEmbyOnMovieDeletion(t *te
 	}
 
 	// 2. Simulate exported Emby files on local disk
-	movieDir := filepath.Join(embyDir, "ABP", "ABP-001")
+	movieDir := filepath.Join(embyDir, "Miyabi", "ABP", "ABP-001")
 	if err := os.MkdirAll(movieDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +492,7 @@ func TestScanReconcile_CleansUpEmbyDirectoryAndNotifiesEmbyOnMovieDeletion(t *te
 	}
 
 	// 6. Verify empty prefix folder was also deleted
-	prefixDir := filepath.Join(embyDir, "ABP")
+	prefixDir := filepath.Join(embyDir, "Miyabi", "ABP")
 	if _, err := os.Stat(prefixDir); !os.IsNotExist(err) {
 		t.Fatalf("expected empty prefixDir %s to be deleted, got err: %v", prefixDir, err)
 	}

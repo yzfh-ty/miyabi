@@ -387,7 +387,7 @@ func (d *Drive) OrganizeOffline(ctx context.Context, source domain.LibrarySource
 			return nil, err
 		}
 		destination := targetID
-		for _, name := range strings.Split(filepath.ToSlash(export.EmbyMovieDir("", code)), "/") {
+		for _, name := range strings.Split(filepath.ToSlash(export.MovieRelativeDir(code)), "/") {
 			destination, err = ensureOrganizeDirectory(ctx, client, token, destination, name)
 			if err != nil {
 				return nil, err

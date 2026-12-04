@@ -237,6 +237,20 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		return nil, fmt.Errorf("initialize emby service: %w", err)
 	}
 	cleanup = append(cleanup, embySvc.Close)
+	if err := export.MigrateProjectRoot(ctx, store.Client, exportMgr.Config().EmbyDir); err != nil {
+		return nil, fmt.Errorf("迁移 Miyabi 导出目录: %w", err)
+	}
+	mounts, err := driveSvc.Mounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, mount := range mounts {
+		for _, dir := range mount.PrescrapedDirectories {
+			if err := export.PrepareImportRoot(ctx, store.Client, exportMgr.Config().EmbyDir, mount.AccountID, dir); err != nil {
+				logger.WarnContext(ctx, "prepare pre-scraped export directory", "directory", dir.Name, "error", err)
+			}
+		}
+	}
 	// This is the only cycle: library -> Emby -> catalogue -> library.
 	// Bind it before starting task pools or accepting requests.
 	libSvc.SetMediaNotifier(embySvc)

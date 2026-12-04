@@ -35,11 +35,24 @@ func ParseSTRMFileID(content string) string {
 	return ""
 }
 
-// EmbyMovieDir is the directory holding a movie's exported Emby files,
-// bucketed by catalogue prefix: <embyDir>/<prefix>/<safe-stem>.
-// embyDir must come from the resolved export configuration.
+// ProjectDirectory is the shared local library for Miyabi-organized movies.
+const ProjectDirectory = "Miyabi"
+
+// MovieRelativeDir also describes the on-drive layout inside the organized mount.
+func MovieRelativeDir(code string) string {
+	return filepath.Join(nfo.FileStem(codeid.Prefix(code)), nfo.FileStem(code))
+}
+
 func EmbyMovieDir(embyDir, code string) string {
-	return filepath.Join(embyDir, nfo.FileStem(codeid.Prefix(code)), nfo.FileStem(code))
+	return filepath.Join(embyDir, ProjectDirectory, MovieRelativeDir(code))
+}
+
+// ValidateSourceDirectory keeps every selected source in its own top-level directory.
+func ValidateSourceDirectory(name string) error {
+	if !filepath.IsLocal(name) || name == "." || strings.ContainsAny(name, "/\\\x00") || strings.TrimSpace(name) == "" || strings.EqualFold(name, ProjectDirectory) || strings.EqualFold(name, ".miyabi-trash") {
+		return fmt.Errorf("已刮削来源名称 %q 不能作为独立导出目录", name)
+	}
+	return nil
 }
 
 // STRMContent is the body of a .strm file: the relay URL that resolves the

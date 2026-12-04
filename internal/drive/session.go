@@ -53,9 +53,12 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 		return nil, err
 	}
 	_, wasPrescraped := expected.PrescrapedRoot(expected.Directory.ID)
-	_, isPrescraped := mounted.PrescrapedRoot(expected.Directory.ID)
+	currentRoot, isPrescraped := mounted.PrescrapedRoot(expected.Directory.ID)
 	if mounted.Directory.ID == "" || wasPrescraped != isPrescraped || !isPrescraped && mounted.Directory.ID != expected.Directory.ID {
 		return nil, ErrSourceChanged
+	}
+	if isPrescraped {
+		expected.Directory = currentRoot
 	}
 	downloadDirectory := mounted.DownloadDirectory
 	expected.PrescrapedDirectories = mounted.PrescrapedDirectories

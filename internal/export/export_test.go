@@ -173,11 +173,11 @@ func TestEmbyMovieDir(t *testing.T) {
 		code    string
 		wantRel string
 	}{
-		{tempDir, "ALDN-613", filepath.Join(tempDir, "ALDN", "ALDN-613")},
-		{tempDir, "A/B", filepath.Join(tempDir, "OTHERS", "A%2FB")},
-		{tempDir, `A\B`, filepath.Join(tempDir, "OTHERS", "A%5CB")},
-		{tempDir, "ABC:001", filepath.Join(tempDir, "OTHERS", "ABC%3A001")},
-		{tempDir, "作品/限定 #007", filepath.Join(tempDir, "OTHERS", nfo.FileStem("作品/限定 #007"))},
+		{tempDir, "ALDN-613", filepath.Join(tempDir, "Miyabi", "ALDN", "ALDN-613")},
+		{tempDir, "A/B", filepath.Join(tempDir, "Miyabi", "OTHERS", "A%2FB")},
+		{tempDir, `A\B`, filepath.Join(tempDir, "Miyabi", "OTHERS", "A%5CB")},
+		{tempDir, "ABC:001", filepath.Join(tempDir, "Miyabi", "OTHERS", "ABC%3A001")},
+		{tempDir, "作品/限定 #007", filepath.Join(tempDir, "Miyabi", "OTHERS", nfo.FileStem("作品/限定 #007"))},
 	} {
 		got := EmbyMovieDir(tc.embyDir, tc.code)
 		if got != tc.wantRel {
@@ -189,7 +189,7 @@ func TestEmbyMovieDir(t *testing.T) {
 		if filepath.Base(got) != nfo.FileStem(tc.code) {
 			t.Errorf("expected leaf dir to be %q, got %q", nfo.FileStem(tc.code), filepath.Base(got))
 		}
-		if tc.embyDir != "" && filepath.Dir(prefixDir) != tc.embyDir {
+		if tc.embyDir != "" && filepath.Dir(prefixDir) != filepath.Join(tc.embyDir, "Miyabi") {
 			t.Errorf("expected parent to be prefix under %q, got %q", tc.embyDir, prefixDir)
 		}
 
@@ -207,7 +207,7 @@ func TestEmbyMovieDirStaysWithinRoot(t *testing.T) {
 	for _, code := range []string{"../../ABC-001", `..\..\ABC-001`, "A/B-001", ".", "..", "..-001"} {
 		got := EmbyMovieDir(root, code)
 		rel, err := filepath.Rel(root, got)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.Dir(filepath.Dir(got)) != root {
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.Dir(filepath.Dir(got)) != filepath.Join(root, "Miyabi") {
 			t.Errorf("unsafe export path for %q: %s (%v)", code, got, err)
 		}
 	}

@@ -30,7 +30,7 @@ func TestExportUsesResolvedApplicationDefaults(t *testing.T) {
 		[]pan.File{{ID: "video-1", Name: "ABP-123.mp4"}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(wantDir, "ABP", doc.Code, doc.Code+".strm"))
+	data, err := os.ReadFile(filepath.Join(wantDir, "Miyabi", "ABP", doc.Code, doc.Code+".strm"))
 	if err != nil {
 		t.Fatal(err)
 	}

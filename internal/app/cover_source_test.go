@@ -66,7 +66,7 @@ func TestScrapeRejectsChangedVideoPositions(t *testing.T) {
 			if fixture.store.Client.Movie.GetX(ctx, input.MovieID).MetadataSnapshot != nil {
 				t.Fatal("invalid video committed a snapshot")
 			}
-			if _, err := os.Stat(filepath.Join(fixture.embyDir, "ABP", "ABP-123", "ABP-123.strm")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(fixture.embyDir, "Miyabi", "ABP", "ABP-123", "ABP-123.strm")); !os.IsNotExist(err) {
 				t.Fatalf("invalid video exported STRM: %v", err)
 			}
 		})

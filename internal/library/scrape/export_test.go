@@ -118,7 +118,7 @@ func TestExportLocalMovie_ScrapedRecordExportsMissingSidecars(t *testing.T) {
 	}
 
 	// Simulate fast STRM already written, but NFO and poster missing
-	aldnDir := filepath.Join(embyDir, "ALDN", "ALDN-613")
+	aldnDir := filepath.Join(embyDir, "Miyabi", "ALDN", "ALDN-613")
 	if err := os.MkdirAll(aldnDir, 0o755); err != nil {
 		t.Fatalf("mkdir aldn: %v", err)
 	}

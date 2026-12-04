@@ -18,7 +18,7 @@ func exportFixture(t *testing.T, f subtitleFixture, names ...string) string {
 	if len(names) == 0 {
 		names = []string{"ABP-123.strm"}
 	}
-	dir := filepath.Join(f.export, "ABP", "ABP-123")
+	dir := filepath.Join(f.export, "Miyabi", "ABP", "ABP-123")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestSubtitlePartNumberHandlesEdgeCases(t *testing.T) {
 
 func TestAutoChineseSupportsCloudExportedSTRMDirectory(t *testing.T) {
 	f := newSubtitleFixture(t, map[string]string{"/cn.srt": simplifiedSRT}, cnCandidate("/cn.srt", subtitlemeta.LangSimplifiedChinese))
-	exportDir := filepath.Join(f.export, "ABP", "ABP-123")
+	exportDir := filepath.Join(f.export, "Miyabi", "ABP", "ABP-123")
 	if err := os.MkdirAll(exportDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

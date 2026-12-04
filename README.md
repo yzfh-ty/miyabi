@@ -1,6 +1,6 @@
 # Miyabi Cookie
 
-本项目从 [Miyabi 的 `emby-proxy` 分支](https://github.com/yzfh-ty/miyabi/tree/5d1462ff7defecfaaf2995a55e363dd68f65e4e6) 独立维护。迁移基线是 `5d1462ff`，保留原有数据库结构、STRM 播放地址和导出目录格式。
+本项目从 [Miyabi 的 `emby-proxy` 分支](https://github.com/yzfh-ty/miyabi/tree/5d1462ff7defecfaaf2995a55e363dd68f65e4e6) 独立维护。迁移基线是 `5d1462ff`，保留原有数据库结构和 STRM 播放地址。
 
 在「设置 → 存储源」的 115 卡片中选择「扫码获取 Cookie」，选择目标客户端并生成二维码，再用 115 手机 App 扫码确认。已有 Cookie 也可选择「粘贴 Cookie」验证。登录后即可浏览并绑定目录。同一账号可以更新 Cookie，原目录绑定与 STRM 地址继续沿用。媒体扫描、临时目录整理、离线任务和 STRM 原画 302 播放均可使用该账号的 Cookie。先前仅使用 115 开放平台授权的账号需重新绑定同一账号的 Cookie，原目录、索引和播放地址会继续沿用。下文的发布镜像和部署示例来自原项目；本项目尚未发布独立镜像。
 
@@ -58,7 +58,7 @@ docker run -d \
 ```
 
 > [!NOTE]
-> Miyabi 生成的 `.strm`、`.nfo`、封面与自动下载的中文字幕默认输出在 `/app/data/emby`（对应宿主机 `/path/to/data/emby`）。在 Emby 中将该目录挂载为媒体库，并在 Miyabi「设置 → 输出目标」中配置 Emby 地址、API Key 以及开启「Emby 302 反代」（例如监听 `:8091`），客户端直接连接 `http://<服务器IP>:8091` 即可实现 302 直链播放。
+> Miyabi 生成的 `.strm`、`.nfo`、封面与自动下载的中文字幕默认输出在 `/app/data/emby`（对应宿主机 `/path/to/data/emby`）。将导出根目录挂载到 Emby（例如 `/media`）。云下载整理的影片单独建库，路径选 `/media/Miyabi`。每个 115 已刮削目录也可独立建库，路径选 `/media/<115 目录名>`，例如绑定 `/收藏/纪录片` 后选择 `/media/纪录片`。并在 Miyabi「设置 → 输出目标」中配置 Emby 地址、API Key 以及开启「Emby 302 反代」（例如监听 `:8091`），客户端直接连接 `http://<服务器IP>:8091` 即可实现 302 直链播放。
 
 ### 2. 使用 Docker Compose（推荐）
 

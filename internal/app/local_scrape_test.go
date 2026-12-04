@@ -45,7 +45,7 @@ func TestLocalSourceAutoCompleteScrapesAndExports(t *testing.T) {
 	}
 
 	videoRow := f.store.Client.File.Query().Where(file.MovieIDEQ(film.ID)).OnlyX(ctx)
-	movieDir := filepath.Join(f.embyDir, "ABP", "ABP-123")
+	movieDir := filepath.Join(f.embyDir, "Miyabi", "ABP", "ABP-123")
 	strm, err := os.ReadFile(filepath.Join(movieDir, "ABP-123.strm"))
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestLocalSourceInsideEmbyDirectoryIsNotReexported(t *testing.T) {
 	f := newPipelineFixture(t)
 	ctx := t.Context()
 	f.addCatalogueMovie(fixtureDetail())
-	root := filepath.Join(f.embyDir, "ABP", "ABP-123")
+	root := filepath.Join(f.embyDir, "Miyabi", "ABP", "ABP-123")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}

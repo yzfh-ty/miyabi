@@ -78,7 +78,7 @@ func newSubtitleFixture(t *testing.T, bodies map[string]string, candidates ...Ca
 // exportSTRM creates the single .strm a movie exported as one part has.
 func (f subtitleFixture) exportSTRM(t *testing.T) string {
 	t.Helper()
-	dir := filepath.Join(f.export, "ABP", "ABP-123")
+	dir := filepath.Join(f.export, "Miyabi", "ABP", "ABP-123")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}

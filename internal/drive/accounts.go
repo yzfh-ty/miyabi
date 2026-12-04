@@ -177,6 +177,9 @@ func (d *Drive) saveAccountMount(ctx context.Context, accountID string, mount mo
 		if len(download) > 0 {
 			dirs := directoryBindings{LibraryDirectory: download[0]}
 			dirs.PrescrapedDirectories = download[1:]
+			if err := checkSourceNames(ctx, tx.Client(), accountID, dirs.PrescrapedDirectories); err != nil {
+				return err
+			}
 			return database.SaveSetting(ctx, tx.Client(), "pan.download_directory."+accountID, dirs)
 		}
 		return nil

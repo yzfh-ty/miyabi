@@ -60,7 +60,7 @@ func TestScanRefreshesOutdatedPostersOnceWithoutDownloadingCovers(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	posterPath := filepath.Join(fixture.embyDir, "ABP", "ABP-123", "poster.jpg")
+	posterPath := filepath.Join(fixture.embyDir, "Miyabi", "ABP", "ABP-123", "poster.jpg")
 	if err := os.WriteFile(posterPath, oldPoster, 0o644); err != nil {
 		t.Fatal(err)
 	}

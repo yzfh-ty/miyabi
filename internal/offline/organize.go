@@ -660,7 +660,7 @@ func upsertOrganizedVideos(ctx context.Context, tx *ent.Tx, libSource domain.Lib
 	if err != nil {
 		return nil, nil, err
 	}
-	directory := path.Join(libSource.Directory.Path, filepath.ToSlash(export.EmbyMovieDir("", normalized)))
+	directory := path.Join(libSource.Directory.Path, filepath.ToSlash(export.MovieRelativeDir(normalized)))
 	fileIDs := make([]string, len(videos))
 	for i, video := range videos {
 		fileIDs[i] = video.ID

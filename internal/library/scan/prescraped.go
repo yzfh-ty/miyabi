@@ -80,9 +80,22 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 	if !safeComponent(source.AccountID) || !safeComponent(source.Directory.ID) {
 		return errors.New("invalid media root")
 	}
-	base := filepath.Join("已刮削", source.AccountID, source.Directory.ID)
+	base := source.Directory.Name
+	if err := export.ValidateSourceDirectory(base); err != nil {
+		return err
+	}
+	if err := r.scanner.exportMgr.WithConfig(func(active export.Config) error {
+		if active != cfg {
+			return errors.New("导出设置已变更")
+		}
+		return r.session.WithSource(ctx, func() error {
+			return export.PrepareImportRoot(ctx, r.scanner.db, cfg.EmbyDir, source.AccountID, source.Directory)
+		})
+	}); err != nil {
+		return err
+	}
 	r.payload.ScanID = uuid.NewString()
-	key := "pan.import.files." + base + "." + cfg.EmbyDir
+	key := "pan.import.files." + filepath.Join("已刮削", source.AccountID, source.Directory.ID) + "." + cfg.EmbyDir
 	old, _, err := database.LoadSetting[importFiles](ctx, r.scanner.db, key)
 	if err != nil {
 		return err
