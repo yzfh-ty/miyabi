@@ -229,6 +229,20 @@ func TestEmbyService_Ping(t *testing.T) {
 	}
 }
 
+func TestTranslatePathToWindowsEmby(t *testing.T) {
+	const local = "/app/data/emby"
+	for _, tc := range []struct{ local, target, want string }{
+		{local + "/IPX/IPX-123", `D:\Movies`, "D:/Movies/IPX/IPX-123"},
+		{local + "/IPX/IPX-123", `\\EmbyServer\Movies`, "//EmbyServer/Movies/IPX/IPX-123"},
+		{local, `D:\`, "D:/"},
+		{local, "/", "/"},
+	} {
+		if got := translatePath(tc.local, local, tc.target); got != tc.want {
+			t.Errorf("translate %q: got %q, want %q", tc.target, got, tc.want)
+		}
+	}
+}
+
 func TestEmbyService_NotifyUpdatedBatch(t *testing.T) {
 	receivedUpdates := make(chan []mediaUpdateItem, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

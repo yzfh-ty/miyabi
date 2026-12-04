@@ -270,14 +270,27 @@ func translatePath(localPath, localDir, mediaPath string) string {
 		return filepath.ToSlash(localPath)
 	}
 
-	mediaPath = strings.TrimRight(filepath.ToSlash(mediaPath), "/")
+	normalized := strings.ReplaceAll(mediaPath, `\`, "/")
+	if strings.HasPrefix(normalized, "//") || (len(normalized) > 1 && normalized[1] == ':') {
+		mediaPath = normalized
+	}
+	joinMediaPath := func(rel string) string {
+		joined := path.Join(mediaPath, rel)
+		if strings.HasPrefix(mediaPath, "//") {
+			return "/" + joined
+		}
+		if rel == "." && len(joined) == 2 && strings.HasSuffix(joined, ":") && strings.HasSuffix(mediaPath, "/") {
+			return joined + "/"
+		}
+		return joined
+	}
 	if localDir != "" {
 		cleanLocalDir := filepath.Clean(localDir)
 		rel, err := filepath.Rel(cleanLocalDir, localPath)
 		if err == nil {
 			slashRel := filepath.ToSlash(rel)
 			if slashRel != ".." && !strings.HasPrefix(slashRel, "../") {
-				return path.Join(mediaPath, slashRel)
+				return joinMediaPath(slashRel)
 			}
 		}
 		if absLocalDir, err1 := filepath.Abs(cleanLocalDir); err1 == nil {
@@ -285,7 +298,7 @@ func translatePath(localPath, localDir, mediaPath string) string {
 				if rel2, err3 := filepath.Rel(absLocalDir, absLocalPath); err3 == nil {
 					slashRel2 := filepath.ToSlash(rel2)
 					if slashRel2 != ".." && !strings.HasPrefix(slashRel2, "../") {
-						return path.Join(mediaPath, slashRel2)
+						return joinMediaPath(slashRel2)
 					}
 				}
 			}

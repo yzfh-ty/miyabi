@@ -576,3 +576,23 @@ func TestEmbyProxyStripsConditionalHeadersOnBaseHTMLPlayer(t *testing.T) {
 		t.Fatalf("cache headers not normalized: etag=%q cc=%q", rec.Header().Get("ETag"), rec.Header().Get("Cache-Control"))
 	}
 }
+
+func TestMapWindowsEmbyPathToLocal(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct {
+		remote, media string
+		ok            bool
+	}{
+		{`d:\MOVIES\IPX\IPX-123.strm`, `D:/Movies`, true},
+		{`\\server\movies\IPX\IPX-123.strm`, `//Server/Movies`, true},
+		{`D:/MoviesBackup/IPX/IPX-123.strm`, `D:/Movies`, false},
+		{`D:/Movies/../IPX/IPX-123.strm`, `D:/Movies`, false},
+		{`/MOVIES/IPX/IPX-123.strm`, `/movies`, false},
+		{`/IPX/IPX-123.strm`, `/`, true},
+	} {
+		got, ok := mapEmbyPathToLocal(tc.remote, tc.media, root)
+		if ok != tc.ok || ok && got != filepath.Join(root, "IPX", "IPX-123.strm") {
+			t.Errorf("map %q under %q: %q, %t", tc.remote, tc.media, got, ok)
+		}
+	}
+}

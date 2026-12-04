@@ -1,6 +1,7 @@
 package export
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -161,6 +162,24 @@ func TestWriteMedia_MultiVideoOrder(t *testing.T) {
 	}
 
 	movieDir := filepath.Join(embyDir, "STARS", "STARS-001")
+	shared, err := os.ReadFile(filepath.Join(movieDir, "STARS-001.nfo"))
+	if err != nil || len(shared) == 0 {
+		t.Fatalf("shared NFO missing: %v", err)
+	}
+	folderNFO := filepath.Join(movieDir, "movie.nfo")
+	body, err := os.ReadFile(folderNFO)
+	if err != nil || !bytes.HasPrefix(body, shared) || !bytes.HasSuffix(body, []byte(stackNFOMarker+"\n")) {
+		t.Fatalf("folder NFO does not carry exported metadata: %v", err)
+	}
+	if err := os.WriteFile(folderNFO, []byte("user NFO"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteMedia(Config{EmbyDir: embyDir, PublicURL: "http://localhost:8080", STRMToken: "tok"}, "STARS-001", doc, videos, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(folderNFO); err != nil || string(body) != "user NFO" {
+		t.Fatalf("custom folder NFO was changed: %v", err)
+	}
 	cd1Bytes, err := os.ReadFile(filepath.Join(movieDir, "STARS-001-cd1.strm"))
 	if err != nil {
 		t.Fatalf("cd1 strm missing: %v", err)
@@ -175,6 +194,22 @@ func TestWriteMedia_MultiVideoOrder(t *testing.T) {
 	}
 	if !strings.Contains(string(cd2Bytes), "vid-part2") {
 		t.Fatalf("expected cd2 strm to contain vid-part2, got %s", string(cd2Bytes))
+	}
+}
+
+func TestSingleSTRMExportIgnoresNonregularFolderNFO(t *testing.T) {
+	cfg := Config{EmbyDir: t.TempDir(), PublicURL: "http://localhost:8080"}
+	const code = "TEST-123"
+	dir := EmbyMovieDir(cfg.EmbyDir, code)
+	if err := os.MkdirAll(filepath.Join(dir, "movie.nfo"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	video := pan.File{ID: "original", Name: code + ".mp4"}
+	if _, err := WriteMedia(cfg, code, nfo.Movie{Code: code}, []pan.File{video}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, code+".strm")); err != nil {
+		t.Fatal(err)
 	}
 }
 

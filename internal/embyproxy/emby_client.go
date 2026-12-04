@@ -19,11 +19,11 @@ import (
 )
 
 const (
-	itemCacheTTL      = 60 * time.Second
-	maxItemCacheSize  = 2048
-	maxSTRMFileBytes  = 4096
-	maxEmbyBodyBytes  = 4 << 20
-	embyQueryTimeout  = 10 * time.Second
+	itemCacheTTL     = 60 * time.Second
+	maxItemCacheSize = 2048
+	maxSTRMFileBytes = 4096
+	maxEmbyBodyBytes = 4 << 20
+	embyQueryTimeout = 10 * time.Second
 )
 
 var authTokenPattern = regexp.MustCompile(`(?i)\bToken="([^"]+)"`)
@@ -266,16 +266,20 @@ func mapEmbyPathToLocal(embyPath, mediaPath, localDir string) (string, bool) {
 	if mediaPath == "" || localDir == "" {
 		return "", false
 	}
-	normEmby := strings.ReplaceAll(embyPath, "\\", "/")
-	normMedia := strings.TrimRight(strings.ReplaceAll(mediaPath, "\\", "/"), "/")
-	if normMedia == "" {
+	normEmby := strings.ReplaceAll(embyPath, `\`, "/")
+	normMedia := strings.ReplaceAll(mediaPath, `\`, "/")
+	windows := strings.HasPrefix(normMedia, "//") || (len(normMedia) > 1 && normMedia[1] == ':')
+	if !windows {
+		normEmby, normMedia = embyPath, mediaPath
+	}
+	normMedia = strings.TrimRight(normMedia, "/")
+	if len(normEmby) <= len(normMedia) || normEmby[len(normMedia)] != '/' {
 		return "", false
 	}
-	if normEmby != normMedia && !strings.HasPrefix(normEmby, normMedia+"/") {
-		return "", false
-	}
-	rel := strings.TrimLeft(strings.TrimPrefix(normEmby, normMedia), "/")
-	if rel == "" {
+	// Windows may return a different case for the configured root. Keep the
+	// spelling of the relative path for the local filesystem.
+	prefix, rel := normEmby[:len(normMedia)], normEmby[len(normMedia)+1:]
+	if (prefix != normMedia && !(windows && strings.EqualFold(prefix, normMedia))) || rel == "" {
 		return "", false
 	}
 	joined := filepath.Join(localDir, filepath.FromSlash(rel))
