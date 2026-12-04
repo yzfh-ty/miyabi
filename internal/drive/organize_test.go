@@ -165,13 +165,17 @@ func TestCloudOrganizeFiltersNamesAndResumes(t *testing.T) {
 	if _, err := d.OrganizeOffline(t.Context(), source, "20", "ABP-001", plan); err != nil || client.moves != 3 {
 		t.Fatalf("completed retry: moves=%d err=%v", client.moves, err)
 	}
-	// Once all qualifying videos are moved out, cleaning up the torrent folder
-	// removes the leftover container (and its small ad video) without touching staging root.
 	if err := d.CleanupStagingContainer(t.Context(), source, "30"); err != nil {
 		t.Fatal(err)
 	}
+	if _, exists := client.files["43"]; !exists {
+		t.Fatal("manual cleanup discarded a remaining small video")
+	}
+	if err := d.CleanupOrganizedTask(t.Context(), source, "30"); err != nil {
+		t.Fatal(err)
+	}
 	if _, exists := client.files["30"]; exists {
-		t.Fatal("emptied staging torrent folder was not cleaned up")
+		t.Fatal("known completed torrent folder was not cleaned up")
 	}
 	if _, exists := client.files["10"]; !exists {
 		t.Fatal("staging root itself was deleted")
@@ -309,6 +313,16 @@ func TestStagingPlanSelectsCompleteVideosIncludingSubdirectoriesAndSkipsReserved
 	}
 	if _, exists := client.files["82"]; exists {
 		t.Fatal("staging folder with only non-video junk was not deleted")
+	}
+	for _, name := range []string{"unmatched.ass", "audio.flac", "pending.mp4.part", "link.strm"} {
+		client.files["85"] = pan.File{ID: "85", ParentID: "10", Name: "Manual", IsDirectory: true}
+		client.files["86"] = pan.File{ID: "86", ParentID: "85", Name: name, Size: 1024, Complete: true}
+		if err := d.CleanupStagingContainer(t.Context(), source, "85"); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := client.files["86"]; !exists {
+			t.Fatalf("manual cleanup discarded %s", name)
+		}
 	}
 	// CleanupOrganizedTask trusts that 115 finished the download and deletes leftover ad clips
 	// even if Complete=false, as well as single leftover non-qualifying files.

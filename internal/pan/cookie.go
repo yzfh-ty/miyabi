@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -56,10 +57,10 @@ func (client *Client) cookieRequest(ctx context.Context, cookie, endpoint string
 	}
 	var body json.RawMessage
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return domain.E(domain.KindUpstream, "115 响应格式异常", nil)
+		return domain.E(domain.KindUpstream, fmt.Sprintf("115 响应格式异常 (%s %s%s)", method, req.URL.Hostname(), req.URL.EscapedPath()), nil)
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return domain.E(domain.KindUpstream, "115 响应格式异常", nil)
+		return domain.E(domain.KindUpstream, fmt.Sprintf("115 响应格式异常 (%s %s%s)", method, req.URL.Hostname(), req.URL.EscapedPath()), nil)
 	}
 	if string(envelope.State) != "true" && string(envelope.State) != "1" {
 		if strings.Contains(envelope.Error, "请先登录") {

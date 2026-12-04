@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/ppxb/miyabi/internal/domain"
 )
 
 const cookieFilesURL = "https://webapi.115.com"
@@ -70,7 +72,18 @@ func (c *Client) Delete(ctx context.Context, cookie, parent string, ids ...strin
 	for i, id := range ids {
 		form.Set("fid["+strconv.Itoa(i)+"]", id)
 	}
-	return c.cookieRequest(ctx, cookie, cookieFilesURL+"/rb/delete", form, MediaUserAgent, nil)
+	err := c.cookieRequest(ctx, cookie, cookieFilesURL+"/rb/delete", form, MediaUserAgent, nil)
+	var response *domain.HTTPError
+	if !errors.As(err, &response) || response.StatusCode != http.StatusMethodNotAllowed {
+		return err
+	}
+	// A 405 rejects the Web request before it can mutate anything. An
+	// unexpected body or timeout may arrive after the action took effect.
+	uid := cookieUserID(cookie)
+	if uid == "" {
+		return err
+	}
+	return c.cookieRequest(ctx, cookie, apiURL+"/android/rb/delete", url.Values{"user_id": {uid}, "file_ids": {strings.Join(ids, ",")}}, MediaUserAgent, nil)
 }
 
 func cookieUserID(cookie string) string {

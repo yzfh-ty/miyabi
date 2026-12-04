@@ -537,7 +537,7 @@ func (d *Drive) CleanupOrganizedTask(ctx context.Context, source domain.LibraryS
 // CleanupStagingContainer removes an untracked staging subdirectory (or
 // leftover non-qualifying file) after all qualifying videos inside it have been
 // moved out. It never touches the staging root itself and leaves the entry
-// intact if any qualifying video or in-progress video upload remains.
+// intact if any media or partially downloaded file remains.
 func (d *Drive) CleanupStagingContainer(ctx context.Context, source domain.LibrarySource, containerID string) error {
 	return d.cleanupStagingEntry(ctx, source, containerID, false)
 }
@@ -570,13 +570,20 @@ func (d *Drive) cleanupStagingEntry(ctx context.Context, source domain.LibrarySo
 			return nil
 		}
 		shouldKeepFile := func(entry pan.File) bool {
-			if !domain.IsVideo(entry.Name) {
-				return false
+			if trustTaskComplete {
+				return domain.IsVideo(entry.Name) && entry.Size >= domain.MinVideoSize
 			}
-			if entry.Size >= domain.MinVideoSize {
+			// Manually staged folders can contain unmatched media that we
+			// did not organize, including small videos and companion files.
+			ext := strings.ToLower(filepath.Ext(entry.Name))
+			if domain.IsMedia(entry.Name) || subtitlemeta.Format(ext) != "" {
 				return true
 			}
-			return !trustTaskComplete && !entry.Complete
+			switch ext {
+			case ".mp3", ".flac", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".wma", ".ape", ".part", ".tmp", ".crdownload", ".!qb", ".!ut":
+				return true
+			}
+			return false
 		}
 		if !info.IsDirectory {
 			if shouldKeepFile(info.File) {

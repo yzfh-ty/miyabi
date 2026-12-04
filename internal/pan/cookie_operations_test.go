@@ -201,6 +201,63 @@ func TestCookieFileOperations(t *testing.T) {
 	}
 }
 
+func TestCookieRecycleFallsBackOnlyOnMethodNotAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name, credential string
+		status           int
+		body             string
+		fallback         bool
+	}{
+		{"web rejected the method", "UID=42_test", http.StatusMethodNotAllowed, "", true},
+		{"no account ID", "fixture=account", http.StatusMethodNotAllowed, "", false},
+		{"non-JSON success response", "UID=42_test", http.StatusOK, "<html>unexpected response</html>", false},
+		{"rate limited", "UID=42_test", http.StatusTooManyRequests, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := New()
+			defer client.Close()
+			calls := 0
+			client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodPost || r.Header.Get("Cookie") != tc.credential {
+					t.Fatal("unexpected recycle request")
+				}
+				if err := r.ParseForm(); err != nil {
+					t.Fatal(err)
+				}
+				status, body := tc.status, tc.body
+				if calls == 1 {
+					if r.URL.Host != "webapi.115.com" || r.URL.Path != "/rb/delete" || r.PostForm.Get("pid") != "10" || r.PostForm.Get("fid[0]") != "30" {
+						t.Fatal("unexpected Web recycle endpoint or form")
+					}
+				} else {
+					if !tc.fallback || calls != 2 || r.URL.Host != "proapi.115.com" || r.URL.Path != "/android/rb/delete" || r.PostForm.Get("file_ids") != "30" || r.PostForm.Get("user_id") != "42" {
+						t.Fatal("unexpected App recycle endpoint or form")
+					}
+					status, body = http.StatusOK, `{"state":true}`
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+			}))
+			err := client.Delete(t.Context(), tc.credential, "10", "30")
+			if tc.fallback && (err != nil || calls != 2) || !tc.fallback && (err == nil || calls != 1) {
+				t.Fatalf("recycle: calls=%d, err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestCookieFormatErrorReportsOperationWithoutQuery(t *testing.T) {
+	client := New()
+	defer client.Close()
+	client.http.SetTransport(offlineRoundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<html>unexpected response</html>")), Header: make(http.Header)}, nil
+	}))
+	_, err := client.Info(t.Context(), "fixture=account", "123456789")
+	if err == nil || err.Error() != "115 响应格式异常 (GET webapi.115.com/files/get_info)" {
+		t.Fatalf("unexpected format error: %v", err)
+	}
+}
+
 func TestCookieFileInfoRetainsMountAncestry(t *testing.T) {
 	client := New()
 	defer client.Close()

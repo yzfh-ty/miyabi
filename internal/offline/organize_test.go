@@ -838,7 +838,7 @@ func TestStagingRemountClearsStaleRejected(t *testing.T) {
 	}
 }
 
-func TestStagingSubdirectoryOrganizesAndCleansUpEmptyFolder(t *testing.T) {
+func TestStagingSubdirectoryOrganizesAndPreservesRemainingMedia(t *testing.T) {
 	s, _, files, _ := cloudOfflineFixture(t)
 	// Remove default torrent folder from fixture and create:
 	// 1. An external dropped folder "80" (SSIS-888) with video + ad + subtitle.
@@ -857,8 +857,8 @@ func TestStagingSubdirectoryOrganizesAndCleansUpEmptyFolder(t *testing.T) {
 	if err := s.OrganizeStaging(t.Context()); err != nil {
 		t.Fatalf("OrganizeStaging subdir failed: %v", err)
 	}
-	if _, exists := files["80"]; exists {
-		t.Fatal("emptied staging subdirectory 80 was not cleaned up")
+	if files["82"].ParentID != "80" {
+		t.Fatal("small video was discarded or moved during manual staging cleanup")
 	}
 	if files["81"].Name != "SSIS-888.mp4" || files["81"].ParentID == "80" || files["81"].ParentID == "10" {
 		t.Fatalf("subdir video was not organized: %+v", files["81"])
