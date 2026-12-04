@@ -113,7 +113,11 @@ func (client *CookieClient) List(ctx context.Context, cookie, directoryID string
 	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
 	var result fileListWire
 	if err := client.client.cookieGET(ctx, cookie, apiURL+"/android/2.0/ufile/files?"+params.Encode(), &result); err != nil {
-		return FilePage{}, err
+		var response *domain.HTTPError
+		if offset != 0 || !errors.As(err, &response) || response.StatusCode != http.StatusMethodNotAllowed {
+			return FilePage{}, err
+		}
+		return client.listNaturalPage(ctx, cookie, directoryID, params, limit)
 	}
 	if result.Count == "" || strings.HasPrefix(result.Count.String(), "-") || result.Data == nil {
 		return FilePage{}, errors.New("invalid 115 file page")
@@ -124,6 +128,46 @@ func (client *CookieClient) List(ctx context.Context, cookie, directoryID string
 		}
 	}
 	return result.page(directoryID, offset)
+}
+
+// A blocked App listing can use the natural-sort endpoint for a complete page.
+// Never blend partial pages from endpoints with different ordering.
+// A one-entry request is used to inspect the directory path, not walk pages.
+func (client *CookieClient) listNaturalPage(ctx context.Context, cookie, dirID string, params url.Values, limit int) (FilePage, error) {
+	var result struct {
+		CID   json.Number `json:"cid"`
+		Count json.Number `json:"count"`
+		Path  []struct {
+			ID   json.Number `json:"cid"`
+			Name string      `json:"name"`
+		} `json:"path"`
+		Data []cookieFile `json:"data"`
+	}
+	if err := client.client.cookieGET(ctx, cookie, "https://aps.115.com/natsort/files.php?"+params.Encode(), &result); err != nil {
+		return FilePage{}, err
+	}
+	total, err := strconv.Atoi(result.Count.String())
+	if err != nil || total < len(result.Data) || result.Data == nil || result.CID.String() != dirID || len(result.Path) == 0 || result.Path[len(result.Path)-1].ID.String() != dirID {
+		return FilePage{}, errors.New("invalid 115 natural-sort page")
+	}
+	if len(result.Data) != total && (limit != 1 || len(result.Data) != 1) {
+		return FilePage{}, domain.E(domain.KindUpstream, "115 自然排序接口未返回完整目录", nil)
+	}
+	page := FilePage{Total: total, HasMore: len(result.Data) < total, Files: make([]File, 0, len(result.Data)), Path: make([]Directory, 0, len(result.Path))}
+	for _, dir := range result.Path {
+		page.Path = append(page.Path, Directory{ID: dir.ID.String(), Name: dir.Name})
+	}
+	for _, entry := range result.Data {
+		file, err := entry.file()
+		if err != nil {
+			return FilePage{}, err
+		}
+		if file.ParentID != dirID {
+			return FilePage{}, errors.New("invalid 115 directory entry")
+		}
+		page.Files = append(page.Files, file)
+	}
+	return page, nil
 }
 
 type cookieFile struct {

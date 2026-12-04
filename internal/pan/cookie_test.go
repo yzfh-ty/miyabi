@@ -63,3 +63,43 @@ func TestCookieAccountAndFilePage(t *testing.T) {
 		t.Fatal("expected listing authorization failure")
 	}
 }
+
+func TestCookieListFallbackAfter405(t *testing.T) {
+	client := New()
+	defer client.Close()
+	for _, test := range []struct {
+		name, body    string
+		offset, limit int
+		ok            bool
+	}{
+		{"complete", `{"state":true,"cid":"20","count":1,"path":[{"cid":0},{"cid":"20"}],"data":[{"fid":"41","cid":"20","n":"video.mp4","s":123,"sha":"hash","pc":"pick","sta":1}]}`, 0, 100, true},
+		{"partial", `{"state":true,"cid":"20","count":2,"path":[{"cid":"20"}],"data":[{"fid":"41","cid":"20"}]}`, 0, 100, false},
+		{"wrong parent", `{"state":true,"cid":"20","count":1,"path":[{"cid":"20"}],"data":[{"fid":"41","cid":"21"}]}`, 0, 100, false},
+		{"path probe", `{"state":true,"cid":"20","count":2,"path":[{"cid":"20"}],"data":[{"fid":"41","cid":"20","sta":1}]}`, 0, 1, true},
+		{"subsequent page", ``, 100, 100, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Header.Get("Cookie") != "fixture=account" || r.Header.Get("Authorization") != "" || r.URL.Query().Get("cid") != "20" {
+					t.Fatal("wrong directory request or authentication")
+				}
+				if calls == 1 {
+					return &http.Response{StatusCode: 405, Header: make(http.Header), Body: http.NoBody}, nil
+				}
+				if r.URL.Host != "aps.115.com" || r.URL.Path != "/natsort/files.php" {
+					t.Fatal("wrong natural-sort endpoint")
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(test.body))}, nil
+			}))
+			page, err := client.CookieOperations().List(t.Context(), "fixture=account", "20", test.offset, test.limit)
+			if test.ok && (err != nil || len(page.Files) != 1 || page.Files[0].ID != "41" || !page.Files[0].Complete || page.HasMore != (test.limit == 1)) || !test.ok && err == nil {
+				t.Fatalf("unexpected result: %+v, %v", page, err)
+			}
+			if test.offset > 0 && calls != 1 {
+				t.Fatal("mixed pagination order across endpoints")
+			}
+		})
+	}
+}

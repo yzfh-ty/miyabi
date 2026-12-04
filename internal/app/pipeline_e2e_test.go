@@ -745,3 +745,44 @@ func (f fixtureMetadata) Image(ctx context.Context, image domain.ImageCandidate)
 func (f fixtureMetadata) Fallback(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	return f.Resolve(ctx, ref)
 }
+
+func TestPaired115SourcePublishesSTRMBeforeScraping(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	f.drive.addDirectory("20", "0", "Staging")
+	if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "10", "20"); err != nil {
+		t.Fatal(err)
+	}
+	f.drive.addDirectory("11", "10", "ZZZ-999")
+	f.drive.addFile("101", "11", "ZZZ-999.mp4", 2<<30, []byte("video"))
+	f.runQueue(t)
+	filename := filepath.Join(export.EmbyMovieDir(f.embyDir, "ZZZ-999"), "ZZZ-999.strm")
+	body, err := os.ReadFile(filename)
+	if err != nil || export.ParseSTRMFileID(string(body)) != "101" {
+		t.Fatalf("missing STRM after metadata lookup failed: %v", err)
+	}
+	film := f.store.Client.Movie.Query().Where(movie.CodeEQ("ZZZ-999")).OnlyX(ctx)
+	if film.ScrapeStatus != movie.ScrapeStatusFailed {
+		t.Fatalf("scrape status = %s", film.ScrapeStatus)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(filename), "ZZZ-999.nfo")); !os.IsNotExist(err) {
+		t.Fatalf("metadata should remain pending after lookup failure: %v", err)
+	}
+	stamp := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(filename, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	detail := fixtureDetail()
+	detail.Code = "ZZZ-999"
+	f.addCatalogueMovie(detail)
+	if _, err := f.library.RescrapeMovie(ctx, film.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(filename), "ZZZ-999.nfo")); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(filename); err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("successful metadata scrape rewrote the existing STRM: %v", err)
+	}
+}

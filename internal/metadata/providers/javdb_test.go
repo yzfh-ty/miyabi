@@ -107,3 +107,11 @@ func TestJavDBRejectsAmbiguousYearVariants(t *testing.T) {
 		t.Fatalf("ambiguity not reported: %v", err)
 	}
 }
+
+func TestJavDBSearchMissIsMetadataNotFound(t *testing.T) {
+	provider := NewJavDB(&javdbStub{resolveErr: domain.E(domain.KindNotFound, "JavDB 未找到对应影片", nil)})
+	_, err := provider.Fetch(t.Context(), domain.MovieRef{Code: "ABP-123"})
+	if !errors.Is(err, metadata.ErrNotFound) {
+		t.Fatalf("search miss should allow other metadata matches: %v", err)
+	}
+}

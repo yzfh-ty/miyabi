@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
+	"github.com/ppxb/miyabi/internal/domain"
 )
 
 var webSearchBoxRe = regexp.MustCompile(`(?is)<a href="/v/([A-Za-z0-9]+)"[^>]*class="box".*?<div class="video-title"><strong>([^<]*)</strong>`)
@@ -31,6 +32,14 @@ func parseWebSearch(body string) []webSearchResult {
 		results = append(results, webSearchResult{id: id, code: code})
 	}
 	return results
+}
+
+func checkedWebSearch(body string) ([]webSearchResult, error) {
+	matches := parseWebSearch(body)
+	if len(matches) == 0 && (!strings.Contains(body, `class="movie-list`) || strings.Contains(body, `href="/v/`) || strings.Contains(body, `href='/v/`)) {
+		return nil, domain.E(domain.KindUpstream, "JavDB 返回了无法识别的搜索页面", nil)
+	}
+	return matches, nil
 }
 
 // ResolveMovieID resolves a catalogue number to a JavDB movie ID through the
@@ -60,7 +69,11 @@ func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, err
 				if err != nil {
 					return "", err
 				}
-				results = append(results, parseWebSearch(string(body))...)
+				matches, err := checkedWebSearch(string(body))
+				if err != nil {
+					return "", err
+				}
+				results = append(results, matches...)
 			}
 		}
 		for _, completed := range layers[:level+1] {
@@ -72,7 +85,7 @@ func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, err
 			}
 		}
 	}
-	return "", fmt.Errorf("catalogue number %s was not found on JavDB", layers[0][0])
+	return "", domain.E(domain.KindNotFound, "JavDB 未找到对应影片", nil)
 }
 
 func matchWebResults(results []webSearchResult, candidates []string, equivalent bool) (string, error) {

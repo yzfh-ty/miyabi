@@ -76,6 +76,12 @@ func (c *Client) fetchWebHTML(ctx context.Context, path string, params url.Value
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if response.StatusCode == http.StatusFound {
+			location, err := url.Parse(response.Header.Get("Location"))
+			if err == nil && (location.Host == "" || location.Hostname() == request.URL.Hostname()) && (location.Path == "/login" || location.Path == "/users/sign_in") {
+				return nil, domain.E(domain.KindUpstream, "JavDB 网页要求登录后查询", nil)
+			}
+		}
 		_, _ = io.CopyN(io.Discard, response.Body, 4096)
 		return nil, &HTTPError{StatusCode: response.StatusCode}
 	}

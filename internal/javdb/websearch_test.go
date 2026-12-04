@@ -1,6 +1,9 @@
 package javdb
 
-import "testing"
+import (
+	"github.com/ppxb/miyabi/internal/domain"
+	"testing"
+)
 
 const webSearchSample = `<div class="movie-list"><div class="item">
 <a href="/v/ZY5eq" class="box" title="SSIS-001">
@@ -29,5 +32,16 @@ func TestMatchWebResults(t *testing.T) {
 	dup := []webSearchResult{{id: "a", code: "ABP-123"}, {id: "b", code: "ABP-123"}}
 	if _, err := matchWebResults(dup, []string{"ABP-123"}, false); err == nil {
 		t.Fatal("expected ambiguity error")
+	}
+}
+
+func TestCheckedWebSearchDistinguishesEmptyAndUnrecognizedResults(t *testing.T) {
+	if results, err := checkedWebSearch(`<div class="movie-list"></div>`); err != nil || len(results) != 0 {
+		t.Fatalf("empty list: %v", err)
+	}
+	for _, body := range []string{`<form action="/users/sign_in"></form>`, `<div class="movie-list"><a href="/v/fixture">Unknown card</a></div>`} {
+		if _, err := checkedWebSearch(body); !domain.IsKind(err, domain.KindUpstream) {
+			t.Fatalf("unrecognized page: %v", err)
+		}
 	}
 }

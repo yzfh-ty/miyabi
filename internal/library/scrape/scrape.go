@@ -177,6 +177,11 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 	if current.ManualCode != input.ManualCode {
 		return domain.E(domain.KindConflict, "影片番号已纠正，请使用新的刮削任务", nil)
 	}
+	if isOrganizedSource(sess) {
+		if err := service.publishSTRM(ctx, sess, input.MetadataPayload); err != nil {
+			return err
+		}
+	}
 	if !input.MetadataReady {
 		if err := service.prepareMetadata(ctx, commit, job.ID, &input); err != nil {
 			return err
@@ -204,7 +209,9 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 		if err := service.subtitles.SyncExport(ctx, input.MovieID); err != nil {
 			slog.WarnContext(ctx, "export movie subtitles", "movie_id", input.MovieID, "error", err)
 		}
-		if queuer, ok := service.subtitles.(interface{ QueueLocal(context.Context, int, bool) error }); ok {
+		if queuer, ok := service.subtitles.(interface {
+			QueueLocal(context.Context, int, bool) error
+		}); ok {
 			if err := queuer.QueueLocal(ctx, input.MovieID, input.Rebuild); err != nil {
 				slog.WarnContext(ctx, "queue auto Chinese subtitle", "movie_id", input.MovieID, "error", err)
 			}

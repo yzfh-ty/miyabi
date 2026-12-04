@@ -30,6 +30,9 @@ func (s *JavDB) Media(ctx context.Context, url string) (domain.Media, error) {
 func (s *JavDB) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	code := codeid.Normalize(ref.Code)
 	id, err := s.catalogue.ResolveMovieID(ctx, code)
+	if domain.IsKind(err, domain.KindNotFound) {
+		return domain.MovieMetadata{}, metadata.ErrNotFound
+	}
 	if err != nil {
 		return domain.MovieMetadata{}, err
 	}
