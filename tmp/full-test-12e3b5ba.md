@@ -128,3 +128,9 @@ Emby 初次启动时，测试镜像的 `/config/config` 目录缺失，补齐后
 - 修复 Linux Miyabi 到 Windows Emby 的盘符与 UNC 路径映射，以及从远端媒体根 `/` 映射回本地导出目录。自动化测试覆盖路径分隔符、根路径大小写、相邻路径和越界路径。真实 Windows Emby 尚未联调。
 - 46 个 Go 测试包通过。最终镜像已部署到独立联调容器，115 登录与绑定、离线历史和 Emby 代理状态均通过。对照样本已移入本地回收站，Emby 保留 9 部真实测试影片。
 - 两个 FANZA 样本的请求错误已定位为测试网络将站点解析到 Fake-IP `198.18.0.0/15`，触发 Miyabi 的目标地址保护。通用 GraphQL 请求返回 200。应由测试环境提供可公开解析的 DNS 响应，再对失败样本做刮削复测。此结果仅确认 FANZA 的两个请求，不代表其他来源的错误原因相同。
+
+### 旁路由 FANZA DNS 修复
+
+- 测试容器经 Docker DNS、宿主机 `systemd-resolved` 使用旁路由 DNS。旁路由开启 OpenClash Fake-IP 和 DNS 重定向，FANZA 域名的 UDP 查询曾返回 `198.18.1.253`。测试时，公共 DNS 的 TCP 查询和 DoH 均返回 `35.190.118.88`。
+- 在旁路由现有 `/etc/openclash/custom/openclash_custom_overwrite.sh` 中追加 `api.video.dmm.co.jp` 单域名持久化过滤。最终表达式已通过本机 OpenClash 覆写校验，重启后过滤项从 22 条增至 23 条。旁路由和宿主机对 FANZA 均返回公网地址，对照域名仍返回 Fake-IP。原分流覆写脚本内容保留。原脚本备份位于 `backups/openclash-fanza.JLRQtNkU/`。
+- 复测两个受影响的真实样本。项目 FANZA 客户端均正常完成查询，结果为未命中。独立 Miyabi 容器的两条刮削任务均返回未找到可确认的资料，FANZA 查询错误为 0。本次改动解决 DNS 拦截，样本资料匹配状态未改变。
