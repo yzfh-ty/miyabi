@@ -282,6 +282,16 @@ func (d *Drive) organizeSession(ctx context.Context, source domain.LibrarySource
 // subtitles inside this download's reported output. Small auxiliary videos
 // remain untouched.
 func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySource, fileID, targetID, code string) ([]download.OrganizeFile, error) {
+	return d.planOrganizeOffline(ctx, source, fileID, targetID, code, false)
+}
+
+// PlanCompletedOfflineOutput requires all qualifying videos to be complete
+// before trusting the output of a download that 115 reported as failed.
+func (d *Drive) PlanCompletedOfflineOutput(ctx context.Context, source domain.LibrarySource, fileID, targetID, code string) ([]download.OrganizeFile, error) {
+	return d.planOrganizeOffline(ctx, source, fileID, targetID, code, true)
+}
+
+func (d *Drive) planOrganizeOffline(ctx context.Context, source domain.LibrarySource, fileID, targetID, code string, requireComplete bool) ([]download.OrganizeFile, error) {
 	sess, client, err := d.organizeSession(ctx, source, targetID)
 	if err != nil {
 		return nil, err
@@ -305,8 +315,11 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 			entry := queue[next]
 			if !entry.IsDirectory {
 				if domain.IsVideo(entry.Name) && entry.Size >= domain.MinVideoSize {
+					if requireComplete && !entry.Complete {
+						return nil, nil
+					}
 					videos = append(videos, entry)
-				} else if isOrganizeSubtitle(entry) {
+				} else if (!requireComplete || entry.Complete) && isOrganizeSubtitle(entry) {
 					subtitles = append(subtitles, entry)
 				}
 				continue
@@ -332,7 +345,11 @@ func (d *Drive) PlanOrganizeOffline(ctx context.Context, source domain.LibrarySo
 		}
 		plan := make([]download.OrganizeFile, 0, len(named)+len(subtitles))
 		for _, video := range named {
-			plan = append(plan, download.OrganizeFile{ID: video.ID, Name: video.Name})
+			planned := download.OrganizeFile{ID: video.ID, Name: video.Name}
+			if requireComplete {
+				planned.ParentID = video.ParentID
+			}
+			plan = append(plan, planned)
 		}
 		plan = append(plan, planOrganizeSubtitles(videos, named, subtitles, info.IsDirectory && len(videos) == 1)...)
 		if err := sess.checkSource(); err != nil {

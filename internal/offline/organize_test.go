@@ -472,6 +472,74 @@ func TestLegacyTasksRemainUsableAfterSelectingTwoDirectories(t *testing.T) {
 	}
 }
 
+func TestFailedOfflineDownloadUsesCompleteOutputBeforeSwitching(t *testing.T) {
+	for _, mode := range []string{"complete", "switch already queued", "already on 115", "incomplete", "missing output ID"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			s, client, files, moves := cloudOfflineFixture(t)
+			remote := pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusFailed, FileID: "30", DirectoryID: "10"}
+			client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+				return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{remote}}, nil
+			}
+			if mode == "already on 115" {
+				client.addOffline = func(context.Context, string, string, string) (string, error) { return "", pan.ErrOfflineExists }
+			}
+			item, err := s.AddForAccount(ctx, "100", "ABP-001", offlineHashA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "switch already queued" {
+				original := s.database.OfflineDownload.GetX(ctx, item.TaskID)
+				state := *original.Recovery
+				state.Action, state.NextHash = actionSwitch, offlineHashB
+				s.database.OfflineDownload.UpdateOneID(item.TaskID).SetRecovery(&state).ExecX(ctx)
+			}
+			if mode == "incomplete" {
+				entry := files["42"]
+				entry.Complete = false
+				files["42"] = entry
+			}
+			if mode == "missing output ID" {
+				remote.FileID = ""
+			}
+			var removed, replaced bool
+			client.removeOffline = func(context.Context, string, string) error { removed = true; return nil }
+			client.addOffline = func(context.Context, string, string, string) (string, error) {
+				replaced = true
+				return offlineHashB, nil
+			}
+			if err := s.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "switch already queued" {
+				saved := s.database.OfflineDownload.GetX(ctx, item.TaskID)
+				if *moves != 0 || saved.FileID != "30" || saved.Recovery.Action != "" || saved.Recovery.RemoteStatus != pan.OfflineStatusDone || len(saved.Recovery.OrganizeFiles) != 3 {
+					t.Fatal("completion and move plan were not saved before moving")
+				}
+				for _, planned := range saved.Recovery.OrganizeFiles {
+					if !planned.Subtitle && planned.ParentID != "30" {
+						t.Fatal("move plan lost the verified staging parent")
+					}
+				}
+				if err := s.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record := s.database.OfflineDownload.GetX(ctx, item.TaskID)
+			if mode == "incomplete" || mode == "missing output ID" {
+				if !removed || !replaced || currentHash(record) != offlineHashB || *moves != 0 || record.Recovery.Organized {
+					t.Fatal("unconfirmed output should leave files alone and switch candidates")
+				}
+				return
+			}
+			if removed || replaced || currentHash(record) != offlineHashA || len(record.Recovery.Attempts) != 1 ||
+				record.Status != offlinedownload.StatusDone || !record.Recovery.Organized || !record.Recovery.StagingCleaned || len(record.FileIds) != 2 || *moves != 3 {
+				t.Fatalf("expected complete original output to be organized: status=%s moves=%d", record.Status, *moves)
+			}
+		})
+	}
+}
+
 func TestOriginalDownloadOrganizesAndIndexesWithoutScrape(t *testing.T) {
 	s, client, files, moves := cloudOfflineFixture(t)
 	baseline := s.database.Task.Query().CountX(t.Context())

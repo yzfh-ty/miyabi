@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/domain/download"
 	"github.com/ppxb/miyabi/internal/drive"
+	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -51,7 +53,8 @@ func (c *remoteTaskCache) markComplete() {
 // submit handles duplicate history by inspecting its real output. Only a
 // terminal task with confirmed absent video content is removed, never files.
 // The caller holds the account/hash lock, never the shared Pan state lock.
-func (service *Service) submit(ctx context.Context, sess drive.Session, hash string, cache *remoteTaskCache) (pan.OfflineTask, error) {
+func (service *Service) submit(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery, cache *remoteTaskCache) (pan.OfflineTask, error) {
+	hash := currentHash(record)
 	infoHash, err := sess.AddOffline(ctx, "magnet:?xt=urn:btih:"+hash)
 	if err == nil {
 		return pan.OfflineTask{Hash: infoHash}, nil
@@ -75,6 +78,15 @@ func (service *Service) submit(ctx context.Context, sess drive.Session, hash str
 	}
 	if remote.FileID == "" {
 		return pan.OfflineTask{}, domain.E(domain.KindConflict, "网盘的历史任务未提供资源位置，请先在网盘客户端清理该任务记录", nil)
+	}
+	plan, err := service.completedFailedOutput(ctx, sess, record, state, remote)
+	if err != nil {
+		return pan.OfflineTask{}, err
+	}
+	if len(plan) > 0 {
+		state.OrganizeFiles = plan
+		remote.Status = pan.OfflineStatusDone
+		return remote, nil
 	}
 	present, err := service.remoteHasVideo(ctx, sess, remote.FileID)
 	if err != nil {

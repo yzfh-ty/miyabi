@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/domain/download"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
@@ -207,6 +208,14 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		}
 		remote.Status = pan.OfflineStatusDone
 	}
+	plan, err := service.completedFailedOutput(ctx, sess, record, record.Recovery, remote)
+	if err != nil {
+		return err
+	}
+	if len(plan) > 0 {
+		record.Recovery.OrganizeFiles = plan
+		remote.Status = pan.OfflineStatusDone
+	}
 	// Save the completion and any stable output ID before the remote move. Restart
 	// recovery can verify its location after 115 removes the completed offline task.
 	var organizedFiles []pan.File
@@ -346,6 +355,21 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		}
 	}
 	return nil
+}
+
+// A failed task can still have complete media. Use only the output ID from
+// that task in its current staging directory, never a folder name guess.
+func (service *Service) completedFailedOutput(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery, remote pan.OfflineTask) ([]download.OrganizeFile, error) {
+	source := sess.Source()
+	if remote.Status != pan.OfflineStatusFailed || remote.FileID == "" || state == nil || state.OrganizeTargetID == "" || !taskMatchesSource(record, &source) ||
+		(remote.DirectoryID != "" && remote.DirectoryID != record.DirectoryID) {
+		return nil, nil
+	}
+	plan, err := service.drive.PlanCompletedOfflineOutput(ctx, source, remote.FileID, state.OrganizeTargetID, record.Code)
+	if errors.Is(err, pan.ErrNotFound) || errors.Is(err, drive.ErrNoOrganizeVideos) {
+		return nil, nil
+	}
+	return plan, err
 }
 
 func (service *Service) markMissing(ctx context.Context, sess drive.Session, record *ent.OfflineDownload) error {

@@ -188,6 +188,17 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 	if err != nil {
 		return err
 	}
+	if found && state.Action == actionSwitch && !state.Manual && !state.RemovalStarted {
+		plan, err := s.completedFailedOutput(ctx, sess, record, state, remote)
+		if err != nil {
+			return err
+		}
+		if len(plan) > 0 {
+			state.OrganizeFiles = plan
+			record.Recovery = state
+			remote.Status = pan.OfflineStatusDone
+		}
+	}
 	if found && remote.Status == pan.OfflineStatusDone {
 		mount, err := s.currentMountFor(ctx, record)
 		if err != nil {
@@ -287,7 +298,7 @@ func (s *Service) resumeSubmission(ctx context.Context, sess drive.Session, reco
 	if err := sess.Commit(ctx, func(tx *ent.Tx) error { return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).Exec(ctx) }); err != nil {
 		return err
 	}
-	remote, err := s.submit(ctx, sess, hash, cache)
+	remote, err := s.submit(ctx, sess, record, state, cache)
 	if err != nil {
 		return err
 	}
