@@ -19,22 +19,30 @@ func (c *Client) MovieDetail(ctx context.Context, movieID string) (domain.MovieD
 		return domain.MovieDetail{}, errors.New("JavDB movie ID is required")
 	}
 
+	path := "/api/v4/movies/" + url.PathEscape(movieID)
+	if token, _ := c.categorySession.Load().(string); token != "" {
+		var data wireMovieData
+		if err := c.accountJSON(ctx, path, nil, &data, token); err == nil {
+			return movieDetailFromWire(ctx, data)
+		} else if !requiresWebFallback(err) {
+			return domain.MovieDetail{}, err
+		}
+	}
 	var data wireMovieData
 	if c.webFallback.Load() {
 		return c.movieDetailFromWeb(ctx, movieID)
 	}
-	if err := c.getJSON(
-		ctx,
-		"/api/v4/movies/"+url.PathEscape(movieID),
-		nil,
-		&data,
-	); err != nil {
+	if err := c.getJSON(ctx, path, nil, &data); err != nil {
 		if requiresWebFallback(err) {
 			c.webFallback.Store(true)
 			return c.movieDetailFromWeb(ctx, movieID)
 		}
 		return domain.MovieDetail{}, err
 	}
+	return movieDetailFromWire(ctx, data)
+}
+
+func movieDetailFromWire(ctx context.Context, data wireMovieData) (domain.MovieDetail, error) {
 	movie, err := movieFromWire(ctx, data.Movie.wireMovie)
 	if err != nil {
 		return domain.MovieDetail{}, err

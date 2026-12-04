@@ -42,9 +42,8 @@ func checkedWebSearch(body string) ([]webSearchResult, error) {
 	return matches, nil
 }
 
-// ResolveMovieID resolves a catalogue number to a JavDB movie ID through the
-// anonymous public search page, so JavDB can act as a normal scraping source
-// without an account.
+// ResolveMovieID resolves a catalogue number to a JavDB movie ID. A signed-in
+// account uses the official App API; anonymous requests use the public website.
 func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, error) {
 	layers := codeid.Layers(number)
 	if len(layers) == 0 {
@@ -65,11 +64,7 @@ func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, err
 					continue
 				}
 				queried[query] = true
-				body, err := c.fetchWebHTML(ctx, "/search", url.Values{"q": {query}, "f": {"all"}})
-				if err != nil {
-					return "", err
-				}
-				matches, err := checkedWebSearch(string(body))
+				matches, err := c.searchMovieCandidates(ctx, query)
 				if err != nil {
 					return "", err
 				}
@@ -86,6 +81,37 @@ func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, err
 		}
 	}
 	return "", domain.E(domain.KindNotFound, "JavDB 未找到对应影片", nil)
+}
+
+func (c *Client) searchMovieCandidates(ctx context.Context, query string) ([]webSearchResult, error) {
+	var authErr error
+	if token, _ := c.categorySession.Load().(string); token != "" {
+		var data struct {
+			Movies []wireMovieReference `json:"movies"`
+		}
+		authErr = c.accountJSON(ctx, "/api/v2/search", url.Values{"q": {query}}, &data, token)
+		if authErr == nil {
+			matches := make([]webSearchResult, 0, len(data.Movies))
+			for _, movie := range data.Movies {
+				id, code := strings.TrimSpace(movie.ID), strings.TrimSpace(movie.Number)
+				if id != "" && code != "" {
+					matches = append(matches, webSearchResult{id: id, code: code})
+				}
+			}
+			return matches, nil
+		}
+		if !requiresWebFallback(authErr) {
+			return nil, authErr
+		}
+	}
+	body, err := c.fetchWebHTML(ctx, "/search", url.Values{"q": {query}, "f": {"all"}})
+	if err == nil {
+		return checkedWebSearch(string(body))
+	}
+	if authErr != nil && ctx.Err() == nil {
+		return nil, authErr
+	}
+	return nil, err
 }
 
 func matchWebResults(results []webSearchResult, candidates []string, equivalent bool) (string, error) {

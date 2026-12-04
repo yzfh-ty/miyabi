@@ -82,6 +82,10 @@ func (c *Client) categoryJSON(ctx context.Context, path string, params url.Value
 	if token == "" {
 		return c.getJSON(ctx, path, params, dst)
 	}
+	return c.accountJSON(ctx, path, params, dst, token)
+}
+
+func (c *Client) accountJSON(ctx context.Context, path string, params url.Values, dst any, token string) error {
 	if err := c.waitRequest(ctx, time.Now().Add(maxRateLimitWait)); err != nil {
 		return err
 	}
@@ -100,10 +104,10 @@ func (c *Client) categoryJSON(ctx context.Context, path string, params url.Value
 		c.deferRequests(upstream.RetryAfter)
 	}
 	if requiresWebFallback(err) {
-		return domain.E(domain.KindUpstream, "JavDB 未授权分类访问，请在设置中重新登录或确认账号权限", nil)
+		return domain.E(domain.KindUpstream, "JavDB 未授权本次访问，请在设置中重新登录或确认账号权限", err)
 	}
 	if err != nil {
-		return fmt.Errorf("get authenticated JavDB category: %w", err)
+		return fmt.Errorf("get authenticated JavDB data: %w", err)
 	}
 	return nil
 }

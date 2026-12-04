@@ -23,6 +23,34 @@ func TestLoginAndCategorySession(t *testing.T) {
 				t.Error("unexpected login request")
 			}
 			fmt.Fprint(w, `{"success":1,"data":{"access_token":"fixture-session"}}`)
+		case "/api/v2/search", "/api/v4/movies/fixture":
+			if r.Header.Get("Authorization") != "Bearer "+token {
+				t.Error("missing official session")
+			}
+			if r.URL.Path == "/api/v2/search" {
+				if r.URL.Query().Get("q") == "ABP-999" {
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				if r.URL.Query().Get("q") == "SSIS-001" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if r.URL.Query().Get("q") != "ABP-123" {
+					t.Error("unexpected search query")
+				}
+				fmt.Fprint(w, `{"success":1,"data":{"movies":[{"id":"other","number":"ABP-124","score":"unreadable"},{"id":"fixture","number":"ABP-123"}]}}`)
+			} else {
+				fmt.Fprint(w, `{"success":1,"data":{"movie":{"id":"fixture","number":"ABP-123","title":"Fixture"}}}`)
+			}
+		case "/search":
+			if r.URL.Query().Get("q") != "SSIS-001" {
+				t.Error("unexpected fallback to anonymous search")
+			}
+			if r.Header.Get("Authorization") != "" {
+				t.Error("official session escaped to anonymous search")
+			}
+			fmt.Fprint(w, webSearchSample)
 		case "/api/v2/tags", "/api/v1/movies/tags":
 			if r.Header.Get("Authorization") != "Bearer "+token {
 				t.Error("missing session")
@@ -62,9 +90,26 @@ func TestLoginAndCategorySession(t *testing.T) {
 	if _, err = c.Browse(t.Context(), domain.BrowseOptions{Zone: domain.ZoneCensored, Page: 1, Limit: 20, Sort: "release", Order: "desc"}); err != nil {
 		t.Fatal(err)
 	}
+	id, err := c.ResolveMovieID(t.Context(), "ABP-123")
+	if err != nil || id != "fixture" {
+		t.Fatalf("authenticated search = %q, %v", id, err)
+	}
+	c.webFallback.Store(true)
+	detail, err := c.MovieDetail(t.Context(), id)
+	if err != nil || detail.Code != "ABP-123" || detail.Title != "Fixture" {
+		t.Fatalf("authenticated detail = %+v, %v", detail, err)
+	}
+	id, err = c.ResolveMovieID(t.Context(), "SSIS-001")
+	if err != nil || id != "ZY5eq" {
+		t.Fatalf("search after authentication rejection = %q, %v", id, err)
+	}
 	c.SetCategorySession("")
 	if _, err = c.Tags(t.Context(), domain.ZoneCensored); err != nil {
 		t.Fatal(err)
+	}
+	c.SetCategorySession(v)
+	if _, err = c.ResolveMovieID(t.Context(), "ABP-999"); err == nil {
+		t.Fatal("authenticated search must return the upstream rate limit")
 	}
 	if mirrorCalls != 1 {
 		t.Fatalf("anonymous mirror calls=%d", mirrorCalls)
