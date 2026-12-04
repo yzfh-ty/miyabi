@@ -12,7 +12,7 @@
     "lint:fix": "oxlint src tests --fix",
     "fmt": "oxfmt src tests vitest.config.ts",
     "fmt:check": "oxfmt src tests vitest.config.ts --check",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "node --input-type=module -e \"import { resolveConfig } from 'vite'; await resolveConfig({}, 'build')\" && tsc --noEmit"
   },
   "dependencies": {
     "@animate-ui/react": "^2.4.6",
