@@ -121,7 +121,7 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 				if r.URL.Query().Get("page") != "2" || r.URL.Query().Get("ac") != "task_lists" {
 					t.Fatal("incorrect offline page")
 				}
-				response = `{"state":true,"page_count":2,"tasks":[{"status":"2","percentDone":100,"delete_file_id":30,"wp_path_id":"10","info_hash":"test"},{"status":1,"percentDone":"4.5"},{"status":3}]}`
+				response = `{"state":true,"page_count":2,"tasks":[{"status":"2","percentDone":100,"delete_file_id":30,"wp_path_id":"10","info_hash":"test"},{"status":1,"percentDone":"4.5"},{"status":3,"delete_file_id":"","file_id":"","wp_path_id":""}]}`
 			}
 		default:
 			t.Fatal("unexpected upstream")
@@ -147,7 +147,7 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 		t.Fatal("offline add", e)
 	}
 	page, e := c.OfflineTasks(ctx, cookie, 2)
-	if e != nil || len(page.Tasks) != 3 || page.Tasks[0].FileID != "30" || page.Tasks[0].DirectoryID != "10" || page.Tasks[1].Status != OfflineStatusFailed || page.Tasks[2].Status != OfflineStatusRunning {
+	if e != nil || len(page.Tasks) != 3 || page.Tasks[0].FileID != "30" || page.Tasks[0].DirectoryID != "10" || page.Tasks[1].Status != OfflineStatusFailed || page.Tasks[2].Status != OfflineStatusRunning || page.Tasks[2].DirectoryID != "" || page.Tasks[2].FileID != "" {
 		t.Fatal("offline page", e)
 	}
 	if e = c.RemoveOffline(ctx, cookie, "test"); e != nil {

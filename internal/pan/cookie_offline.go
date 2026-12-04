@@ -43,6 +43,23 @@ func (c *CookieClient) AddOffline(ctx context.Context, cookie, uri, dir string) 
 func (c *CookieClient) RemoveOffline(ctx context.Context, cookie, hash string) error {
 	return c.client.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"task_del"}, "hash[0]": {hash}, "flag": {"0"}}, MediaUserAgent, nil)
 }
+
+// Older 115 tasks can use an empty string for an unknown file or directory ID.
+type offlineID string
+
+func (id *offlineID) UnmarshalJSON(data []byte) error {
+	if string(data) == `""` {
+		*id = ""
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(data, &n); err != nil {
+		return err
+	}
+	*id = offlineID(n.String())
+	return nil
+}
+
 func (c *CookieClient) OfflineTasks(ctx context.Context, cookie string, page int) (OfflinePage, error) {
 	var out struct {
 		PageCount json.Number `json:"page_count"`
@@ -50,9 +67,9 @@ func (c *CookieClient) OfflineTasks(ctx context.Context, cookie string, page int
 			Hash        string      `json:"info_hash"`
 			Status      json.Number `json:"status"`
 			Progress    json.Number `json:"percentDone"`
-			EntryID     json.Number `json:"delete_file_id"`
-			FileID      json.Number `json:"file_id"`
-			DirectoryID json.Number `json:"wp_path_id"`
+			EntryID     offlineID   `json:"delete_file_id"`
+			FileID      offlineID   `json:"file_id"`
+			DirectoryID offlineID   `json:"wp_path_id"`
 		} `json:"tasks"`
 	}
 	err := c.client.cookieGET(ctx, cookie, cookieOfflineURL+"/web/?ac=task_lists&page_size=30&page="+strconv.Itoa(page), &out)
@@ -83,7 +100,7 @@ func (c *CookieClient) OfflineTasks(ctx context.Context, cookie string, page int
 		if fileID == "0" {
 			fileID = ""
 		}
-		task, err := (offlineTaskWire{Hash: entry.Hash, Status: status, Progress: entry.Progress, FileID: fileID.String(), DirectoryID: entry.DirectoryID.String()}).task()
+		task, err := (offlineTaskWire{Hash: entry.Hash, Status: status, Progress: entry.Progress, FileID: string(fileID), DirectoryID: string(entry.DirectoryID)}).task()
 		if err != nil {
 			return OfflinePage{}, err
 		}
