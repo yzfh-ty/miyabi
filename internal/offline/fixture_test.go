@@ -23,6 +23,7 @@ import (
 )
 
 type panStub struct {
+	restartOffline func(string) error
 	drive.Client
 	account func(context.Context, string) (pan.Account, error)
 
@@ -357,4 +358,8 @@ func createDownload(db *ent.Client, input ent.OfflineDownload) *ent.OfflineDownl
 	return db.OfflineDownload.Create().SetCode(input.Code).
 		SetHash(input.Hash).SetInfoHash(input.InfoHash).SetAccountID(input.AccountID).SetDirectoryID(input.DirectoryID).
 		SetFileID(input.FileID).SetFileIds(input.FileIds).SetScanTaskID(input.ScanTaskID).SetAwaitingLocation(input.AwaitingLocation)
+}
+
+func (c *panStub) RestartOffline(ctx context.Context, cookie, hash string) error {
+	return c.restartOffline(hash)
 }

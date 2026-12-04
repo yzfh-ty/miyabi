@@ -95,3 +95,42 @@ func TestOpenSourceRejectsChangedMount(t *testing.T) {
 		t.Fatalf("read after unmount = %v, want ErrSourceChanged", err)
 	}
 }
+
+type partialSidecarClient struct{ *stubClient }
+
+func (partialSidecarClient) MetadataLinks(context.Context, string, []string) (map[string]string, error) {
+	return map[string]string{"3": "third", "1": "first"}, nil
+}
+func (partialSidecarClient) ReadMetadataLink(_ context.Context, address string, _ int64) ([]byte, error) {
+	return []byte(address), nil
+}
+func TestSidecarsUseSingleLookupOnlyForMissingID(t *testing.T) {
+	d, client := mountedTestDrive(t)
+	var singles int
+	client.readMetadata = func(_ context.Context, _ string, pc string, _ int64) ([]byte, error) {
+		singles++
+		if pc != "p2" {
+			t.Fatal(pc)
+		}
+		return []byte("second"), nil
+	}
+	sess, err := d.OpenSource(t.Context(), testSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.(*accountSession).client = partialSidecarClient{client}
+	items := []pan.File{{ID: "1", PickCode: "p1"}, {ID: "2", PickCode: "p2"}, {ID: "3", PickCode: "p3"}}
+	read, err := SidecarReader(t.Context(), sess, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"first", "second", "third"} {
+		body, err := read(items[i], 100)
+		if err != nil || string(body) != want {
+			t.Fatalf("sidecar %d mismatch %v", i, err)
+		}
+	}
+	if singles != 1 {
+		t.Fatal(singles)
+	}
+}

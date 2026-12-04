@@ -132,6 +132,24 @@ func (s *Service) recoverSource(ctx context.Context, source domain.LibrarySource
 		if !failed && !stalled {
 			continue
 		}
+		if failed && cfg.AutoSwitch {
+			if s.now().Before(state.RestartAt) {
+				continue
+			}
+			remote, ok := cache.get(record.InfoHash)
+			if ok && remote.CanRestart && remote.DirectoryID == record.DirectoryID {
+				if !cache.complete {
+					continue
+				}
+				handled, err := s.restartOriginal(ctx, source, record, prefs)
+				if err != nil {
+					errs = append(errs, err)
+				}
+				if handled {
+					continue
+				}
+			}
+		}
 		if !cfg.AutoSwitch {
 			if stalled && !state.Stalled {
 				if err := s.markStalled(ctx, record.ID); err != nil {
@@ -237,4 +255,52 @@ func (s *Service) deferAction(ctx context.Context, record *ent.OfflineDownload, 
 	}
 	s.tasks.NotifyOfflineChanged()
 	return cause
+}
+
+func (s *Service) restartOriginal(ctx context.Context, source domain.LibrarySource, observed *ent.OfflineDownload, prefs magnet.Preferences) (bool, error) {
+	unlock, err := s.lockTask(ctx, observed.ID)
+	if err != nil {
+		return true, err
+	}
+	defer unlock()
+	record, err := s.database.OfflineDownload.Get(ctx, observed.ID)
+	if err != nil {
+		return true, err
+	}
+	if record.Status != offlinedownload.StatusFailed || record.InfoHash != observed.InfoHash {
+		return true, nil
+	}
+	state := recovery(record, prefs)
+	if state.Action != "" {
+		return true, nil
+	}
+	now := s.now()
+	if now.Before(state.RestartAt) {
+		return true, nil
+	}
+	if state.RestartAttempts >= 3 {
+		return false, nil
+	}
+	sess, err := s.drive.OpenSource(ctx, source)
+	if err != nil {
+		return true, err
+	}
+	client, ok := sess.(interface {
+		RestartOffline(context.Context, string) error
+	})
+	if !ok {
+		return false, nil
+	}
+	submit := !state.RestartAt.IsZero()
+	if submit {
+		state.RestartAttempts++
+	}
+	state.RestartAt = now.Add(24 * time.Hour)
+	if err := sess.Commit(ctx, func(tx *ent.Tx) error { return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).Exec(ctx) }); err != nil {
+		return true, err
+	}
+	if submit {
+		return true, client.RestartOffline(ctx, record.InfoHash)
+	}
+	return true, nil
 }

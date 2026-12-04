@@ -33,7 +33,14 @@ func ReconcileScan(ctx context.Context, db *ent.Client, taskID int, payload *dom
 }
 
 func (r *scanRun) staleFiles() predicate.File {
-	stale := file.And(database.LibraryFiles(r.payload.Source), file.ScanIDNEQ(r.payload.ScanID))
+	if r.payload.CleanupDeferred {
+		return file.IDLT(0)
+	}
+	return file.And(r.scanScope(), file.ScanIDNEQ(r.payload.ScanID))
+}
+
+func (r *scanRun) scanScope() predicate.File {
+	stale := database.LibraryFiles(r.payload.Source)
 	if r.payload.TargetID != "" {
 		if r.payload.TargetFile {
 			stale = file.And(stale, file.FileIDEQ(r.payload.TargetID))

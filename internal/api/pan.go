@@ -37,8 +37,9 @@ type panFilesQuery struct {
 }
 
 type panDirectoryInput struct {
-	ID         string `json:"id" binding:"required,number"`
-	DownloadID string `json:"download_id,omitempty" binding:"omitempty,number"`
+	ID           string  `json:"id" binding:"required,number"`
+	PrescrapedID *string `json:"prescraped_id,omitempty"`
+	DownloadID   string  `json:"download_id,omitempty" binding:"omitempty,number"`
 }
 
 func panAccountsHandler(pan DriveManager) gin.HandlerFunc {
@@ -92,7 +93,11 @@ func panAccountSelectDirectoryHandler(pan DriveManager) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		directory, err := pan.SelectDirectoryForAccount(c.Request.Context(), uri.AccountID, input.ID, input.DownloadID)
+		dirs := []string{input.DownloadID}
+		if input.PrescrapedID != nil {
+			dirs = append(dirs, *input.PrescrapedID)
+		}
+		directory, err := pan.SelectDirectoryForAccount(c.Request.Context(), uri.AccountID, input.ID, dirs...)
 		respond(c, directory, err)
 	}
 }

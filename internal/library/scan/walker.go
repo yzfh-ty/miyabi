@@ -21,6 +21,7 @@ import (
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/syncx"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -39,11 +40,12 @@ func DefaultPacing(ctx context.Context) error {
 
 // Scanner encapsulates the dependencies required to execute library scan jobs.
 type Scanner struct {
-	driveSvc  *drive.Drive
-	db        *ent.Client
-	images    *mediaimage.Cache
-	tasksSvc  *tasks.Service
-	exportMgr *export.Manager
+	importLock syncx.ContextLock
+	driveSvc   *drive.Drive
+	db         *ent.Client
+	images     *mediaimage.Cache
+	tasksSvc   *tasks.Service
+	exportMgr  *export.Manager
 	// pace optionally delays pages for callers that need extra pacing; the
 	// drive transports throttle requests, so it stays nil unless provided.
 	pace     func(context.Context) error
@@ -89,6 +91,9 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	source := sess.Source()
 	payload.Source = source
 	run.session = sess
+	if extra := source.PrescrapedDirectory; extra != nil && source.Directory.ID == extra.ID {
+		return run.importPrescraped(ctx)
+	}
 	if payload.Scan.Stage == "reconciling" {
 		return run.reconcile(ctx)
 	}
@@ -148,6 +153,9 @@ func (r *scanRun) reconcile(ctx context.Context) error {
 		// Export repair, artwork checks and directory cleanup are long I/O.
 		// Keep them outside the drive commit lock so other accounts' writes and
 		// task claims do not wait behind this scan.
+		if err := r.checkCleanup(ctx); err != nil {
+			return err
+		}
 		if err := r.cleanupReassignedExports(ctx, expCfg); err != nil {
 			return err
 		}
@@ -348,50 +356,60 @@ func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error
 	var directoryVideos []Video
 	var sidecars []pan.File
 
-	err := drive.WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-		if r.scanner.pace != nil {
-			if err := r.scanner.pace(ctx); err != nil {
+	read := func() ([]pan.File, error) {
+		var entries []pan.File
+		err := drive.WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+			if r.scanner.pace != nil {
+				if err := r.scanner.pace(ctx); err != nil {
+					return pan.FilePage{}, err
+				}
+			}
+			page, err := r.session.List(ctx, directory.ID, offset)
+			if err != nil {
 				return pan.FilePage{}, err
 			}
-		}
-		page, err := r.session.List(ctx, directory.ID, offset)
-		if err != nil {
-			return pan.FilePage{}, err
-		}
-		if r.payload.Source.Directory.ID != "0" &&
-			!slices.ContainsFunc(page.Path, func(d pan.Directory) bool { return d.ID == r.payload.Source.Directory.ID }) {
-			return pan.FilePage{}, domain.E(domain.KindConflict, "该文件夹已移出媒体目录，请重新扫描", nil)
-		}
-		return page, nil
-	}, func(page pan.FilePage) (bool, error) {
-		for _, entry := range page.Files {
-			if r.seen[entry.ID] {
-				continue
+			if r.payload.Source.Directory.ID != "0" &&
+				!slices.ContainsFunc(page.Path, func(d pan.Directory) bool { return d.ID == r.payload.Source.Directory.ID }) {
+				return pan.FilePage{}, domain.E(domain.KindConflict, "该文件夹已移出媒体目录，请重新扫描", nil)
 			}
-			r.seen[entry.ID] = true
-			if entry.IsDirectory {
-				r.directories = append(r.directories, Directory{ID: entry.ID, Path: path.Join(directory.Path, entry.Name)})
-				r.payload.Scan.DirectoriesDiscovered++
-				continue
-			}
-			r.payload.Scan.FilesScanned++
-			if strings.EqualFold(path.Ext(entry.Name), ".nfo") {
-				sidecars = append(sidecars, entry)
-			}
-			if !domain.IsVideo(entry.Name) {
-				continue
-			}
-			r.payload.Scan.VideoFiles++
-			directoryVideos = append(directoryVideos, IdentifyVideo(entry))
+			return page, nil
+		}, func(page pan.FilePage) (bool, error) {
+			entries = append(entries, page.Files...)
+			return true, nil
+		})
+		return entries, err
+	}
+	entries, err := read()
+	if errors.Is(err, drive.ErrDirectoryIncomplete) {
+		if err := r.recordDirectoryRetry(ctx); err != nil {
+			return err
 		}
-		if !page.HasMore {
-			r.payload.Scan.DirectoriesScanned++
-		}
-		return true, nil
-	})
+		entries, err = read()
+	}
 	if err != nil {
 		return fmt.Errorf("scan %s: %w", directory.Path, err)
 	}
+	for _, entry := range entries {
+		if r.seen[entry.ID] {
+			continue
+		}
+		r.seen[entry.ID] = true
+		if entry.IsDirectory {
+			r.directories = append(r.directories, Directory{ID: entry.ID, Path: path.Join(directory.Path, entry.Name)})
+			r.payload.Scan.DirectoriesDiscovered++
+			continue
+		}
+		r.payload.Scan.FilesScanned++
+		if strings.EqualFold(path.Ext(entry.Name), ".nfo") {
+			sidecars = append(sidecars, entry)
+		}
+		if !domain.IsVideo(entry.Name) {
+			continue
+		}
+		r.payload.Scan.VideoFiles++
+		directoryVideos = append(directoryVideos, IdentifyVideo(entry))
+	}
+	r.payload.Scan.DirectoriesScanned++
 
 	if err := resolveDirectoryParts(ctx, r.scanner.db, r.payload.Source.AccountID, directory.Path, directoryVideos, sidecars); err != nil {
 		return err

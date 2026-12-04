@@ -15,6 +15,7 @@ import (
 // accountSession is a 115 account session backed by the account registry, with
 // its own token cache/refresh and credential/authorization version guards.
 type accountSession struct {
+	primaryRoot string
 	drive       *Drive
 	client      accountClient
 	provider    string
@@ -166,7 +167,7 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 		return zero, err
 	}
 	// Mount reports ok=false for a blank directory, so reject that here too.
-	if record.Directory.ID == "" || record.Directory.ID != s.source.Directory.ID {
+	if record.Directory.ID == "" || record.Directory.ID != s.source.Directory.ID && record.Directory.ID != s.primaryRoot {
 		return zero, ErrSourceChanged
 	}
 	value, err := useCredential(ctx, s, record, request)
@@ -278,4 +279,25 @@ func (s *accountSession) CommitAccount(ctx context.Context, fn func(tx *ent.Tx) 
 		return context.Canceled
 	}
 	return ent.WithTx(ctx, s.drive.database, fn)
+}
+
+func (s *accountSession) RestartOffline(ctx context.Context, hash string) error {
+	client, ok := s.client.(interface {
+		RestartOffline(context.Context, string, string) error
+	})
+	if !ok {
+		return domain.E(domain.KindInvalid, "此网盘不支持原任务重试", nil)
+	}
+	_, err := readAccount(ctx, s, func(cookie string) (bool, error) { return true, client.RestartOffline(ctx, cookie, hash) })
+	return err
+}
+
+func (s *accountSession) LifeEvents(ctx context.Context, after pan.LifeCursor) ([]pan.LifeEvent, error) {
+	client, ok := s.client.(interface {
+		LifeEvents(context.Context, string, pan.LifeCursor) ([]pan.LifeEvent, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	return readAccount(ctx, s, func(cookie string) ([]pan.LifeEvent, error) { return client.LifeEvents(ctx, cookie, after) })
 }

@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-
 	"net/url"
+	"strings"
 )
 
 func (c *Client) encryptedRequest(ctx context.Context, cookie, endpoint, ua string, payload map[string]string, target any) error {
@@ -79,4 +79,32 @@ func (c *Client) PlayURL(ctx context.Context, cookie, pc, ua string) ([]PlaySour
 		}
 	}
 	return out.Sources, nil
+}
+
+// MetadataLinks returns the URLs 115 supplied, keyed by file ID even if the server reorders them.
+func (c *Client) MetadataLinks(ctx context.Context, cookie string, picks []string) (map[string]string, error) {
+	var out map[string]struct {
+		URL json.RawMessage `json:"url"`
+	}
+	payload := map[string]string{"pickcode": strings.Join(picks, ",")}
+	if uid := cookieUserID(cookie); uid != "" {
+		payload["user_id"] = uid
+	}
+	if err := c.encryptedRequest(ctx, cookie, apiURL+"/app/chrome/downurl", MediaUserAgent, payload, &out); err != nil {
+		return nil, err
+	}
+	links := make(map[string]string, len(out))
+	for id, item := range out {
+		var link struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(item.URL, &link) == nil && link.URL != "" {
+			links[id] = link.URL
+		}
+	}
+	return links, nil
+}
+
+func (c *Client) ReadMetadataLink(ctx context.Context, address string, limit int64) ([]byte, error) {
+	return c.readSignedMetadata(ctx, address, limit)
 }

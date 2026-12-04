@@ -7,9 +7,10 @@ import (
 )
 
 type OfflineTask struct {
-	Hash     string
-	Status   int
-	Progress int
+	CanRestart bool
+	Hash       string
+	Status     int
+	Progress   int
 	// RawProgress retains sub-percent advances for stall detection.
 	RawProgress     float64
 	ProgressUnknown bool

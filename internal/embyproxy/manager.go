@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +27,13 @@ const (
 
 // Settings holds persisted configuration for the built-in Emby 302 reverse proxy.
 type Settings struct {
-	Enabled     bool   `json:"enabled"`
-	Listen      string `json:"listen"`
-	ServerURL   string `json:"server_url,omitempty"`
-	APIKey      string `json:"api_key,omitempty"`
-	ForceDirect *bool  `json:"force_direct,omitempty"`
-	DisableCORS *bool  `json:"disable_cors,omitempty"`
+	PublishedPort int    `json:"published_port,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	Listen        string `json:"listen"`
+	ServerURL     string `json:"server_url,omitempty"`
+	APIKey        string `json:"api_key,omitempty"`
+	ForceDirect   *bool  `json:"force_direct,omitempty"`
+	DisableCORS   *bool  `json:"disable_cors,omitempty"`
 }
 
 // Status combines persisted settings with live server runtime state.
@@ -55,6 +57,9 @@ func boolPtr(v bool) *bool { return &v }
 
 // Normalize trims fields, applies defaults, and validates listen/URL syntax.
 func (s *Settings) Normalize(mainListen string) error {
+	if s.PublishedPort < 0 || s.PublishedPort > 65535 {
+		return domain.E(domain.KindInvalid, "宿主机发布端口须在 1–65535 之间", nil)
+	}
 	s.Listen = strings.TrimSpace(s.Listen)
 	if s.Listen == "" {
 		s.Listen = DefaultListen
@@ -68,7 +73,11 @@ func (s *Settings) Normalize(mainListen string) error {
 		s.DisableCORS = boolPtr(true)
 	}
 
-	if _, _, err := net.SplitHostPort(s.Listen); err != nil {
+	_, listenPort, err := net.SplitHostPort(s.Listen)
+	if err == nil {
+		_, err = strconv.ParseUint(listenPort, 10, 16)
+	}
+	if err != nil {
 		return domain.E(domain.KindInvalid, fmt.Sprintf("反代监听地址格式无效: %s", s.Listen), err)
 	}
 	if mainListen != "" && s.Listen == mainListen {

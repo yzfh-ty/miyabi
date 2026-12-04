@@ -58,24 +58,25 @@ const (
 
 // App is the composition root assembling services, background workers, and the HTTP server.
 type App struct {
+	sources     *source.Service
 	subtitles   *subtitle.Service
 	cfg         *config.Config
-	logger        *slog.Logger
-	store         *database.Store
-	server        *http.Server
-	embyProxy     *embyproxy.Manager
-	pools         []*tasks.Pool
-	offline       *offline.Service
-	monitors      *monitor.Service
-	driveSvc      *drive.Drive
-	play          *playback.Service
-	catalogue     *catalogue.Service
-	metadata      *metadata.Service
-	embySvc       *emby.Service
-	library       *library.Service
-	export        *export.Manager
-	actorsSvc     *actors.Service
-	maintenance   *maintenance.Service
+	logger      *slog.Logger
+	store       *database.Store
+	server      *http.Server
+	embyProxy   *embyproxy.Manager
+	pools       []*tasks.Pool
+	offline     *offline.Service
+	monitors    *monitor.Service
+	driveSvc    *drive.Drive
+	play        *playback.Service
+	catalogue   *catalogue.Service
+	metadata    *metadata.Service
+	embySvc     *emby.Service
+	library     *library.Service
+	export      *export.Manager
+	actorsSvc   *actors.Service
+	maintenance *maintenance.Service
 }
 
 // New initializes all services, database connections, and registers task handlers.
@@ -301,25 +302,25 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		IdleTimeout:       60 * time.Second,
 	}
 
-	return &App{
+	return &App{sources: sourceSvc,
 		subtitles:   subtitleSvc,
 		cfg:         cfg,
-		logger:        logger,
-		store:         store,
-		server:        server,
-		embyProxy:     embyProxyMgr,
-		pools:         pools,
-		offline:       offlineSvc,
-		monitors:      monitorSvc,
-		driveSvc:      driveSvc,
-		play:          playSvc,
-		catalogue:     catalogueSvc,
-		metadata:      metadataSvc,
-		embySvc:       embySvc,
-		library:       libSvc,
-		export:        exportMgr,
-		actorsSvc:     actorsSvc,
-		maintenance:   maintenanceSvc,
+		logger:      logger,
+		store:       store,
+		server:      server,
+		embyProxy:   embyProxyMgr,
+		pools:       pools,
+		offline:     offlineSvc,
+		monitors:    monitorSvc,
+		driveSvc:    driveSvc,
+		play:        playSvc,
+		catalogue:   catalogueSvc,
+		metadata:    metadataSvc,
+		embySvc:     embySvc,
+		library:     libSvc,
+		export:      exportMgr,
+		actorsSvc:   actorsSvc,
+		maintenance: maintenanceSvc,
 	}, nil
 }
 
@@ -372,6 +373,10 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "sync 115 offline tasks", offlineSyncInterval, a.offline.Pending(), a.offline.Sync)
+	})
+	workers.Go(func() { tasks.RunPeriodic(ctx, a.logger, "115 life events", time.Minute, nil, a.pollLife) })
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "115 pre-scraped media", 30*time.Minute, nil, a.queuePrescraped)
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "organize 115 staging directory", stagingScanInterval, nil, a.offline.OrganizeStaging)

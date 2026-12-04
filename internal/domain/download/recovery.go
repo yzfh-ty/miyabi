@@ -44,6 +44,8 @@ type Recovery struct {
 	OrganizeError     string             `json:"organize_error,omitempty"`
 	Preferences       magnet.Preferences `json:"preferences"`
 	Attempts          []Attempt          `json:"attempts"`
+	RestartAttempts   int                `json:"restart_attempts,omitempty"`
+	RestartAt         time.Time          `json:"restart_at,omitempty"`
 	CurrentHash       string             `json:"current_hash"`
 	Action            string             `json:"action,omitempty"`
 	NextHash          string             `json:"next_hash,omitempty"`

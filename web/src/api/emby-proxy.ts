@@ -5,6 +5,7 @@ import { apiGet, apiPut } from '@/api/client'
 export type EmbyProxySettings = {
   enabled: boolean
   listen: string
+  published_port?: number
   server_url?: string
   api_key?: string
   force_direct?: boolean

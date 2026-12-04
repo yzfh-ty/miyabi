@@ -684,12 +684,16 @@ func TestPipelineRemovesMovieWhenDeletedFrom115(t *testing.T) {
 	delete(fixture.drive.contents, "101")
 	fixture.drive.mu.Unlock()
 
-	// 3. User clicks "Scan Media Library"
-	if _, err := fixture.library.StartScan(ctx); err != nil {
-		t.Fatal(err)
+	// Three stable full scans confirm a large disappearance before reconciliation.
+	for pass := 1; pass <= 3; pass++ {
+		if _, err := fixture.library.StartScan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		fixture.runQueue(t)
+		if pass < 3 && fixture.store.Client.File.Query().CountX(ctx) != 1 {
+			t.Fatalf("file cleared after only %d scans", pass)
+		}
 	}
-	fixture.runQueue(t)
-
 	// 4. Verify library movies page
 	page, err = fixture.library.Movies(ctx, 1, 20)
 	if err != nil || page.Total != 0 || len(page.Movies) != 0 {
@@ -784,5 +788,95 @@ func TestPaired115SourcePublishesSTRMBeforeScraping(t *testing.T) {
 	}
 	if info, err := os.Stat(filename); err != nil || !info.ModTime().Equal(stamp) {
 		t.Fatalf("successful metadata scrape rewrote the existing STRM: %v", err)
+	}
+}
+
+func TestPrescrapedMountImportAndRescan(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	lib := library.New(f.store.Client, f.driveService, f.tasks, f.images, library.Options{ExportManager: export.NewManager(export.Config{EmbyDir: f.embyDir, PublicURL: "http://localhost:8080"})})
+	f.drive.addDirectory("20", "0", "Staging")
+	f.drive.addDirectory("30", "0", "Imported")
+	f.drive.addDirectory("31", "30", "Film")
+	for _, id := range []string{"10", "20"} {
+		if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "10", "20", id); err == nil {
+			t.Fatalf("overlap accepted for %s", id)
+		}
+	}
+	if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "31", "20", "30"); err == nil {
+		t.Fatal("ancestor accepted")
+	}
+
+	f.drive.addFile("302", "31", "Movie.mkv", 1, []byte("v"))
+	f.drive.addFile("303", "31", "Movie.mp4", 1, []byte("v"))
+	f.drive.addFile("304", "31", "Movie.nfo", 3, []byte("nfo"))
+	f.drive.addFile("305", "31", "Movie.srt", 3, []byte("sub"))
+	f.drive.mu.Lock()
+	delete(f.drive.contents, "pc-305")
+	f.drive.mu.Unlock()
+	if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "10", "20", "30"); err != nil {
+		t.Fatal(err)
+	}
+	run := func(wantFailure bool) {
+		t.Helper()
+		if _, err := lib.StartScan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		failed := false
+		for {
+			job, err := f.tasks.Queue().Claim(ctx, []tasks.Kind{tasks.KindScan})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job == nil {
+				break
+			}
+			err = lib.Scan(ctx, *job)
+			if err != nil {
+				if !strings.Contains(err.Error(), "网盘侧车下载失败") {
+					t.Fatal(err)
+				}
+				failed = true
+			}
+			if e := f.tasks.Queue().Finish(ctx, job.ID, err); e != nil {
+				t.Fatal(e)
+			}
+		}
+		if failed != wantFailure {
+			t.Fatalf("partial failure=%v", failed)
+		}
+	}
+	run(true)
+	dir := filepath.Join(f.embyDir, "已刮削", "100", "30", "Film")
+	for _, name := range []string{"Movie.mkv.302.strm", "Movie.mp4.303.strm", "Movie.nfo"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Movie.nfo"), []byte("edited"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.drive.addFile("305", "31", "Movie.srt", 3, []byte("sub"))
+	run(false)
+	body, err := os.ReadFile(filepath.Join(dir, "Movie.nfo"))
+	if err != nil || string(body) != "edited" {
+		t.Fatal("rescan replaced existing NFO", err)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "Movie.srt")); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.tasksOfType(t, "scrape")) != 0 {
+		t.Fatal("pre-scraped import queued online scraping")
+	}
+	if _, _, err = f.driveService.OpenFileSource(ctx, "100", "30"); err != nil {
+		t.Fatal(err)
+	}
+	f.drive.addDirectory("31", "30", "Renamed")
+	run(false)
+	if _, err = os.Stat(filepath.Join(dir, "Movie.mkv.302.strm")); !os.IsNotExist(err) {
+		t.Fatal("renamed video retained stale STRM", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "Renamed", "Movie.mkv.302.strm")); err != nil {
+		t.Fatal(err)
 	}
 }

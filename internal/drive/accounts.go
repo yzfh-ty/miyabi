@@ -175,7 +175,11 @@ func (d *Drive) saveAccountMount(ctx context.Context, accountID string, mount mo
 			return pan.ErrUnauthorized
 		}
 		if len(download) > 0 {
-			return database.SaveSetting(ctx, tx.Client(), "pan.download_directory."+accountID, download[0])
+			dirs := directoryBindings{LibraryDirectory: download[0]}
+			if len(download) > 1 && download[1].ID != "" {
+				dirs.Prescraped = &download[1]
+			}
+			return database.SaveSetting(ctx, tx.Client(), "pan.download_directory."+accountID, dirs)
 		}
 		return nil
 	})
@@ -303,7 +307,8 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 		if record.Directory.ID != "" && record.Directory.AccountID == account.ID {
 			directory := record.Directory.LibraryDirectory
 			status.Directory = &directory
-			status.DownloadDirectory, err = d.downloadDirectory(ctx, id)
+			source, err := d.mountedSource(ctx, record.Directory)
+			status.DownloadDirectory, status.PrescrapedDirectory = source.DownloadDirectory, source.PrescrapedDirectory
 			if err != nil {
 				return nil, err
 			}

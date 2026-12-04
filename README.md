@@ -76,7 +76,7 @@ services:
       # 使用反向代理时可改为 "127.0.0.1:8080:8080"，仅监听宿主机回环地址
       - "8080:8080"
       # 内置 Emby 302 反代监听端口（可在 Web 界面「设置 → 输出目标」随时启停与修改）
-      - "8091:8091"
+      - "${MIYABI_EMBY_PUBLISHED_PORT:-8091}:8091"
     volumes:
       - /path/to/data:/app/data
     environment:
@@ -91,7 +91,7 @@ services:
 docker compose up -d
 ```
 
-启动后访问 `http://<服务器IP>:8080`。
+启动后访问 `http://<服务器IP>:8080`。自定义反代发布端口时，例如 CLI 使用 `-p 18091:8091`，或 Compose 启动前设置 `MIYABI_EMBY_PUBLISHED_PORT=18091`。在「设置 → 输出目标 → Emby 302 反代」保持容器监听 `:8091`，填写宿主机发布端口 `18091`，局域网客户端连接 `http://<服务器IP>:18091`。
 
 查看日志：
 

@@ -750,3 +750,43 @@ func TestRecoveryStopsSourceOnAccountAuthError(t *testing.T) {
 		t.Fatalf("second task should not have started after account auth failure: %+v", got2)
 	}
 }
+
+func TestOriginalRestartBudgetSurvivesTimeout(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	remote := r.remote[offlineHashA]
+	remote.Status = pan.OfflineStatusFailed
+	remote.CanRestart = true
+	r.remote[offlineHashA] = remote
+	calls := 0
+	r.client.restartOffline = func(hash string) error {
+		calls++
+		stored := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+		if hash != record.InfoHash || stored.Recovery.RestartAttempts != calls {
+			t.Fatal("restart budget was not persisted before request")
+		}
+		return context.DeadlineExceeded
+	}
+	r.poll(time.Minute)
+	if calls != 0 {
+		t.Fatal("first observation restarted download")
+	}
+	for i := 1; i <= 3; i++ {
+		r.now = r.now.Add(24 * time.Hour)
+		if err := r.s.Sync(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("restart %d: %v", i, err)
+		}
+		remote.CanRestart = false
+		r.remote[offlineHashA] = remote
+		r.poll(time.Minute)
+		if calls != i || len(r.events) != 1 {
+			t.Fatalf("task repeated or switched during grace period %v", r.events)
+		}
+		remote.CanRestart = true
+		r.remote[offlineHashA] = remote
+	}
+	r.poll(24 * time.Hour)
+	if calls != 3 {
+		t.Fatal("restart budget exceeded")
+	}
+}

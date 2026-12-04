@@ -48,13 +48,18 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if !record.authorized() {
 		return nil, pan.ErrUnauthorized
 	}
-	if record.Directory.ID != expected.Directory.ID {
-		return nil, ErrSourceChanged
-	}
-	downloadDirectory, err := d.downloadDirectory(ctx, expected.AccountID)
+	mounted, err := d.mountedSource(ctx, record.Directory)
 	if err != nil {
 		return nil, err
 	}
+	if mounted.Directory.ID == "" || (mounted.Directory.ID != expected.Directory.ID && (mounted.PrescrapedDirectory == nil || mounted.PrescrapedDirectory.ID != expected.Directory.ID)) {
+		return nil, ErrSourceChanged
+	}
+	if expected.PrescrapedDirectory != nil && expected.Directory.ID == expected.PrescrapedDirectory.ID && (mounted.PrescrapedDirectory == nil || mounted.PrescrapedDirectory.ID != expected.Directory.ID) {
+		return nil, ErrSourceChanged
+	}
+	downloadDirectory := mounted.DownloadDirectory
+	expected.PrescrapedDirectory = mounted.PrescrapedDirectory
 	if expected.DownloadDirectory != nil && (downloadDirectory == nil || expected.DownloadDirectory.ID != downloadDirectory.ID) {
 		return nil, ErrSourceChanged
 	}
@@ -67,8 +72,8 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 		expected.Provider = record.Provider
 	}
 	return &accountSession{
-		drive: d,
-
+		drive:       d,
+		primaryRoot: record.Directory.ID,
 		client:      client,
 		provider:    record.Provider,
 		accountID:   expected.AccountID,
@@ -100,6 +105,9 @@ func (d *Drive) OpenFileSource(ctx context.Context, accountID, rootID string) (S
 	source, ok, err := d.Mount(ctx, accountID)
 	if err != nil {
 		return nil, domain.LibrarySource{}, err
+	}
+	if ok && source.PrescrapedDirectory != nil && source.PrescrapedDirectory.ID == rootID {
+		source.Directory = *source.PrescrapedDirectory
 	}
 	if !ok || source.Directory.ID != rootID {
 		return nil, domain.LibrarySource{}, ErrSourceChanged

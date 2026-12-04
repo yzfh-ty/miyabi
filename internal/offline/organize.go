@@ -53,6 +53,14 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return s.organizeSources(ctx, sources, nil)
+}
+
+func (s *Service) OrganizeStagingSource(ctx context.Context, source domain.LibrarySource, roots map[string]bool) error {
+	return s.organizeSources(ctx, []domain.LibrarySource{source}, roots)
+}
+
+func (s *Service) organizeSources(ctx context.Context, sources []domain.LibrarySource, roots map[string]bool) error {
 	var errs []error
 	for _, source := range sources {
 		if source.DownloadDirectory == nil || source.DownloadDirectory.ID == source.Directory.ID {
@@ -140,7 +148,7 @@ func (s *Service) organizeStagingSources(ctx context.Context) error {
 			}
 			plans, err := s.drive.PlanStagingOrganizeFiltered(ctx, source, skipDirs, func(code string, file pan.File) bool {
 				return cancelledDuringUpload(cancelled, code, file.UploadTime)
-			})
+			}, roots)
 			if err != nil {
 				if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 					return

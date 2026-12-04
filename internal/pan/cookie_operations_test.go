@@ -67,7 +67,7 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 		}
 		var response string
 		switch r.URL.Host + r.URL.Path {
-		case "proapi.115.com/android/2.0/ufile/download", "proapi.115.com/android/2.0/video/play", "clouddownload.115.com/lixianssp/":
+		case "proapi.115.com/app/chrome/downurl", "proapi.115.com/android/2.0/ufile/download", "proapi.115.com/android/2.0/video/play", "clouddownload.115.com/lixianssp/":
 			if r.Method != "POST" {
 				t.Fatal("expected POST")
 			}
@@ -94,6 +94,11 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 			}
 			var data string
 			switch r.URL.Path {
+			case "/app/chrome/downurl":
+				if params["pickcode"] != "one,two,three" {
+					t.Fatal("incorrect batch parameters")
+				}
+				data = `{"3":{"url":{"url":"https://fixture.invalid/three"}},"1":{"url":{"url":"https://fixture.invalid/one"}}}`
 			case "/android/2.0/ufile/download":
 				if params["pick_code"] != "pick" || params["user_id"] != "42" || (r.UserAgent() != "Player" && r.UserAgent() != MediaUserAgent) {
 					t.Fatal("incorrect download parameters")
@@ -113,6 +118,13 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 			response = `{"state":true,"data":"` + cookieReply(t, key, data) + `"}`
 		case "clouddownload.115.com/web/":
 			if r.Method == "POST" {
+				if r.PostFormValue("ac") == "restart" {
+					if r.PostFormValue("info_hash") != "test" {
+						t.Fatal("wrong restart hash")
+					}
+					response = `{"state":true}`
+					break
+				}
 				if r.FormValue("flag") != "0" || r.FormValue("hash[0]") != "test" || r.FormValue("ac") != "task_del" {
 					t.Fatal("incorrect task removal")
 				}
@@ -121,7 +133,7 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 				if r.URL.Query().Get("page") != "2" || r.URL.Query().Get("ac") != "task_lists" {
 					t.Fatal("incorrect offline page")
 				}
-				response = `{"state":true,"page_count":2,"tasks":[{"status":"2","percentDone":100,"delete_file_id":30,"wp_path_id":"10","info_hash":"test"},{"status":1,"percentDone":"4.5"},{"status":3,"delete_file_id":"","file_id":"","wp_path_id":""}]}`
+				response = `{"state":true,"page_count":2,"tasks":[{"status":"2","percentDone":100,"delete_file_id":30,"wp_path_id":"10","info_hash":"test"},{"status":1,"available_actions":["retry"],"percentDone":"4.5"},{"status":3,"delete_file_id":"","file_id":"","wp_path_id":""}]}`
 			}
 		default:
 			t.Fatal("unexpected upstream")
@@ -149,6 +161,16 @@ func TestCookieMediaAndOfflineProtocol(t *testing.T) {
 	page, e := c.OfflineTasks(ctx, cookie, 2)
 	if e != nil || len(page.Tasks) != 3 || page.Tasks[0].FileID != "30" || page.Tasks[0].DirectoryID != "10" || page.Tasks[1].Status != OfflineStatusFailed || page.Tasks[2].Status != OfflineStatusRunning || page.Tasks[2].DirectoryID != "" || page.Tasks[2].FileID != "" {
 		t.Fatal("offline page", e)
+	}
+	if !page.Tasks[1].CanRestart || page.Tasks[0].CanRestart {
+		t.Fatal("incorrect restart capability")
+	}
+	if err := c.RestartOffline(ctx, cookie, "test"); err != nil {
+		t.Fatal(err)
+	}
+	links, err := c.MetadataLinks(ctx, cookie, []string{"one", "two", "three"})
+	if err != nil || len(links) != 2 || links["1"] != "https://fixture.invalid/one" || links["3"] != "https://fixture.invalid/three" {
+		t.Fatal("batch link mapping failed", err)
 	}
 	if e = c.RemoveOffline(ctx, cookie, "test"); e != nil {
 		t.Fatal(e)
@@ -295,5 +317,28 @@ func TestCookieFileInfoRetainsMountAncestry(t *testing.T) {
 	}
 	if _, err = c.Info(t.Context(), "fixture=account", "21"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("missing directory was not recognized")
+	}
+}
+
+func TestLifeResumesAtSameSecondAfterRestart(t *testing.T) {
+	client := New()
+	defer client.Close()
+	client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/behavior/detail" || r.URL.Query().Get("type") != "" {
+			t.Fatal("unexpected life request")
+		}
+		body := `{"state":true,"data":{"count":4,"list":[{"id":"12","file_id":"2","update_time":101,"type":20},{"id":11,"file_id":"1","update_time":100,"type":2}]}}`
+		if r.URL.Query().Get("offset") == "2" {
+			body = `{"state":true,"data":{"count":4,"list":[{"id":11,"file_id":"1","update_time":100,"type":2},{"id":10,"file_id":"1","update_time":100,"type":2}]}}`
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	}))
+	events, err := client.LifeEvents(t.Context(), "", LifeCursor{100, 10})
+	if err != nil || len(events) != 2 || events[0].ID != 11 || events[1].ID != 12 {
+		t.Fatal(events, err)
+	}
+	events, err = client.LifeEvents(t.Context(), "", events[1].LifeCursor)
+	if err != nil || len(events) != 0 {
+		t.Fatal(events, err)
 	}
 }

@@ -6,6 +6,11 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/drive"
+	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/tasks"
 )
 
 // Drive transports already throttle every page request, so the walker must not
@@ -38,4 +43,45 @@ func TestScannerPacingIsOptIn(t *testing.T) {
 			t.Fatalf("explicit pacing override: %v", err)
 		}
 	})
+}
+
+type changingPages struct {
+	drive.Session
+	firstPages  int
+	neverStable bool
+	source      domain.LibrarySource
+}
+
+func (s *changingPages) List(_ context.Context, _ string, offset int) (pan.FilePage, error) {
+	total := 2
+	if offset == 0 {
+		s.firstPages++
+	} else if s.firstPages == 1 || s.neverStable {
+		total = 3
+	}
+	id := "v1"
+	if offset != 0 {
+		id = "v2"
+	}
+	return pan.FilePage{Path: []pan.Directory{{ID: s.source.Directory.ID}}, Total: total, HasMore: offset == 0, Files: []pan.File{{ID: id, Name: "note.txt"}}}, nil
+}
+func TestDirectoryRetryDiscardsPartialEntries(t *testing.T) {
+	for _, unstable := range []bool{false, true} {
+		r := reconcileFixture(t, 0, 0)
+		sess := &changingPages{source: r.payload.Source, neverStable: unstable}
+		r.session = sess
+		r.seen = map[string]bool{}
+		err := r.indexDirectory(t.Context(), Directory{ID: r.payload.Source.Directory.ID, Path: "/Movies"})
+		if unstable != errors.Is(err, drive.ErrDirectoryIncomplete) || sess.firstPages != 2 || !r.payload.DirectoryRetried {
+			t.Fatal(err, sess.firstPages, r.payload.DirectoryRetried)
+		}
+		row := r.scanner.db.Task.GetX(t.Context(), r.taskID)
+		saved, e := tasks.DecodePayload[domain.ScanPayload](row.Payload)
+		if e != nil || !saved.DirectoryRetried {
+			t.Fatal("unstable scan marker missing from checkpoint")
+		}
+		if !unstable && (len(r.seen) != 2 || r.payload.Scan.FilesScanned != 2) {
+			t.Fatal("partial page was counted twice")
+		}
+	}
 }

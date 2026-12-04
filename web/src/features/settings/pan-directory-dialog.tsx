@@ -22,12 +22,14 @@ export function PanDirectoryDialog({
   provider = '115',
   directory,
   downloadDirectory,
+  prescrapedDirectory,
   children
 }: {
   accountID: string
   provider?: '115' | 'guangya'
   directory?: PanDirectory
   downloadDirectory?: PanDirectory
+  prescrapedDirectory?: PanDirectory
   children: ReactElement
 }) {
   const [open, setOpen] = useState(false)
@@ -53,6 +55,7 @@ export function PanDirectoryDialog({
           cloud={cloud}
           directory={directory}
           downloadDirectory={downloadDirectory}
+          prescrapedDirectory={prescrapedDirectory}
           onSelected={() => setOpen(false)}
         />
       </DialogContent>
@@ -67,6 +70,7 @@ function DirectoryPicker({
   cloud,
   directory,
   downloadDirectory,
+  prescrapedDirectory,
   onSelected
 }: {
   accountID: string
@@ -75,16 +79,21 @@ function DirectoryPicker({
   cloud: boolean
   directory?: PanDirectory
   downloadDirectory?: PanDirectory
+  prescrapedDirectory?: PanDirectory
   onSelected: () => void
 }) {
   const [location, setLocation] = useState({ id: initialID, page: 1 })
-  const [target, setTarget] = useState<'download' | 'organized'>('download')
+  const [target, setTarget] = useState<'download' | 'organized' | 'prescraped'>('download')
   const [staging, setStaging] = useState(downloadDirectory)
   const [organized, setOrganized] = useState(directory)
+  const [prescraped, setPrescraped] = useState(prescrapedDirectory)
   const files = usePanAccountFiles(accountID, location.id, location.page)
   const select = useSelectPanAccountDirectory(accountID)
   const mounted = location.id === mountedID
-  const unchanged = staging?.id === downloadDirectory?.id && organized?.id === directory?.id
+  const unchanged =
+    staging?.id === downloadDirectory?.id &&
+    organized?.id === directory?.id &&
+    prescraped?.id === prescrapedDirectory?.id
 
   function navigate(id: string, page = 1) {
     select.reset()
@@ -109,6 +118,8 @@ function DirectoryPicker({
       setStaging(chosen)
       setTarget('organized')
       navigate(organized?.id ?? '0')
+    } else if (target === 'prescraped') {
+      setPrescraped(chosen)
     } else {
       setOrganized(chosen)
       select.reset()
@@ -122,7 +133,8 @@ function DirectoryPicker({
           {(
             [
               ['download', '临时目录', staging],
-              ['organized', '整理后目录', organized]
+              ['organized', '整理后目录', organized],
+              ['prescraped', '已刮削目录（可选）', prescraped]
             ] as const
           ).map(([value, label, selected]) => (
             <Button
@@ -147,6 +159,15 @@ function DirectoryPicker({
             </Button>
           ))}
         </div>
+      ) : null}
+      {cloud && target === 'prescraped' && prescraped ? (
+        <Button
+          variant="outline"
+          disabled={select.isPending}
+          onClick={() => setPrescraped(undefined)}
+        >
+          解除已刮削目录绑定
+        </Button>
       ) : null}
       <DirectoryBreadcrumbs
         path={files.data?.path}
@@ -202,7 +223,12 @@ function DirectoryPicker({
               }
               onClick={chooseCurrent}
             >
-              选择为{target === 'download' ? '临时目录' : '整理后目录'}
+              选择为
+              {target === 'download'
+                ? '临时目录'
+                : target === 'organized'
+                  ? '整理后目录'
+                  : '已刮削目录'}
             </Button>
             <Button
               type="button"
@@ -216,7 +242,11 @@ function DirectoryPicker({
               onClick={() => {
                 if (staging && organized) {
                   select.mutate(
-                    { id: organized.id, download_id: staging.id },
+                    {
+                      id: organized.id,
+                      download_id: staging.id,
+                      prescraped_id: prescraped?.id ?? ''
+                    },
                     { onSuccess: onSelected }
                   )
                 }

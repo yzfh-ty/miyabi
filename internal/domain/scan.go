@@ -2,16 +2,18 @@ package domain
 
 // ScanPayload describes the stored JSON payload of a library scan task.
 type ScanPayload struct {
-	MovieID       int           `json:"movie_id,omitempty"`
-	Rebuild       bool          `json:"rebuild,omitempty"`
-	ScanID        string        `json:"scan_id,omitempty"`
-	Source        LibrarySource `json:"source"`
-	Scan          ScanProgress  `json:"scan"`
-	TargetID      string        `json:"target_id,omitempty"`
-	TargetPath    string        `json:"target_path,omitempty"`
-	TargetFile    bool          `json:"target_file,omitempty"`
-	OfflineTaskID int           `json:"offline_task_id,omitempty"`
-	Code          string        `json:"code,omitempty"`
+	CleanupDeferred  bool          `json:"cleanup_deferred,omitempty"`
+	DirectoryRetried bool          `json:"directory_retried,omitempty"`
+	MovieID          int           `json:"movie_id,omitempty"`
+	Rebuild          bool          `json:"rebuild,omitempty"`
+	ScanID           string        `json:"scan_id,omitempty"`
+	Source           LibrarySource `json:"source"`
+	Scan             ScanProgress  `json:"scan"`
+	TargetID         string        `json:"target_id,omitempty"`
+	TargetPath       string        `json:"target_path,omitempty"`
+	TargetFile       bool          `json:"target_file,omitempty"`
+	OfflineTaskID    int           `json:"offline_task_id,omitempty"`
+	Code             string        `json:"code,omitempty"`
 	// MetadataOnly keeps local scans from auto-completing metadata from sources.
 	MetadataOnly bool `json:"metadata_only,omitempty"`
 	// Incremental limits metadata work to still-pending movies.

@@ -3,6 +3,7 @@ package drive
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -50,7 +51,7 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 		status := AccountStatus{AccountID: accountID, Provider: session.provider, RateLimited: true}
 		if session.source.Directory.ID != "" {
 			status.Directory = &session.source.Directory
-			status.DownloadDirectory = session.source.DownloadDirectory
+			status.DownloadDirectory, status.PrescrapedDirectory = session.source.DownloadDirectory, session.source.PrescrapedDirectory
 		}
 		return status, nil
 	}
@@ -61,7 +62,7 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 	if record, err := d.accountRecord(ctx, accountID); err == nil && record.Directory.ID != "" && record.Directory.AccountID == account.ID {
 		directory := record.Directory.LibraryDirectory
 		status.Directory = &directory
-		status.DownloadDirectory = session.source.DownloadDirectory
+		status.DownloadDirectory, status.PrescrapedDirectory = session.source.DownloadDirectory, session.source.PrescrapedDirectory
 	}
 	d.storeAccountStatus(accountID, status, generation)
 	return status, nil
@@ -114,6 +115,9 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 	if err != nil {
 		return domain.LibraryDirectory{}, err
 	}
+	if len(downloadID) > 1 && downloadID[1] != "" && session.provider != Provider115 {
+		return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "已刮削目录仅支持 115", nil)
+	}
 	paired := len(downloadID) > 0 && downloadID[0] != ""
 	// API callers always pass downloadID. Omitted arguments remain compatible
 	// with legacy in-process callers, but cannot clear an existing pair.
@@ -141,7 +145,7 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 			Path: directoryPath(files.Path),
 		}
 	}
-	var downloadDirectory domain.LibraryDirectory
+	var downloadDirectory, prescraped domain.LibraryDirectory
 	if paired {
 		if session.provider != Provider115 {
 			return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "双目录下载整理仅支持 115", nil)
@@ -153,16 +157,39 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 		if err := validateDirectoryPair(staging, files, downloadID[0], directoryID); err != nil {
 			return domain.LibraryDirectory{}, err
 		}
+		prescrapedID := ""
+		if len(downloadID) > 1 {
+			prescrapedID = downloadID[1]
+		} else if session.source.PrescrapedDirectory != nil {
+			prescrapedID = session.source.PrescrapedDirectory.ID
+		}
+		if prescrapedID != "" {
+			if _, err := strconv.ParseUint(prescrapedID, 10, 64); err != nil {
+				return directory, domain.E(domain.KindInvalid, "已刮削目录 ID 无效", err)
+			}
+			page, err := session.browseFiles(ctx, prescrapedID, 0, 1)
+			if err != nil {
+				return directory, err
+			}
+			if validateDirectoryPair(page, staging, prescrapedID, downloadID[0]) != nil || validateDirectoryPair(page, files, prescrapedID, directoryID) != nil || page.Path[len(page.Path)-1].ID != prescrapedID {
+				return directory, domain.E(domain.KindInvalid, "已刮削目录必须与临时目录和整理后目录相互独立", nil)
+			}
+			prescraped = domain.LibraryDirectory{ID: prescrapedID, Name: page.Path[len(page.Path)-1].Name, Path: directoryPath(page.Path)}
+		}
 		downloadDirectory = domain.LibraryDirectory{ID: downloadID[0], Name: staging.Path[len(staging.Path)-1].Name, Path: directoryPath(staging.Path)}
 	}
 	record := mountRecord{AccountID: accountID, Provider: mountProvider, LibraryDirectory: directory}
-	if err := d.saveAccountMount(ctx, accountID, record, downloadDirectory); err != nil {
+	if err := d.saveAccountMount(ctx, accountID, record, downloadDirectory, prescraped); err != nil {
 		return domain.LibraryDirectory{}, err
 	}
 	// The library queues its scan from this event; a stored mount alone is silent.
 	// The mount above is already persisted, so a failure here is surfaced to the
 	// caller without rolling that change back.
-	if err := d.publishMount(ctx, domain.LibrarySource{Provider: mountProvider, AccountID: accountID, Directory: directory}); err != nil {
+	source := domain.LibrarySource{Provider: mountProvider, AccountID: accountID, Directory: directory}
+	if prescraped.ID != "" {
+		source.PrescrapedDirectory = &prescraped
+	}
+	if err := d.publishMount(ctx, source); err != nil {
 		return domain.LibraryDirectory{}, err
 	}
 	return directory, nil

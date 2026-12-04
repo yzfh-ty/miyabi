@@ -67,6 +67,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 	records, err := service.database.OfflineDownload.Query().Where(
 		offlinedownload.AccountIDEQ(source.AccountID),
 		offlinedownload.Or(offlinedownload.StatusEQ(offlinedownload.StatusRunning),
+			offlinedownload.And(offlinedownload.StatusEQ(offlinedownload.StatusFailed), offlinedownload.DirectoryIDIn(source.Directory.ID, source.OfflineDirectory().ID)),
 			offlinedownload.And(offlinedownload.StatusEQ(offlinedownload.StatusDone),
 				offlinedownload.DirectoryIDIn(source.Directory.ID, source.OfflineDirectory().ID), offlinedownload.ScanTaskIDEQ(0),
 				offlinedownload.Or(offlinedownload.FileIDNEQ(""), offlinedownload.AwaitingLocationEQ(true))))).
@@ -82,6 +83,9 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 	seen := make(map[string]bool)
 	var syncErrors []error
 	for _, record := range records {
+		if record.Status == offlinedownload.StatusFailed && (!cfg.AutoSwitch || record.Recovery != nil && record.Recovery.Exhausted) {
+			continue
+		}
 		if record.Recovery != nil && record.Recovery.Organized {
 			continue
 		}
@@ -106,12 +110,16 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 	cache := &remoteTaskCache{}
 	if len(wanted) > 0 {
 		page := 0
+		needComplete := false
 		if err := drive.WalkOfflinePages(ctx, func(page int) (pan.OfflinePage, error) {
 			return sess.OfflineTasks(ctx, page)
 		}, func(remote pan.OfflinePage) (bool, error) {
 			page++
 			for _, download := range remote.Tasks {
 				cache.record(download)
+				if _, ok := wanted[strings.ToLower(download.Hash)]; ok && download.CanRestart && cfg.AutoSwitch {
+					needComplete = true
+				}
 			}
 			if page >= remote.PageCount {
 				cache.markComplete()
@@ -135,7 +143,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 					syncErrors = append(syncErrors, err)
 				}
 			}
-			return len(wanted) > 0, nil
+			return len(wanted) > 0 || needComplete, nil
 		}); err != nil {
 			// Do not mark unseen tasks missing after an incomplete listing.
 			return errors.Join(append(syncErrors, fmt.Errorf("sync 115 offline tasks: %w", err))...)
@@ -143,6 +151,9 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 	}
 
 	for _, record := range wanted {
+		if record.Status == offlinedownload.StatusFailed {
+			continue
+		}
 		if err := service.markMissing(ctx, sess, record); err != nil {
 			syncErrors = append(syncErrors, err)
 		}
@@ -184,7 +195,7 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 	if record.Hash != observedHash || record.InfoHash != observedInfoHash {
 		return nil
 	}
-	if record.Status == offlinedownload.StatusCancelled || record.Status == offlinedownload.StatusFailed {
+	if record.Status == offlinedownload.StatusCancelled || record.Status == offlinedownload.StatusFailed && (record.Recovery == nil || record.Recovery.RestartAt.IsZero()) {
 		return nil
 	}
 	if record.Recovery != nil && record.Recovery.Action != "" {
@@ -265,7 +276,7 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		// A remote page may have started loading before another completion
 		// committed. Never regress terminal state or overwrite indexed files.
 		if current.Hash != record.Hash || current.InfoHash != record.InfoHash ||
-			current.Status == offlinedownload.StatusCancelled || current.Status == offlinedownload.StatusFailed || current.Status == offlinedownload.StatusDone && remote.Status != pan.OfflineStatusDone {
+			current.Status == offlinedownload.StatusCancelled || current.Status == offlinedownload.StatusFailed && (current.Recovery == nil || current.Recovery.RestartAt.IsZero()) || current.Status == offlinedownload.StatusDone && remote.Status != pan.OfflineStatusDone {
 			return nil
 		}
 		if current.Recovery != nil && current.Recovery.Action != "" {
@@ -424,6 +435,7 @@ func (service *Service) completeTask(ctx context.Context, tx *ent.Tx, record *en
 		state.Action, state.NextHash, state.Reason = "", "", ""
 		state.SubmissionStarted, state.RemovalStarted, state.Stalled, state.Exhausted = false, false, false, false
 		state.RetryAt, state.Failures = time.Time{}, 0
+		state.RestartAt, state.RestartAttempts = time.Time{}, 0
 		state.RemoteStatus, state.Progress = pan.OfflineStatusDone, 100
 		return tx.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusRunning).
 			SetProgress(100).SetFileID(fileID).SetAwaitingLocation(fileID == "").SetRecovery(state).ClearError().Exec(ctx)
@@ -449,6 +461,7 @@ func (service *Service) completeTask(ctx context.Context, tx *ent.Tx, record *en
 			state.Organized = true
 		}
 		state.Stalled, state.Exhausted = false, false
+		state.RestartAt, state.RestartAttempts = time.Time{}, 0
 		state.RemoteStatus, state.Progress = pan.OfflineStatusDone, 100
 		update.SetRecovery(state)
 	}

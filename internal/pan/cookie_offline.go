@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"slices"
 	"strconv"
 )
 
@@ -67,6 +68,7 @@ func (c *Client) OfflineTasks(ctx context.Context, cookie string, page int) (Off
 			Hash        string      `json:"info_hash"`
 			Status      json.Number `json:"status"`
 			Progress    json.Number `json:"percentDone"`
+			Actions     []string    `json:"available_actions"`
 			EntryID     offlineID   `json:"delete_file_id"`
 			FileID      offlineID   `json:"file_id"`
 			DirectoryID offlineID   `json:"wp_path_id"`
@@ -104,7 +106,12 @@ func (c *Client) OfflineTasks(ctx context.Context, cookie string, page int) (Off
 		if err != nil {
 			return OfflinePage{}, err
 		}
+		task.CanRestart = entry.Status == "1" && slices.Contains(entry.Actions, "retry")
 		result.Tasks = append(result.Tasks, task)
 	}
 	return result, nil
+}
+
+func (c *Client) RestartOffline(ctx context.Context, cookie, hash string) error {
+	return c.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"restart"}, "info_hash": {hash}}, MediaUserAgent, nil)
 }

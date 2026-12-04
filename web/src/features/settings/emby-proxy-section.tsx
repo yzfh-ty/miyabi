@@ -19,6 +19,7 @@ import { SettingRow, SettingsActions, SettingsLoading, SettingsSection } from '.
 
 interface EmbyProxyFormData {
   enabled: boolean
+  published_port: string
   listen: string
   server_url: string
   api_key: string
@@ -28,6 +29,7 @@ interface EmbyProxyFormData {
 
 function statusToFormData(status: EmbyProxyStatus): EmbyProxyFormData {
   return {
+    published_port: status.published_port ? String(status.published_port) : '',
     enabled: status.enabled,
     listen: status.listen || ':8091',
     server_url: status.server_url ?? '',
@@ -70,6 +72,7 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
   const [form, setForm] = useState<EmbyProxyFormData>(initial)
 
   const isDirty =
+    form.published_port !== initial.published_port ||
     form.enabled !== initial.enabled ||
     form.listen.trim() !== initial.listen.trim() ||
     form.server_url.trim() !== initial.server_url.trim() ||
@@ -77,6 +80,15 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
     form.force_direct !== initial.force_direct ||
     form.disable_cors !== initial.disable_cors
 
+  const port =
+    status.published_port ||
+    Number(status.listen_address?.split(':').at(-1) || status.listen.split(':').at(-1))
+  const clientAddress = port ? `http://${window.location.hostname}:${port}` : ''
+  const validPort =
+    !form.published_port ||
+    (/^\d+$/.test(form.published_port) &&
+      Number(form.published_port) > 0 &&
+      Number(form.published_port) <= 65535)
   const needsRetry = form.enabled && status.enabled && !status.running
   const disabled = updateProxy.isPending
 
@@ -95,12 +107,9 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
 
     updateProxy.mutate(
       {
+        ...initial,
         enabled: false,
-        listen: form.listen.trim() || ':8091',
-        server_url: form.server_url.trim(),
-        api_key: form.api_key.trim(),
-        force_direct: form.force_direct,
-        disable_cors: form.disable_cors
+        published_port: Number(initial.published_port)
       },
       {
         onSuccess: () => {
@@ -119,6 +128,7 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
     const listen = form.listen.trim() || ':8091'
     const payload: EmbyProxySettings = {
       enabled: form.enabled,
+      published_port: Number(form.published_port),
       listen,
       server_url: form.server_url.trim(),
       api_key: form.api_key.trim(),
@@ -192,6 +202,24 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
           </SettingRow>
 
           <SettingRow
+            title="宿主机发布端口（可选）"
+            description="填写 Docker 端口映射左侧的端口。留空使用监听端口。"
+          >
+            <Input
+              type="number"
+              min="1"
+              max="65535"
+              aria-label="宿主机发布端口"
+              value={form.published_port}
+              onChange={e => updateField('published_port', e.target.value)}
+            />
+          </SettingRow>
+          {status.running && clientAddress ? (
+            <SettingRow title="客户端访问地址" description="局域网播放器连接此地址访问 Emby">
+              <code>{clientAddress}</code>
+            </SettingRow>
+          ) : null}
+          <SettingRow
             title="上游 Emby 地址（可选）"
             description="留空自动复用上方「Emby」设置中的服务器地址；未开启 Emby 通知时也可单独填写"
           >
@@ -245,7 +273,7 @@ function EmbyProxyForm({ status, onSaved }: { status: EmbyProxyStatus; onSaved: 
           <SettingsActions>
             <Button
               type="button"
-              disabled={disabled || (!isDirty && !needsRetry)}
+              disabled={disabled || !validPort || (!isDirty && !needsRetry)}
               onClick={handleSave}
             >
               {updateProxy.isPending ? (

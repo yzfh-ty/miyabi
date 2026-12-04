@@ -248,7 +248,7 @@ func TestReconcileHoldsSourceLockOnlyForDatabaseCommit(t *testing.T) {
 	if err := run.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if notifications != 2 || !preparedOutsideLock || !committedUnderLock {
+	if notifications != 1 || !run.payload.CleanupDeferred || !preparedOutsideLock || !committedUnderLock {
 		t.Fatalf("notifications=%d prepared=%t committed=%t",
 			notifications, preparedOutsideLock, committedUnderLock)
 	}

@@ -266,6 +266,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 		}
 		next := state.NextHash
 		state.CurrentHash = next
+		state.RestartAttempts, state.RestartAt = 0, time.Time{}
 		state.Attempts[len(state.Attempts)-1].Reason = state.Reason
 		state.Attempts = append(state.Attempts, download.Attempt{Hash: next, StartedAt: s.now()})
 		state.Action, state.NextHash = actionSubmit, ""
