@@ -4,9 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
+
 	"net/url"
-	"strings"
 )
 
 func (c *CookieClient) encryptedRequest(ctx context.Context, cookie, endpoint, ua string, payload map[string]string, target any) error {
@@ -32,9 +31,8 @@ func (c *CookieClient) encryptedRequest(ctx context.Context, cookie, endpoint, u
 
 func videoPayload(cookie, pc string) map[string]string {
 	payload := map[string]string{"pick_code": pc}
-	req := http.Request{Header: http.Header{"Cookie": {cookie}}}
-	if uid, err := req.Cookie("UID"); err == nil {
-		payload["user_id"], _, _ = strings.Cut(uid.Value, "_")
+	if uid := cookieUserID(cookie); uid != "" {
+		payload["user_id"] = uid
 	}
 	return payload
 }

@@ -160,12 +160,13 @@ func TestCookieFileOperations(t *testing.T) {
 	defer client.Close()
 	c := client.CookieOperations()
 	ctx := t.Context()
-	const cookie = "fixture=account"
+	const cookie = "UID=42_fixture"
+	expectedHost := "webapi.115.com"
 	var expectedPath string
 	var expectedForm url.Values
 	var body string
 	client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "webapi.115.com" || r.URL.Path != expectedPath || r.Method != "POST" || r.Header.Get("Cookie") != cookie || r.Header.Get("Authorization") != "" {
+		if r.URL.Host != expectedHost || r.URL.Path != expectedPath || r.Method != "POST" || r.Header.Get("Cookie") != cookie || r.Header.Get("Authorization") != "" {
 			t.Fatal("unexpected file operation")
 		}
 		if err := r.ParseForm(); err != nil || r.PostForm.Encode() != expectedForm.Encode() {
@@ -180,16 +181,18 @@ func TestCookieFileOperations(t *testing.T) {
 		t.Fatal("mkdir", err)
 	}
 	body = `{"state":true}`
-	expectedPath = "/files/move"
-	expectedForm = url.Values{"pid": {"81"}, "fid[0]": {"41"}}
+	expectedHost = "proapi.115.com"
+	expectedPath = "/android/files/move"
+	expectedForm = url.Values{"to_cid": {"81"}, "ids": {"41"}, "user_id": {"42"}}
 	if err := c.Move(ctx, cookie, "41", "81"); err != nil {
 		t.Fatal(err)
 	}
-	expectedPath = "/files/batch_rename"
+	expectedPath = "/android/files/batch_rename"
 	expectedForm = url.Values{"files_new_name[41]": {"video.mkv"}}
 	if err := c.Rename(ctx, cookie, "41", "video.mkv"); err != nil {
 		t.Fatal(err)
 	}
+	expectedHost = "webapi.115.com"
 	expectedPath = "/rb/delete"
 	expectedForm = url.Values{"pid": {"10"}, "fid[0]": {"30"}}
 	body = `{"state":false,"errno":20018}`

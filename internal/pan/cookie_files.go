@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 const cookieFilesURL = "https://webapi.115.com"
@@ -51,10 +53,14 @@ func (c *CookieClient) CreateDirectory(ctx context.Context, cookie, parent, name
 	return Directory{ID: out.ID.String(), Name: name}, nil
 }
 func (c *CookieClient) Move(ctx context.Context, cookie, id, target string) error {
-	return c.client.cookieRequest(ctx, cookie, cookieFilesURL+"/files/move", url.Values{"fid[0]": {id}, "pid": {target}}, MediaUserAgent, nil)
+	form := url.Values{"ids": {id}, "to_cid": {target}}
+	if uid := cookieUserID(cookie); uid != "" {
+		form.Set("user_id", uid)
+	}
+	return c.client.cookieRequest(ctx, cookie, apiURL+"/android/files/move", form, MediaUserAgent, nil)
 }
 func (c *CookieClient) Rename(ctx context.Context, cookie, id, name string) error {
-	return c.client.cookieRequest(ctx, cookie, cookieFilesURL+"/files/batch_rename", url.Values{"files_new_name[" + id + "]": {name}}, MediaUserAgent, nil)
+	return c.client.cookieRequest(ctx, cookie, apiURL+"/android/files/batch_rename", url.Values{"files_new_name[" + id + "]": {name}}, MediaUserAgent, nil)
 }
 func (c *CookieClient) Delete(ctx context.Context, cookie, parent string, ids ...string) error {
 	if len(ids) == 0 {
@@ -65,4 +71,14 @@ func (c *CookieClient) Delete(ctx context.Context, cookie, parent string, ids ..
 		form.Set("fid["+strconv.Itoa(i)+"]", id)
 	}
 	return c.client.cookieRequest(ctx, cookie, cookieFilesURL+"/rb/delete", form, MediaUserAgent, nil)
+}
+
+func cookieUserID(cookie string) string {
+	req := http.Request{Header: http.Header{"Cookie": {cookie}}}
+	uid, err := req.Cookie("UID")
+	if err != nil {
+		return ""
+	}
+	id, _, _ := strings.Cut(uid.Value, "_")
+	return id
 }
