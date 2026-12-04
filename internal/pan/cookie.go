@@ -73,7 +73,7 @@ func (client *Client) cookieRequest(ctx context.Context, cookie, endpoint string
 				return domain.E(domain.KindRateLimited, "115 请求过于频繁，请稍后重试", nil)
 			case "10008":
 				return ErrOfflineExists
-			case "20018", "20009", "90008":
+			case "20018", "20009", "90008", "800001":
 				return ErrNotFound
 			}
 		}

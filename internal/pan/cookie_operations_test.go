@@ -219,8 +219,12 @@ func TestCookieFileInfoRetainsMountAncestry(t *testing.T) {
 				t.Fatal("wrong ancestor query")
 			}
 			body = `{"state":true,"cid":"21","count":1,"path":[{"cid":"0"},{"cid":"20"},{"cid":"21"}],"data":[{"fid":"41","pid":"21","fc":"1"}]}`
-		default:
+		case 2:
 			body = `{"state":false,"errno":990001}`
+		case 3:
+			body = `{"state":false,"errno":800001,"error":"目录不存在"}`
+		default:
+			t.Fatal("unexpected request after missing directory")
 		}
 		calls++
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
@@ -231,5 +235,8 @@ func TestCookieFileInfoRetainsMountAncestry(t *testing.T) {
 	}
 	if _, err = c.Info(t.Context(), "fixture=expired", "41"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal("expired file cookie was not recognized")
+	}
+	if _, err = c.Info(t.Context(), "fixture=account", "21"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("missing directory was not recognized")
 	}
 }
