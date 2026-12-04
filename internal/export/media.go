@@ -34,6 +34,10 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 
 	// 1. Write poster and fanart FIRST
 	posterName, fanartName := "poster.jpg", "fanart.jpg"
+	poster, err := landscapePoster(fanart, poster)
+	if err != nil {
+		return false, fmt.Errorf("prepare Emby primary image: %w", err)
+	}
 	if len(poster) > 0 {
 		if err := writer.write(posterName, poster); err != nil {
 			return writer.changed, fmt.Errorf("write poster: %w", err)

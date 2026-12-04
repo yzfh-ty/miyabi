@@ -498,9 +498,9 @@ func TestPipelineScansScrapesAndWritesSidecarsEndToEnd(t *testing.T) {
 		t.Fatalf("nfo references = poster %q fanart %q actors %d tags %d studio %+v", doc.Poster(), doc.Fanart, len(doc.Actors), len(doc.Tags), doc.Studio)
 	}
 	posterBytes, err := os.ReadFile(filepath.Join(embyMovieDir, "poster.jpg"))
-	poster, err2 := fixture.images.ReadURL(artwork.Poster)
+	poster, err2 := fixture.images.ReadURL(artwork.Fanart)
 	if err != nil || err2 != nil || !bytes.Equal(poster, posterBytes) {
-		t.Fatalf("local poster differs from cached poster: %v, %v", err, err2)
+		t.Fatalf("Emby primary image differs from the full cover: %v, %v", err, err2)
 	}
 
 	// The scan workflow reports the metadata chain as complete.

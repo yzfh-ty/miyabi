@@ -96,9 +96,9 @@ func TestScanRefreshesOutdatedPostersOnceWithoutDownloadingCovers(t *testing.T) 
 	if err != nil || bytes.Equal(poster, oldPoster) {
 		t.Fatalf("export still contains the old crop: %v", err)
 	}
-	want, err := fixture.images.ReadURL(*updated.Poster)
+	want, err := fixture.images.ReadURL(updated.Fanarts[0])
 	if err != nil || !bytes.Equal(poster, want) || notifications != 1 {
-		t.Fatalf("new poster was not exported and notified: notifications=%d, error=%v", notifications, err)
+		t.Fatalf("full cover was not exported and notified: notifications=%d, error=%v", notifications, err)
 	}
 	if !maps.Equal(calls, fixture.catalogue.calls) {
 		t.Fatalf("refresh fetched upstream metadata or images: before=%v after=%v", calls, fixture.catalogue.calls)
