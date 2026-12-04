@@ -84,6 +84,41 @@ func (c *embyClient) notify(ctx context.Context, cfg Config, updates []mediaUpda
 	return c.request(ctx, cfg, http.MethodPost, "/Library/Media/Updated", bytes.NewReader(body), "application/json", nil)
 }
 
+// refreshSTRM updates an existing entry by exact path. An unindexed STRM
+// will read its NFO when Emby discovers it through the directory notification.
+func (c *embyClient) refreshSTRM(ctx context.Context, cfg Config, mediaPath string) error {
+	lookup := url.Values{"Path": {mediaPath}, "Fields": {"Path"}, "Recursive": {"true"}, "IncludeItemTypes": {"Movie"}}
+	var result struct {
+		Items []struct{ ID, Path string }
+	}
+	if err := c.request(ctx, cfg, http.MethodGet, "/Items?"+lookup.Encode(), nil, "", &result); err != nil {
+		return err
+	}
+	for _, item := range result.Items {
+		if item.ID == "" || !sameMediaPath(item.Path, mediaPath) {
+			continue
+		}
+		// A normal refresh fills missing fields but preserves titles assigned at
+		// first scan from the STRM filename. Reload metadata from the NFO.
+		refresh := url.Values{"MetadataRefreshMode": {"FullRefresh"}, "ReplaceAllMetadata": {"true"}, "ImageRefreshMode": {"Default"}}
+		if err := c.request(ctx, cfg, http.MethodPost, "/Items/"+url.PathEscape(item.ID)+"/Refresh?"+refresh.Encode(), nil, "", nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sameMediaPath(actual, expected string) bool {
+	if actual == expected {
+		return true
+	}
+	expected = strings.ReplaceAll(expected, `\`, "/")
+	if strings.HasPrefix(expected, "//") || (len(expected) > 2 && expected[1:3] == ":/") {
+		return strings.EqualFold(strings.ReplaceAll(actual, `\`, "/"), expected)
+	}
+	return false
+}
+
 type personItem struct {
 	Name            string            `json:"Name"`
 	ID              string            `json:"Id"`

@@ -219,12 +219,41 @@ func (s *Service) sendBatch(ctx context.Context, cfg Config, localPaths []string
 			})
 		}
 	}
-
 	if len(updates) == 0 {
 		return nil
 	}
-
 	return s.client.notify(ctx, cfg, updates)
+}
+
+func (s *Service) refreshNFO(ctx context.Context, cfg Config, nfo string) error {
+	if _, err := os.Stat(nfo); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dir := filepath.Dir(nfo)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	stem := strings.TrimSuffix(filepath.Base(nfo), ".nfo")
+	for _, entry := range entries {
+		name, isSTRM := strings.CutSuffix(entry.Name(), ".strm")
+		disc, isDisc := strings.CutPrefix(name, stem+"-cd")
+		if !entry.Type().IsRegular() || !isSTRM || (name != stem && (!isDisc || disc == "" || strings.Trim(disc, "0123456789") != "")) {
+			continue
+		}
+		if mediaPath := translatePath(filepath.Join(dir, entry.Name()), cfg.LocalDir, cfg.MediaPath); mediaPath != "" {
+			if err := s.client.refreshSTRM(ctx, cfg, mediaPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func translatePath(localPath, localDir, mediaPath string) string {

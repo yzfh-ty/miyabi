@@ -128,6 +128,9 @@ func TestCoverCleanupOnlyBlocksUntilArtworkCheckpoint(t *testing.T) {
 		fixture.images, fixture.tasks, scrapePkg.Dependencies{
 			ExportManager: export.NewManager(export.Config{EmbyDir: fixture.embyDir, PublicURL: "http://127.0.0.1:8080"}),
 			MediaNotifier: coverExportProbe{onUpdated: func(_ context.Context, path string) error {
+				if filepath.Ext(path) == ".nfo" {
+					path = filepath.Dir(path)
+				}
 				for _, name := range []string{"ABP-123.strm", "ABP-123.nfo", "poster.jpg", "fanart.jpg"} {
 					if _, err := os.Stat(filepath.Join(path, name)); err != nil {
 						return err

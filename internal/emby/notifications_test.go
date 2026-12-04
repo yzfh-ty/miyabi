@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -359,5 +360,84 @@ func TestNotificationTransactionsAndConcurrentUpdates(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestNFORefreshTargetsExistingSTRMAndRetries(t *testing.T) {
+	var updates, refreshes atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Library/Media/Updated":
+			updates.Add(1)
+		case r.Method == http.MethodGet && r.URL.Path == "/Items":
+			if query.Get("Recursive") != "true" || query.Get("IncludeItemTypes") != "Movie" {
+				t.Errorf("unexpected Emby lookup: %s", r.URL.RawQuery)
+			}
+			switch query.Get("Path") {
+			case "/media/ABP-123/ABP-123.strm":
+				fmt.Fprint(w, `{"Items":[{"Id":"target","Path":"/media/ABP-123/ABP-123.strm"},{"Id":"other","Path":"/media/ABP-123/unrelated.strm"}]}`)
+			case "/media/ABP-123/ABP-123-cd2.strm":
+				fmt.Fprint(w, `{"Items":[]}`)
+			default:
+				t.Errorf("unexpected media path: %q", query.Get("Path"))
+			}
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/Items/target/Refresh":
+			if query.Get("MetadataRefreshMode") != "FullRefresh" || query.Get("ReplaceAllMetadata") != "true" || query.Get("ImageRefreshMode") != "Default" {
+				t.Errorf("unexpected refresh parameters: %s", r.URL.RawQuery)
+			}
+			refreshes.Add(1)
+			if fail.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	store, err := database.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	root := t.TempDir()
+	dir := filepath.Join(root, "ABP-123")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ABP-123.nfo", "ABP-123.strm", "ABP-123-cd2.strm", "unrelated-cd1.strm", "ABP-123-cdextra.strm"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := Config{Enabled: true, ServerURL: server.URL, APIKey: "fixture", LocalDir: root, MediaPath: "/media"}
+	s := notificationService(t, store.Client, cfg)
+	if err := s.NotifyUpdated(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NotifyUpdated(t.Context(), filepath.Join(dir, "ABP-123.nfo")); err != nil {
+		t.Fatal(err)
+	}
+	s.flushNotifications(t.Context())
+	for _, row := range store.Client.EmbyNotification.Query().AllX(t.Context()) {
+		if row.Attempts != 1 || row.LastError == "" {
+			t.Fatalf("refresh failure not saved for retry: %v", row)
+		}
+	}
+	if count := store.Client.EmbyNotification.Query().CountX(t.Context()); count != 1 {
+		t.Fatalf("pending notifications = %d", count)
+	}
+	fail.Store(false)
+	if err := s.RetryPending(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.flushNotifications(t.Context())
+	if updates.Load() != 1 || refreshes.Load() != 2 || store.Client.EmbyNotification.Query().CountX(t.Context()) != 0 {
+		t.Fatalf("retry did not finish: updates=%d refreshes=%d", updates.Load(), refreshes.Load())
 	}
 }

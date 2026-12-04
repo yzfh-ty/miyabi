@@ -158,11 +158,15 @@ func (s *Service) flushNotifications(ctx context.Context) {
 	if len(rows) == notificationPageSize {
 		defer s.wake()
 	}
-	var valid, stale []*ent.EmbyNotification
+	var valid, stale, metadata []*ent.EmbyNotification
 	var paths []string
 	for _, row := range rows {
 		if !inLocalDir(row.Path, cfg.LocalDir) {
 			stale = append(stale, row)
+			continue
+		}
+		if filepath.Ext(row.Path) == ".nfo" {
+			metadata = append(metadata, row)
 			continue
 		}
 		valid = append(valid, row)
@@ -174,15 +178,25 @@ func (s *Service) flushNotifications(ctx context.Context) {
 			slog.ErrorContext(ctx, "drop stale Emby notifications", "error", err)
 		}
 	}
-	if len(valid) == 0 {
-		return
+	if len(valid) > 0 {
+		result := s.sendBatch(ctx, cfg, paths)
+		s.recordNotificationResult(ctx, valid, result)
 	}
-	err = s.sendBatch(ctx, cfg, paths)
-	if saveErr := s.finishNotifications(ctx, valid, err); saveErr != nil {
-		slog.ErrorContext(ctx, "save Emby notification result", "error", saveErr)
+	for _, row := range metadata {
+		if ctx.Err() != nil {
+			return
+		}
+		result := s.refreshNFO(ctx, cfg, row.Path)
+		s.recordNotificationResult(ctx, []*ent.EmbyNotification{row}, result)
 	}
-	if err != nil {
-		slog.WarnContext(ctx, "Emby notification failed; retained for retry", "count", len(valid), "error", err)
+}
+
+func (s *Service) recordNotificationResult(ctx context.Context, rows []*ent.EmbyNotification, result error) {
+	if err := s.finishNotifications(ctx, rows, result); err != nil {
+		slog.ErrorContext(ctx, "save Emby notification result", "error", err)
+	}
+	if result != nil {
+		slog.WarnContext(ctx, "Emby notification failed; retained for retry", "count", len(rows), "error", result)
 	} else {
 		s.actors.schedule(25 * time.Second)
 	}

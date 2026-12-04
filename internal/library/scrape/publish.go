@@ -14,6 +14,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/export"
+	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
@@ -313,6 +314,10 @@ func (service *Service) commitPublished(ctx context.Context, cfg export.Config, 
 				return err
 			}
 		}
-		return service.mediaNotifier.NotifyUpdatedTx(ctx, tx, export.EmbyMovieDir(cfg.EmbyDir, input.Code))
+		dir := export.EmbyMovieDir(cfg.EmbyDir, input.Code)
+		if err := service.mediaNotifier.NotifyUpdatedTx(ctx, tx, dir); err != nil {
+			return err
+		}
+		return service.mediaNotifier.NotifyUpdatedTx(ctx, tx, filepath.Join(dir, nfo.FileStem(input.Code)+".nfo"))
 	})
 }

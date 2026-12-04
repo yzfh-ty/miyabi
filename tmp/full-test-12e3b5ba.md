@@ -97,3 +97,10 @@ Emby 初次启动时，测试镜像的 `/config/config` 目录缺失，补齐后
 | 发布构建与代码检查 | Linux amd64 和 arm64 编译已通过，amd64 隔离运行镜像已验证。仓库原始 Dockerfile 的完整发布构建仍未执行。前端格式检查仍报告 11 个文件。 |
 
 当前测试未发现 README 所列核心链路有缺失的实现。已有影片的 115 扫描、STRM 导出、Emby 入库和原画播放已通过，8/8 部测试影片完成了真实 302 跳转和 115 CDN 206 分段读取。完整离线闭环、刮削稳定性和 Emby 元数据自动刷新仍待验收。
+
+### Emby 自动更新元数据修复
+
+- 检查了 Cookie 分支的基线 `5d1462ff` 和 `ppxb/miyabi` 上游 HEAD `b61f4e20`。两者在刮削发布后都提交影片目录通知，现有目录被标为 `Created`，没有定向刷新已入库条目。用相同请求在 Emby 4.10.2.0 上复现。等待 78 秒后，目录 `Created`、STRM `Modified` 和 NFO `Modified` 都没有导入新增标题或类型。针对该条目的完整刷新在启用 `ReplaceAllMetadata` 后更新了标题和类型。[上游通知代码](https://github.com/ppxb/miyabi/blob/b61f4e202dcb618e1cd4b6c858f119aa80d02478/internal/emby/service.go) [Emby 媒体更新接口](https://dev.emby.media/reference/RestAPI/LibraryService/postLibraryMediaUpdated.html)
+- 刮削发布提交后，继续发送目录入库通知，并在同一持久化队列为 NFO 记录定向刷新。按完整路径查找已入库的同名 STRM 或分卷条目，然后请求完整元数据刷新。目录批处理与单条刷新独立结算，失败条目沿用队列退避，避免重发已成功的目录通知或阻塞其他 NFO。图片使用默认刷新模式。
+- 独立联调容器用修复后的镜像完成真实重新刮削。一个预先写入旧标题并清空类型的 Emby 测试条目自动恢复了 NFO 标题和类型。重新刮削后，原先显示文件名的条目也已恢复。全部 5 个已刮削的 115 条目的 Emby 标题现在与 NFO 一致，临时样本清理后 Emby 保留 8 部真实测试影片。
+- 通知、刮削和应用回归测试通过，`go test -mod=readonly ./...` 通过。真实联调使用 Linux 上的 Emby 4.10.2.0。自动化覆盖选择匹配的分卷路径，真实分卷和 Windows Emby 未复测。完整刷新可能覆盖匹配的 Emby 条目中手工编辑的元数据。
