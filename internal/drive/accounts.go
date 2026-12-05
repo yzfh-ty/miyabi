@@ -29,6 +29,10 @@ type accountRecord struct {
 	Directory mountRecord
 }
 
+func isTokenProvider(provider string) bool {
+	return provider == ProviderGuangya || provider == ProviderPikPak
+}
+
 func recordOf(row *ent.PanAccount) accountRecord {
 	provider := row.Provider
 	if provider == "" {
@@ -47,14 +51,14 @@ func recordOf(row *ent.PanAccount) accountRecord {
 			LibraryDirectory: domain.LibraryDirectory{ID: row.DirectoryID, Name: row.DirectoryName, Path: row.DirectoryPath},
 		},
 	}
-	if provider == ProviderGuangya {
+	if isTokenProvider(provider) {
 		record.Tokens = pan.Tokens{AccessToken: row.AccessToken, RefreshToken: row.RefreshToken, ExpiresAt: row.ExpiresAt}
 	}
 	return record
 }
 
 func (r accountRecord) authorized() bool {
-	return r.Provider == Provider115 && r.Cookie != "" || r.Provider == ProviderGuangya && r.Tokens.AccessToken != ""
+	return r.Provider == Provider115 && r.Cookie != "" || isTokenProvider(r.Provider) && r.Tokens.AccessToken != ""
 }
 
 func clearLegacy115Tokens(ctx context.Context, db *ent.Client) error {
@@ -85,9 +89,9 @@ func (d *Drive) listAccounts(ctx context.Context) ([]*ent.PanAccount, error) {
 	return d.database.PanAccount.Query().Order(ent.Asc(panaccount.FieldAccountID)).All(ctx)
 }
 
-// saveGuangyaTokens creates or updates the bearer credentials for a Guangya account.
-func (d *Drive) saveGuangyaTokens(ctx context.Context, accountID string, tokens pan.Tokens) error {
-	return d.database.PanAccount.Create().SetAccountID(accountID).SetProvider(ProviderGuangya).
+// saveAccountTokens creates or updates the bearer credentials for a token-based account.
+func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens pan.Tokens, provider string) error {
+	return d.database.PanAccount.Create().SetAccountID(accountID).SetProvider(provider).
 		SetAccessToken(tokens.AccessToken).SetRefreshToken(tokens.RefreshToken).SetExpiresAt(tokens.ExpiresAt).
 		OnConflictColumns(panaccount.FieldAccountID).
 		Update(func(u *ent.PanAccountUpsert) {
@@ -98,12 +102,17 @@ func (d *Drive) saveGuangyaTokens(ctx context.Context, accountID string, tokens 
 		}).Exec(ctx)
 }
 
+// saveGuangyaTokens creates or updates the bearer credentials for a Guangya account.
+func (d *Drive) saveGuangyaTokens(ctx context.Context, accountID string, tokens pan.Tokens) error {
+	return d.saveAccountTokens(ctx, accountID, tokens, ProviderGuangya)
+}
+
 // updateAccountTokens stores refreshed tokens of an existing account. It never
 // recreates a row, so a refresh that finishes after the account was
 // disconnected reports ErrUnauthorized instead of resurrecting it.
 func (d *Drive) updateAccountTokens(ctx context.Context, accountID, expectedRefresh string, tokens pan.Tokens) error {
 	updated, err := d.database.PanAccount.Update().
-		Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(expectedRefresh), panaccount.ProviderEQ(ProviderGuangya)).
+		Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(expectedRefresh), panaccount.ProviderIn(ProviderGuangya, ProviderPikPak)).
 		SetAccessToken(tokens.AccessToken).
 		SetRefreshToken(tokens.RefreshToken).
 		SetExpiresAt(tokens.ExpiresAt).
@@ -277,7 +286,7 @@ func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
 	for _, row := range rows {
 		id := row.AccountID
 		record := recordOf(row)
-		if record.Provider == ProviderGuangya && tokensNeedRefresh(record.Tokens) {
+		if isTokenProvider(record.Provider) && tokensNeedRefresh(record.Tokens) {
 			if err := d.refreshAccountTokens(ctx, id); err != nil {
 				slog.Warn("refresh pan account tokens", "account", id, "provider", record.Provider, "error", err)
 				result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
@@ -363,7 +372,7 @@ func (d *Drive) refreshExpiringAccounts(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		if row.Provider == ProviderGuangya && tokensNeedRefresh(recordOf(row).Tokens) {
+		if isTokenProvider(row.Provider) && tokensNeedRefresh(recordOf(row).Tokens) {
 			if err := d.refreshAccountTokens(ctx, row.AccountID); err != nil {
 				slog.Warn("refresh 115 account tokens", "account", row.AccountID, "error", err)
 			}

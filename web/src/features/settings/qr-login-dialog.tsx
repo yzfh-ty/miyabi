@@ -66,7 +66,6 @@ const loginConfig = {
     description: '请使用 PikPak App 扫码，并在手机上确认登录。',
     expiredMessage: '二维码已过期，请重新获取。',
     canceledMessage: '已取消授权或会话已被替换，请重新扫码。',
-    refreshExpired: false,
     deferAuthorized: true
   }
 } as const

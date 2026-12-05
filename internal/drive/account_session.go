@@ -101,7 +101,7 @@ func useCredential[T any](ctx context.Context, s *accountSession, record account
 		if err != nil {
 			return zero, err
 		}
-		if next.Provider != ProviderGuangya {
+		if next.Provider != s.provider {
 			return zero, ErrSourceChanged
 		}
 		tokens = next.Tokens
@@ -118,7 +118,7 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 			return nil, err
 		}
 		tokens := record.Tokens
-		if record.Provider != ProviderGuangya {
+		if !isTokenProvider(record.Provider) {
 			return nil, pan.ErrUnauthorized
 		}
 		if tokens.RefreshToken == "" {
@@ -132,12 +132,12 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 			RefreshToken(context.Context, string) (pan.Tokens, error)
 		})
 		if !ok {
-			return nil, domain.E(domain.KindInvalid, "光鸭客户端不支持刷新凭据", nil)
+			return nil, domain.E(domain.KindInvalid, "网盘客户端不支持刷新凭据", nil)
 		}
 		next, err := refresher.RefreshToken(refreshContext, tokens.RefreshToken)
 		if err != nil {
 			if errors.Is(err, pan.ErrUnauthorized) {
-				_ = d.removeAccountWhere(refreshContext, accountID, d.database.PanAccount.Delete().Where(panaccount.ProviderEQ(ProviderGuangya), panaccount.RefreshTokenEQ(tokens.RefreshToken)))
+				_ = d.removeAccountWhere(refreshContext, accountID, d.database.PanAccount.Delete().Where(panaccount.ProviderEQ(record.Provider), panaccount.RefreshTokenEQ(tokens.RefreshToken)))
 			}
 			return nil, fmt.Errorf("refresh pan credentials: %w", err)
 		}
@@ -400,9 +400,9 @@ func (s *accountSession) OfflineTasks(ctx context.Context, page int) (pan.Offlin
 	if err != nil {
 		return result, err
 	}
-	if s.provider == ProviderGuangya {
-		// Guangya's task list does not expose the target directory. All tasks
-		// observed through this session belong to the mounted source.
+	if isTokenProvider(s.provider) {
+		// Guangya and PikPak task lists do not expose the target directory.
+		// All tasks observed through this session belong to the mounted source.
 		for i := range result.Tasks {
 			result.Tasks[i].DirectoryID = s.source.Directory.ID
 		}

@@ -30,7 +30,7 @@ func (panDirectoryStub) FilesFor(_ context.Context, accountID, directoryID strin
 	}, nil
 }
 
-func (panDirectoryStub) SelectDirectoryForAccount(_ context.Context, accountID, directoryID string) (domain.LibraryDirectory, error) {
+func (panDirectoryStub) BindDirectories(_ context.Context, accountID, directoryID, _ string, _ []string, _ *string) (domain.LibraryDirectory, error) {
 	if accountID != "account" || directoryID != "Vfolder-123" {
 		return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "unexpected directory request", nil)
 	}

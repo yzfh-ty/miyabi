@@ -193,6 +193,13 @@ func (d *Drive) acceptPikPakLogin(ctx context.Context, session *pikpakLoginSessi
 	if !current {
 		return LoginStatus{State: pan.LoginCanceled}, nil
 	}
+	record, err := d.accountRecord(ctx, account.ID)
+	if err != nil {
+		return LoginStatus{}, err
+	}
+	if record.Provider != "" && record.Provider != ProviderPikPak {
+		return LoginStatus{}, domain.E(domain.KindConflict, "账号已绑定其他网盘", nil)
+	}
 	if err := d.saveAccountTokens(ctx, account.ID, tokens, ProviderPikPak); err != nil {
 		return LoginStatus{}, err
 	}
