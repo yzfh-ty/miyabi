@@ -17,6 +17,11 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
+type deferredCleanup struct {
+	taskID int
+	fileID string
+}
+
 // Sync polls active and pending 115 offline tasks for every mounted account and
 // updates their state in the database. The scheduler runs syncs serially;
 // per-magnet locks coordinate with submissions.
@@ -32,8 +37,9 @@ func (service *Service) Sync(ctx context.Context) error {
 			errs = append(errs, err)
 			continue
 		}
-		err = service.syncSource(ctx, source)
+		cleanups, err := service.syncSource(ctx, source)
 		unlock()
+		service.runDeferredCleanups(ctx, source, cleanups)
 		if err != nil {
 			// An account that is logged out or remounted is skipped until its
 			// next poll instead of failing the whole cycle.
@@ -46,23 +52,34 @@ func (service *Service) Sync(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (service *Service) syncSource(ctx context.Context, source domain.LibrarySource) error {
+func (service *Service) runDeferredCleanups(ctx context.Context, source domain.LibrarySource, cleanups []deferredCleanup) {
+	for _, item := range cleanups {
+		if item.fileID == "" || ctx.Err() != nil {
+			continue
+		}
+		if service.cleanupOrganizedTask(ctx, source, item.taskID) {
+			return
+		}
+	}
+}
+
+func (service *Service) syncSource(ctx context.Context, source domain.LibrarySource) ([]deferredCleanup, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	sess, err := service.drive.OpenSource(ctx, source)
 	if err != nil {
 		if errors.Is(err, drive.ErrMediaDirectoryRequired) {
-			return nil
+			return nil, nil
 		}
-		return err
+		return nil, err
 	}
 
 	// Read preferences once per account and share them with recovery instead of
 	// reading the setting again there.
 	cfg, prefs, err := service.config(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	records, err := service.database.OfflineDownload.Query().Where(
 		offlinedownload.AccountIDEQ(source.AccountID),
@@ -73,17 +90,23 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 				offlinedownload.Or(offlinedownload.FileIDNEQ(""), offlinedownload.AwaitingLocationEQ(true))))).
 		Order(ent.Desc(offlinedownload.FieldID)).All(ctx)
 	if err != nil {
-		return fmt.Errorf("load offline tasks: %w", err)
+		return nil, fmt.Errorf("load offline tasks: %w", err)
 	}
 	if len(records) == 0 {
-		return service.recoverSource(ctx, source, cfg, prefs, &remoteTaskCache{})
+		return nil, service.recoverSource(ctx, source, cfg, prefs, &remoteTaskCache{})
 	}
 
+	var cleanups []deferredCleanup
+	enqueueCleanup := func(taskID int, fileID string) {
+		cleanups = append(cleanups, deferredCleanup{taskID: taskID, fileID: fileID})
+	}
+	now := service.now()
 	wanted := make(map[string]*ent.OfflineDownload)
 	seen := make(map[string]bool)
 	var syncErrors []error
 	for _, record := range records {
-		if record.Status == offlinedownload.StatusFailed && (!cfg.AutoSwitch || record.Recovery != nil && record.Recovery.Exhausted) {
+		if record.Status == offlinedownload.StatusFailed && (!cfg.AutoSwitch ||
+			record.Recovery != nil && (record.Recovery.Exhausted || now.Before(record.Recovery.RestartAt) || now.Before(record.Recovery.RetryAt))) {
 			continue
 		}
 		if record.Recovery != nil && record.Recovery.Organized {
@@ -99,7 +122,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 		seen[hash] = true
 		if record.FileID != "" && (record.Status == offlinedownload.StatusDone ||
 			record.Recovery != nil && record.Recovery.OrganizeTargetID != "" && record.Progress >= 100) {
-			if err := service.updateTask(ctx, sess, record, pan.OfflineTask{Status: pan.OfflineStatusDone, FileID: record.FileID, Hash: record.InfoHash}, prefs); err != nil {
+			if err := service.updateTaskWithCleanup(ctx, sess, record, pan.OfflineTask{Status: pan.OfflineStatusDone, FileID: record.FileID, Hash: record.InfoHash}, prefs, enqueueCleanup); err != nil {
 				syncErrors = append(syncErrors, err)
 			}
 			continue
@@ -136,7 +159,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 				// A task we found is never missing, even if its update fails.
 				// Keep syncing other tasks and retry this one on the next poll.
 				delete(wanted, key)
-				if err := service.updateTask(ctx, sess, record, download, prefs); err != nil {
+				if err := service.updateTaskWithCleanup(ctx, sess, record, download, prefs, enqueueCleanup); err != nil {
 					if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 						return false, err
 					}
@@ -146,7 +169,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 			return len(wanted) > 0 || needComplete, nil
 		}); err != nil {
 			// Do not mark unseen tasks missing after an incomplete listing.
-			return errors.Join(append(syncErrors, fmt.Errorf("sync 115 offline tasks: %w", err))...)
+			return cleanups, errors.Join(append(syncErrors, fmt.Errorf("sync 115 offline tasks: %w", err))...)
 		}
 	}
 
@@ -161,7 +184,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 	if err := service.recoverSource(ctx, source, cfg, prefs, cache); err != nil {
 		syncErrors = append(syncErrors, err)
 	}
-	return errors.Join(syncErrors...)
+	return cleanups, errors.Join(syncErrors...)
 }
 
 // currentMountFor returns the account's currently stored mount when it still
@@ -181,6 +204,10 @@ func (service *Service) currentMountFor(ctx context.Context, record *ent.Offline
 // updateTask applies a 115 offline remote task state to a local offline task.
 // The caller has already matched the remote task to the record by info hash.
 func (service *Service) updateTask(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, remote pan.OfflineTask, prefs magnet.Preferences) error {
+	return service.updateTaskWithCleanup(ctx, sess, record, remote, prefs, nil)
+}
+
+func (service *Service) updateTaskWithCleanup(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, remote pan.OfflineTask, prefs magnet.Preferences, deferCleanup func(taskID int, fileID string)) error {
 	unlock, err := service.lockTask(ctx, record.ID)
 	if err != nil {
 		return err
@@ -203,7 +230,9 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 	}
 	if record.Recovery != nil && record.Recovery.Organized {
 		if !record.Recovery.StagingCleaned && record.FileID != "" && record.DirectoryID == sess.Source().OfflineDirectory().ID {
-			if cleanupErr := service.drive.CleanupOrganizedTask(ctx, sess.Source(), record.FileID); cleanupErr != nil {
+			if deferCleanup != nil {
+				deferCleanup(record.ID, record.FileID)
+			} else if cleanupErr := service.drive.CleanupOrganizedTask(ctx, sess.Source(), record.FileID); cleanupErr != nil {
 				slog.WarnContext(ctx, "retry cleanup organized 115 staging folder", "account_id", record.AccountID, "file_id", record.FileID, "error", cleanupErr)
 			} else if err := service.markStagingCleaned(ctx, record.ID); err != nil {
 				slog.WarnContext(ctx, "mark organized 115 staging folder cleaned", "task_id", record.ID, "error", err)
@@ -359,7 +388,9 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		service.tasks.WakePool()
 	}
 	if record.Recovery != nil && record.Recovery.Organized && remote.FileID != "" {
-		if cleanupErr := service.drive.CleanupOrganizedTask(ctx, sess.Source(), remote.FileID); cleanupErr != nil {
+		if deferCleanup != nil {
+			deferCleanup(record.ID, remote.FileID)
+		} else if cleanupErr := service.drive.CleanupOrganizedTask(ctx, sess.Source(), remote.FileID); cleanupErr != nil {
 			slog.WarnContext(ctx, "cleanup organized 115 staging folder", "account_id", record.AccountID, "file_id", remote.FileID, "error", cleanupErr)
 		} else if err := service.markStagingCleaned(ctx, record.ID); err != nil {
 			slog.WarnContext(ctx, "mark organized 115 staging folder cleaned", "task_id", record.ID, "error", err)

@@ -14,6 +14,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
+	"github.com/ppxb/miyabi/internal/magnet"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -43,6 +44,10 @@ func (s *Service) control(ctx context.Context, id int, requested string) (domain
 // advance serializes controls and observations for one stable task ID. Remote
 // calls run outside database transactions and retain a bounded shutdown lease.
 func (s *Service) advance(ctx context.Context, id int, requested string, cache *remoteTaskCache) (domain.OfflineSubmission, error) {
+	return s.advanceWithConfig(ctx, id, requested, cache, nil, nil)
+}
+
+func (s *Service) advanceWithConfig(ctx context.Context, id int, requested string, cache *remoteTaskCache, preloadedCfg *download.Config, preloadedPrefs *magnet.Preferences) (domain.OfflineSubmission, error) {
 	unlock, err := s.lockTask(ctx, id)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
@@ -63,9 +68,15 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	if record.Status == offlinedownload.StatusDone || record.Status == offlinedownload.StatusCancelled {
 		return s.submission(ctx, record, source)
 	}
-	cfg, prefs, err := s.config(ctx)
-	if err != nil {
-		return domain.OfflineSubmission{}, err
+	var cfg download.Config
+	var prefs magnet.Preferences
+	if preloadedCfg != nil && preloadedPrefs != nil {
+		cfg, prefs = *preloadedCfg, *preloadedPrefs
+	} else {
+		cfg, prefs, err = s.config(ctx)
+		if err != nil {
+			return domain.OfflineSubmission{}, err
+		}
 	}
 	state := recovery(record, prefs)
 	if requested == actionSwitch && !cfg.AutoSwitch {
@@ -73,6 +84,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	}
 	if requested == actionCancel {
 		state.Action, state.NextHash = actionCancel, ""
+		state.Failures, state.RetryAt = 0, time.Time{}
 	} else if (requested == actionSwitch || requested == "next") && state.Action == "" {
 		if state.OrganizeTargetID != "" && state.RemoteStatus == pan.OfflineStatusDone {
 			return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "下载已完成，正在整理视频", nil)
@@ -91,6 +103,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 			return s.submission(ctx, record, source)
 		}
 		state.Action, state.NextHash = actionSwitch, next
+		state.Failures, state.RetryAt = 0, time.Time{}
 		state.Manual = requested == "next"
 		state.Reason = "下载长时间无进展"
 		if record.Status == offlinedownload.StatusFailed {
@@ -123,6 +136,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	if requested == actionCancel {
 		state = recovery(current, prefs)
 		state.Action, state.NextHash = actionCancel, ""
+		state.Failures, state.RetryAt = 0, time.Time{}
 	} else if record.Recovery != nil && record.Recovery.Action == actionSubmit && current.Recovery != nil && current.Recovery.Action == "" {
 		return s.submission(ctx, current, source)
 	}
@@ -239,7 +253,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 			return err
 		}
 		if occupied {
-			return domain.E(domain.KindConflict, "候选磁力已有下载任务，稍后重试", nil)
+			return domain.E(domain.KindBusy, "候选磁力已有下载任务，稍后重试", nil)
 		}
 	}
 	if found {

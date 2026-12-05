@@ -1055,3 +1055,132 @@ func TestStagingRetryPreservesCompanionSubtitle(t *testing.T) {
 		t.Fatal("staging container should have been cleaned up after retry succeeded")
 	}
 }
+
+func TestOrganizeStagingAllowsKnownFileIDRunningDownloadAndCleansOldTasks(t *testing.T) {
+	s, _, files, _ := cloudOfflineFixture(t)
+	// Running download with a known staging folder "30" must be skipped safely
+	// without blocking manual staging uploads or cleanup of already-organized tasks.
+	s.database.OfflineDownload.Create().SetAccountID("100").SetDirectoryID("10").SetCode("ABP-001").
+		SetHash(offlineHashA).SetInfoHash(offlineHashA).SetStatus(offlinedownload.StatusRunning).
+		SetFileID("30").ExecX(t.Context())
+
+	// An older organized task whose staging folder "90" still needs cleanup.
+	files["90"] = pan.File{ID: "90", ParentID: "10", Name: "OldTorrent", IsDirectory: true}
+	files["91"] = pan.File{ID: "91", ParentID: "90", Name: "spam.txt", Size: 10, Complete: true}
+	oldTask := s.database.OfflineDownload.Create().SetAccountID("100").SetDirectoryID("10").SetCode("ABP-000").
+		SetHash(offlineHashB).SetInfoHash(offlineHashB).SetStatus(offlinedownload.StatusDone).
+		SetFileID("90").SetRecovery(&download.Recovery{OrganizeTargetID: "20", Organized: true}).SaveX(t.Context())
+
+	source, _, err := s.drive.Mount(t.Context(), "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservedBefore, err := s.reservedStagingDirIDs(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reservedBefore["90"] || !reservedBefore["30"] {
+		t.Fatalf("expected uncleaned organized folder 90 and running folder 30 to be reserved, got %+v", reservedBefore)
+	}
+
+	// Manually dropped staging video unrelated to "30".
+	files["80"] = pan.File{ID: "80", ParentID: "10", Name: "SSIS-888", IsDirectory: true}
+	files["81"] = pan.File{ID: "81", ParentID: "80", Name: "movie.mp4", Size: domain.MinVideoSize, Complete: true}
+
+	if err := s.OrganizeStaging(t.Context()); err != nil {
+		t.Fatalf("OrganizeStaging failed: %v", err)
+	}
+	if _, exists := files["90"]; exists {
+		t.Fatal("organized task staging folder 90 was not cleaned")
+	}
+	if got := s.database.OfflineDownload.GetX(t.Context(), oldTask.ID); !got.Recovery.StagingCleaned {
+		t.Fatal("old organized task was not marked StagingCleaned")
+	}
+	reservedAfter, err := s.reservedStagingDirIDs(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reservedAfter["90"] {
+		t.Fatalf("cleaned organized folder 90 should leave reserved set: %+v", reservedAfter)
+	}
+	if files["81"].ParentID == "80" || files["81"].ParentID == "10" {
+		t.Fatalf("manual staging video was blocked by located running download: %+v", files["81"])
+	}
+	if files["41"].ParentID != "30" || files["42"].ParentID != "30" {
+		t.Fatal("running download folder 30 was touched during staging organization")
+	}
+}
+
+func TestSyncDeferredCleanupDoesNotHoldStagingLock(t *testing.T) {
+	s, client, _, _ := cloudOfflineFixture(t)
+	if _, err := s.AddForAccount(t.Context(), "100", "ABP-001", offlineHashA); err != nil {
+		t.Fatal(err)
+	}
+	client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{{Hash: offlineHashA, Status: pan.OfflineStatusDone, FileID: "30", Progress: 100}}}, nil
+	}
+	baseDelete := client.deleteFiles
+	cleanupRan := false
+	client.deleteFiles = func(ctx context.Context, token, parentID string, fileIDs ...string) error {
+		cleanupRan = true
+		lockCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		unlock, err := s.lockStaging(lockCtx, "100")
+		if err != nil {
+			t.Errorf("staging lock was still held during CleanupOrganizedTask: %v", err)
+		} else {
+			unlock()
+		}
+		return baseDelete(ctx, token, parentID, fileIDs...)
+	}
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !cleanupRan {
+		t.Fatal("expected CleanupOrganizedTask to execute")
+	}
+}
+
+func TestExcludeCancelledStagingCachesAndSkipsDirectBlockedCleanup(t *testing.T) {
+	s, client, files, _ := cloudOfflineFixture(t)
+	source, _, err := s.drive.Mount(t.Context(), "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled := []*ent.OfflineDownload{{
+		AccountID:   "100",
+		DirectoryID: "10",
+		Code:        "ABP-001",
+		FileID:      "30",
+	}}
+	infoCalls := 0
+	baseInfo := client.info
+	client.info = func(ctx context.Context, token, id string) (pan.FileInfo, error) {
+		infoCalls++
+		return baseInfo(ctx, token, id)
+	}
+	// When the only pending cleanup ID is directly in blocked, no remote Info call is needed.
+	cleanup := []string{"30"}
+	changed, err := s.excludeCancelledStaging(t.Context(), source, cancelled, nil, &cleanup)
+	if err != nil || !changed || len(cleanup) != 0 {
+		t.Fatalf("direct blocked cleanup = changed:%t len:%d err:%v", changed, len(cleanup), err)
+	}
+	if infoCalls != 0 {
+		t.Fatalf("expected 0 Info calls for directly blocked cleanup, got %d", infoCalls)
+	}
+
+	// Duplicate file IDs across plans must reuse cached Info responses.
+	files["95"] = pan.File{ID: "95", ParentID: "10", Name: "ABP-009.mp4", Size: domain.MinVideoSize, Complete: true}
+	plans := map[string][]download.OrganizeFile{
+		"ABP-009": {
+			{ID: "95", Name: "ABP-009-cd1.mp4", ParentID: "10"},
+			{ID: "95", Name: "ABP-009-cd2.mp4", ParentID: "10"},
+		},
+	}
+	if _, err := s.excludeCancelledStaging(t.Context(), source, cancelled, plans, nil); err != nil {
+		t.Fatal(err)
+	}
+	if infoCalls != 1 {
+		t.Fatalf("expected 1 cached Info call for duplicate ID, got %d", infoCalls)
+	}
+}

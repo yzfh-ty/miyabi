@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 
+	"entgo.io/ent/dialect/sql"
+	"entgo.io/ent/dialect/sql/sqljson"
+
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -66,6 +69,9 @@ func (s *Service) organizeSources(ctx context.Context, sources []domain.LibraryS
 		if source.DownloadDirectory == nil || source.DownloadDirectory.ID == source.Directory.ID {
 			continue
 		}
+		// Clean up already-organized task folders without holding the account
+		// staging lock or being blocked by unrelated running downloads.
+		s.cleanupOrganizedTasks(ctx, source)
 		unlock, err := s.lockStaging(ctx, source.AccountID)
 		if err != nil {
 			errs = append(errs, err)
@@ -86,7 +92,6 @@ func (s *Service) organizeSources(ctx context.Context, sources []domain.LibraryS
 			if active {
 				return
 			}
-			s.cleanupOrganizedTasks(ctx, source)
 			cancelled, err := s.cancelledStagingOutputs(ctx, source)
 			if err != nil {
 				errs = append(errs, err)
@@ -103,7 +108,11 @@ func (s *Service) organizeSources(ctx context.Context, sources []domain.LibraryS
 				}
 			}
 			if found && len(checkpoint.Plans) > 0 {
-				checkpoint, err = s.resumeStagingPlans(ctx, checkpoint)
+				var resumeCancelled []*ent.OfflineDownload
+				if sameStagingSource(checkpoint.Source, source) {
+					resumeCancelled = cancelled
+				}
+				checkpoint, err = s.resumeStagingPlansWithCancelled(ctx, checkpoint, resumeCancelled)
 				if err != nil {
 					errs = append(errs, err)
 				}
@@ -130,7 +139,7 @@ func (s *Service) organizeSources(ctx context.Context, sources []domain.LibraryS
 				found = false
 			}
 			if found && len(checkpoint.Plans) == 0 && len(checkpoint.PendingCleanup) > 0 {
-				checkpoint, err = s.drainPendingCleanups(ctx, checkpoint)
+				checkpoint, err = s.drainPendingCleanups(ctx, checkpoint, cancelled)
 				if err != nil {
 					if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 						return
@@ -191,7 +200,7 @@ func (s *Service) organizeSources(ctx context.Context, sources []domain.LibraryS
 				errs = append(errs, err)
 				return
 			}
-			if _, err := s.resumeStagingPlans(ctx, checkpoint); err != nil {
+			if _, err := s.resumeStagingPlansWithCancelled(ctx, checkpoint, cancelled); err != nil {
 				errs = append(errs, err)
 				return
 			}
@@ -203,6 +212,10 @@ func (s *Service) organizeSources(ctx context.Context, sources []domain.LibraryS
 // resumeStagingPlans indexes confirmed files and separates retries from rejects.
 // Persisted names are never regenerated after partial success.
 func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingCheckpoint) (stagingCheckpoint, error) {
+	return s.resumeStagingPlansWithCancelled(ctx, checkpoint, nil)
+}
+
+func (s *Service) resumeStagingPlansWithCancelled(ctx context.Context, checkpoint stagingCheckpoint, cancelled []*ent.OfflineDownload) (stagingCheckpoint, error) {
 	source, plans := checkpoint.Source, checkpoint.Plans
 	remaining := make(map[string][]download.OrganizeFile, len(plans))
 	rejected := make(map[string][]download.OrganizeFile, len(checkpoint.Rejected))
@@ -304,7 +317,7 @@ func (s *Service) resumeStagingPlans(ctx context.Context, checkpoint stagingChec
 		return checkpoint, errors.Join(append(errs, err)...)
 	}
 	if len(pendingCleanups) > 0 {
-		drained, drainErr := s.drainPendingCleanups(ctx, next)
+		drained, drainErr := s.drainPendingCleanups(ctx, next, cancelled)
 		if drainErr != nil && !errors.Is(drainErr, drive.ErrSourceChanged) && !errors.Is(drainErr, pan.ErrUnauthorized) {
 			slog.WarnContext(ctx, "drain periodic 115 staging cleanups", "account_id", source.AccountID, "error", drainErr)
 		}
@@ -327,13 +340,16 @@ func deleteSetting(ctx context.Context, client *ent.Client, key string) error {
 	return nil
 }
 
-func (s *Service) drainPendingCleanups(ctx context.Context, checkpoint stagingCheckpoint) (stagingCheckpoint, error) {
+func (s *Service) drainPendingCleanups(ctx context.Context, checkpoint stagingCheckpoint, cancelled []*ent.OfflineDownload) (stagingCheckpoint, error) {
 	if len(checkpoint.PendingCleanup) == 0 {
 		return checkpoint, nil
 	}
-	cancelled, err := s.cancelledStagingOutputs(ctx, checkpoint.Source)
-	if err != nil {
-		return checkpoint, err
+	if cancelled == nil {
+		var err error
+		cancelled, err = s.cancelledStagingOutputs(ctx, checkpoint.Source)
+		if err != nil {
+			return checkpoint, err
+		}
 	}
 	prior := len(checkpoint.PendingCleanup)
 	if _, err := s.excludeCancelledStaging(ctx, checkpoint.Source, cancelled, nil, &checkpoint.PendingCleanup); err != nil {
@@ -384,6 +400,15 @@ func (s *Service) cleanupOrganizedTasks(ctx context.Context, source domain.Libra
 			offlinedownload.DirectoryIDEQ(source.OfflineDirectory().ID),
 			offlinedownload.StatusEQ(offlinedownload.StatusDone),
 			offlinedownload.FileIDNEQ(""),
+			func(sel *sql.Selector) {
+				sel.Where(sql.And(
+					sqljson.ValueEQ(offlinedownload.FieldRecovery, true, sqljson.Path("organized")),
+					sql.Or(
+						sql.Not(sqljson.HasKey(offlinedownload.FieldRecovery, sqljson.Path("staging_cleaned"))),
+						sqljson.ValueNEQ(offlinedownload.FieldRecovery, true, sqljson.Path("staging_cleaned")),
+					),
+				))
+			},
 		).
 		All(ctx)
 	if err != nil {
@@ -394,32 +419,37 @@ func (s *Service) cleanupOrganizedTasks(ctx context.Context, source domain.Libra
 		if rec.Recovery == nil || !rec.Recovery.Organized || rec.Recovery.StagingCleaned {
 			continue
 		}
-		unlock, err := s.lockTask(ctx, rec.ID)
-		if err != nil {
-			return
-		}
-		stop := func() bool {
-			defer unlock()
-			current, err := s.database.OfflineDownload.Get(ctx, rec.ID)
-			if err != nil || current.Recovery == nil || !current.Recovery.Organized || current.Recovery.StagingCleaned || current.FileID == "" {
-				return false
-			}
-			if cleanupErr := s.drive.CleanupOrganizedTask(ctx, source, current.FileID); cleanupErr != nil {
-				if errors.Is(cleanupErr, drive.ErrSourceChanged) || errors.Is(cleanupErr, pan.ErrUnauthorized) {
-					return true
-				}
-				slog.WarnContext(ctx, "retry cleanup organized 115 staging folder", "account_id", source.AccountID, "task_id", current.ID, "file_id", current.FileID, "error", cleanupErr)
-				return false
-			}
-			if err := s.markStagingCleaned(ctx, current.ID); err != nil {
-				slog.WarnContext(ctx, "mark organized 115 staging folder cleaned", "task_id", current.ID, "error", err)
-			}
-			return false
-		}()
-		if stop {
+		if s.cleanupOrganizedTask(ctx, source, rec.ID) {
 			return
 		}
 	}
+}
+
+// cleanupOrganizedTask cleans a single organized task's staging folder under
+// the task lock after re-verifying its state in the database. It returns true
+// when the caller should stop processing further cleanups for this source.
+func (s *Service) cleanupOrganizedTask(ctx context.Context, source domain.LibrarySource, taskID int) bool {
+	unlock, err := s.lockTask(ctx, taskID)
+	if err != nil {
+		return true
+	}
+	defer unlock()
+	current, err := s.database.OfflineDownload.Get(ctx, taskID)
+	if err != nil || current.Recovery == nil || !current.Recovery.Organized || current.Recovery.StagingCleaned ||
+		current.FileID == "" || current.DirectoryID != source.OfflineDirectory().ID {
+		return false
+	}
+	if cleanupErr := s.drive.CleanupOrganizedTask(ctx, source, current.FileID); cleanupErr != nil {
+		if errors.Is(cleanupErr, drive.ErrSourceChanged) || errors.Is(cleanupErr, pan.ErrUnauthorized) {
+			return true
+		}
+		slog.WarnContext(ctx, "cleanup organized 115 staging folder", "account_id", source.AccountID, "task_id", current.ID, "file_id", current.FileID, "error", cleanupErr)
+		return false
+	}
+	if err := s.markStagingCleaned(ctx, current.ID); err != nil {
+		slog.WarnContext(ctx, "mark organized 115 staging folder cleaned", "task_id", current.ID, "error", err)
+	}
+	return false
 }
 
 // 115 can omit an output ID for a task that already created a staging file.
@@ -431,9 +461,13 @@ func (s *Service) cancelledStagingOutputs(ctx context.Context, source domain.Lib
 		offlinedownload.DirectoryIDEQ(source.OfflineDirectory().ID),
 		offlinedownload.StatusEQ(offlinedownload.StatusCancelled),
 	).All(ctx)
-	return slices.DeleteFunc(records, func(record *ent.OfflineDownload) bool {
+	records = slices.DeleteFunc(records, func(record *ent.OfflineDownload) bool {
 		return !taskMatchesSource(record, &source)
-	}), err
+	})
+	if err == nil && records == nil {
+		records = []*ent.OfflineDownload{}
+	}
+	return records, err
 }
 
 func cancelledOutputIDs(records []*ent.OfflineDownload, root string) map[string]bool {
@@ -466,7 +500,15 @@ func (s *Service) excludeCancelledStaging(ctx context.Context, source domain.Lib
 	root := source.OfflineDirectory().ID
 	blocked := cancelledOutputIDs(cancelled, root)
 	var sess drive.Session
+	type cachedInfo struct {
+		info pan.FileInfo
+		err  error
+	}
+	infoCache := make(map[string]cachedInfo)
 	fileInfo := func(id string) (pan.FileInfo, error) {
+		if cached, ok := infoCache[id]; ok {
+			return cached.info, cached.err
+		}
 		if sess == nil {
 			var err error
 			sess, err = s.drive.OpenSource(ctx, source)
@@ -474,10 +516,18 @@ func (s *Service) excludeCancelledStaging(ctx context.Context, source domain.Lib
 				return pan.FileInfo{}, err
 			}
 		}
-		return sess.Info(ctx, id)
+		info, err := sess.Info(ctx, id)
+		infoCache[id] = cachedInfo{info: info, err: err}
+		return info, err
+	}
+	changed := false
+	var pendingCleanup []string
+	if cleanup != nil {
+		pendingCleanup = slices.DeleteFunc(slices.Clone(*cleanup), func(id string) bool { return blocked[id] })
+		changed = len(pendingCleanup) != len(*cleanup)
 	}
 	cleanupBlocked := make(map[string]bool)
-	if cleanup != nil && len(*cleanup) > 0 {
+	if len(pendingCleanup) > 0 {
 		for id := range blocked {
 			info, err := fileInfo(id)
 			if err != nil && !errors.Is(err, pan.ErrNotFound) {
@@ -490,7 +540,6 @@ func (s *Service) excludeCancelledStaging(ctx context.Context, source domain.Lib
 			}
 		}
 	}
-	changed := false
 	for code, plan := range plans {
 		kept := make([]download.OrganizeFile, 0, len(plan))
 		for _, entry := range plan {
@@ -510,7 +559,7 @@ func (s *Service) excludeCancelledStaging(ctx context.Context, source domain.Lib
 				changed = true
 				if entry.ContainerID != "" && cleanup != nil {
 					id := entry.ContainerID
-					*cleanup = slices.DeleteFunc(*cleanup, func(candidate string) bool { return candidate == id })
+					pendingCleanup = slices.DeleteFunc(pendingCleanup, func(candidate string) bool { return candidate == id })
 				}
 				continue
 			}
@@ -523,9 +572,9 @@ func (s *Service) excludeCancelledStaging(ctx context.Context, source domain.Lib
 		}
 	}
 	if cleanup != nil {
-		before := len(*cleanup)
-		*cleanup = slices.DeleteFunc(*cleanup, func(id string) bool { return blocked[id] || cleanupBlocked[id] })
-		changed = changed || len(*cleanup) != before
+		pendingCleanup = slices.DeleteFunc(pendingCleanup, func(id string) bool { return cleanupBlocked[id] })
+		changed = changed || len(pendingCleanup) != len(*cleanup)
+		*cleanup = pendingCleanup
 	}
 	return changed, nil
 }
@@ -538,7 +587,21 @@ func (s *Service) reservedStagingDirIDs(ctx context.Context, source domain.Libra
 		Where(
 			offlinedownload.AccountIDEQ(source.AccountID),
 			offlinedownload.FileIDNEQ(""),
-			offlinedownload.StatusIn(offlinedownload.StatusRunning, offlinedownload.StatusFailed, offlinedownload.StatusDone),
+			offlinedownload.Or(
+				offlinedownload.StatusIn(offlinedownload.StatusRunning, offlinedownload.StatusFailed),
+				offlinedownload.And(
+					offlinedownload.StatusEQ(offlinedownload.StatusDone),
+					func(sel *sql.Selector) {
+						sel.Where(sql.Or(
+							sql.IsNull(sel.C(offlinedownload.FieldRecovery)),
+							sql.Not(sqljson.HasKey(offlinedownload.FieldRecovery, sqljson.Path("organized"))),
+							sqljson.ValueNEQ(offlinedownload.FieldRecovery, true, sqljson.Path("organized")),
+							sql.Not(sqljson.HasKey(offlinedownload.FieldRecovery, sqljson.Path("staging_cleaned"))),
+							sqljson.ValueNEQ(offlinedownload.FieldRecovery, true, sqljson.Path("staging_cleaned")),
+						))
+					},
+				),
+			),
 		).
 		Select(offlinedownload.FieldFileID, offlinedownload.FieldStatus, offlinedownload.FieldRecovery).
 		All(ctx)
@@ -547,7 +610,7 @@ func (s *Service) reservedStagingDirIDs(ctx context.Context, source domain.Libra
 	}
 	reserved := make(map[string]bool)
 	for _, rec := range records {
-		if rec.Status == offlinedownload.StatusDone && rec.Recovery != nil && rec.Recovery.Organized {
+		if rec.Status == offlinedownload.StatusDone && rec.Recovery != nil && rec.Recovery.Organized && rec.Recovery.StagingCleaned {
 			continue
 		}
 		reserved[rec.FileID] = true
@@ -575,13 +638,16 @@ func (s *Service) stagingSources(ctx context.Context) ([]domain.LibrarySource, e
 }
 
 // hasActiveDownloads reports whether the source has any running offline
-// download. While a download is in progress its files are still being written,
-// so the periodic organizer must skip the staging directory entirely.
+// download whose remote output location is not yet known. Running downloads
+// with a known FileID are already excluded by reservedStagingDirIDs, whereas an
+// unlocated download cannot be skipped selectively and must pause staging.
 func (s *Service) hasActiveDownloads(ctx context.Context, source domain.LibrarySource) (bool, error) {
 	count, err := s.database.OfflineDownload.Query().
 		Where(
 			offlinedownload.AccountIDEQ(source.AccountID),
+			offlinedownload.DirectoryIDEQ(source.OfflineDirectory().ID),
 			offlinedownload.StatusEQ(offlinedownload.StatusRunning),
+			offlinedownload.FileIDEQ(""),
 		).
 		Count(ctx)
 	return count > 0, err

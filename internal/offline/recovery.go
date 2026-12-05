@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ const (
 	// recoverSource. It stays below observationGap so unchanged syncs can skip
 	// their writes without hiding a stalled task.
 	observationRefresh = observationGap / 2
+	maxActionFailures  = 8
 )
 
 // Recovery thresholds are internal policy, independent of user preferences.
@@ -114,7 +116,7 @@ func (s *Service) recoverSource(ctx context.Context, source domain.LibrarySource
 			if state.Action == actionSwitch && !cfg.AutoSwitch && !state.Manual {
 				continue
 			}
-			if _, err := s.advance(ctx, record.ID, "", cache); err != nil {
+			if _, err := s.advanceWithConfig(ctx, record.ID, "", cache, &cfg, &prefs); err != nil {
 				if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 					return err
 				}
@@ -143,6 +145,9 @@ func (s *Service) recoverSource(ctx context.Context, source domain.LibrarySource
 				}
 				handled, err := s.restartOriginal(ctx, source, record, prefs)
 				if err != nil {
+					if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
+						return err
+					}
 					errs = append(errs, err)
 				}
 				if handled {
@@ -158,7 +163,7 @@ func (s *Service) recoverSource(ctx context.Context, source domain.LibrarySource
 			}
 			continue
 		}
-		if _, err := s.advance(ctx, record.ID, actionSwitch, cache); err != nil {
+		if _, err := s.advanceWithConfig(ctx, record.ID, actionSwitch, cache, &cfg, &prefs); err != nil {
 			if errors.Is(err, drive.ErrSourceChanged) || errors.Is(err, pan.ErrUnauthorized) {
 				return err
 			}
@@ -232,6 +237,10 @@ func (s *Service) nextCandidate(ctx context.Context, record *ent.OfflineDownload
 	return strings.ToLower(best.Hash), nil
 }
 
+func terminalActionError(cause error) bool {
+	return domain.IsKind(cause, domain.KindConflict) || domain.IsKind(cause, domain.KindInvalid)
+}
+
 func (s *Service) deferAction(ctx context.Context, record *ent.OfflineDownload, state *download.Recovery, cause error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -243,14 +252,28 @@ func (s *Service) deferAction(ctx context.Context, record *ent.OfflineDownload, 
 		state = recovery(current, state.Preferences)
 	}
 	state.Failures++
-	// Recovery retries are scheduled, not waited: the next poll observes
-	// RetryAt, so a long upstream cooldown never occupies a worker.
-	wait := time.Minute * time.Duration(1<<min(state.Failures-1, 6))
-	if delay, ok := domain.RetryDelay(cause); ok {
-		wait = max(wait, delay)
+	update := s.database.OfflineDownload.UpdateOneID(record.ID).SetError(domain.PublicMessage(cause))
+	accountLevel := errors.Is(cause, pan.ErrUnauthorized) || errors.Is(cause, drive.ErrSourceChanged)
+	shouldTerminate := state.Action != actionCancel && (terminalActionError(cause) || (!accountLevel && state.Failures >= maxActionFailures))
+	if shouldTerminate {
+		preserveRunning := state.Action == actionSwitch && !state.RemovalStarted && state.RemoteStatus != pan.OfflineStatusFailed
+		state.Action, state.NextHash = "", ""
+		state.SubmissionStarted, state.RemovalStarted = false, false
+		state.RetryAt, state.Failures = time.Time{}, 0
+		state.Exhausted = true
+		if !preserveRunning {
+			update.SetStatus(offlinedownload.StatusFailed)
+		}
+	} else {
+		// Recovery retries are scheduled, not waited: the next poll observes
+		// RetryAt, so a long upstream cooldown never occupies a worker.
+		wait := time.Minute * time.Duration(1<<min(state.Failures-1, 6))
+		if delay, ok := domain.RetryDelay(cause); ok {
+			wait = max(wait, delay)
+		}
+		state.RetryAt = s.now().Add(wait)
 	}
-	state.RetryAt = s.now().Add(wait)
-	if err := s.database.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).SetError(domain.PublicMessage(cause)).Exec(ctx); err != nil {
+	if err := update.SetRecovery(state).Exec(ctx); err != nil {
 		return err
 	}
 	s.tasks.NotifyOfflineChanged()
@@ -292,6 +315,7 @@ func (s *Service) restartOriginal(ctx context.Context, source domain.LibrarySour
 		return false, nil
 	}
 	submit := !state.RestartAt.IsZero()
+	prevAttempts, prevRestartAt := state.RestartAttempts, state.RestartAt
 	if submit {
 		state.RestartAttempts++
 	}
@@ -300,7 +324,52 @@ func (s *Service) restartOriginal(ctx context.Context, source domain.LibrarySour
 		return true, err
 	}
 	if submit {
-		return true, client.RestartOffline(ctx, record.InfoHash)
+		err := client.RestartOffline(ctx, record.InfoHash)
+		if err == nil {
+			// Transition back to Running so Sync tracks the restarted download
+			// immediately instead of skipping it during the 24h RestartAt cooldown.
+			state.RemoteStatus = pan.OfflineStatusWaiting
+			state.ObservedAt, state.ProgressAt = now, now
+			state.Stalled = false
+			state.RetryAt, state.Failures = time.Time{}, 0
+			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if saveErr := sess.Commit(commitCtx, func(tx *ent.Tx) error {
+				return tx.OfflineDownload.UpdateOneID(record.ID).
+					SetStatus(offlinedownload.StatusRunning).
+					SetRecovery(state).
+					ClearError().
+					Exec(commitCtx)
+			}); saveErr != nil {
+				slog.WarnContext(ctx, "mark restarted 115 offline task running", "task_id", record.ID, "error", saveErr)
+			} else {
+				s.tasks.NotifyOfflineChanged()
+				s.wakeSync()
+			}
+			return true, nil
+		}
+		if domain.IsKind(err, domain.KindBusy) || errors.Is(err, pan.ErrUnauthorized) {
+			// Request was explicitly rejected before restarting; restore the
+			// attempt budget and retry after a short backoff instead of 24h.
+			state.RestartAttempts = prevAttempts
+			if errors.Is(err, pan.ErrUnauthorized) {
+				state.RestartAt = prevRestartAt
+			} else {
+				wait := 5 * time.Minute
+				if delay, ok := domain.RetryDelay(err); ok {
+					wait = max(wait, delay)
+				}
+				state.RestartAt = now.Add(wait)
+			}
+			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if rollbackErr := sess.Commit(rollbackCtx, func(tx *ent.Tx) error {
+				return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).Exec(rollbackCtx)
+			}); rollbackErr != nil {
+				slog.WarnContext(ctx, "rollback rejected 115 restart budget", "task_id", record.ID, "error", rollbackErr)
+			}
+		}
+		return true, err
 	}
 	return true, nil
 }

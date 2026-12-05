@@ -790,3 +790,188 @@ func TestOriginalRestartBudgetSurvivesTimeout(t *testing.T) {
 		t.Fatal("restart budget exceeded")
 	}
 }
+
+func TestSyncSkipsCooldownFailedTaskWithoutPagingHistory(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	remote := r.remote[offlineHashA]
+	remote.Status = pan.OfflineStatusFailed
+	remote.CanRestart = true
+	r.remote[offlineHashA] = remote
+
+	pageCalls := 0
+	r.client.offlineTasks = func(_ context.Context, _ string, page int) (pan.OfflinePage, error) {
+		pageCalls++
+		if page == 1 {
+			return pan.OfflinePage{PageCount: 3, Tasks: []pan.OfflineTask{r.remote[offlineHashA]}}, nil
+		}
+		return pan.OfflinePage{PageCount: 3}, nil
+	}
+	restarts := 0
+	r.client.restartOffline = func(string) error {
+		restarts++
+		return nil
+	}
+
+	// First failure observation enters 24h cooldown without restarting.
+	r.poll(time.Minute)
+	if restarts != 0 {
+		t.Fatalf("unexpected immediate restart: %d", restarts)
+	}
+
+	// During cooldown, Sync must not fetch any offline history pages.
+	pageCalls = 0
+	r.poll(time.Minute)
+	r.poll(time.Hour)
+	if pageCalls != 0 {
+		t.Fatalf("cooldown failed task triggered %d page fetches, want 0", pageCalls)
+	}
+
+	// Once cooldown elapses, Sync resumes and restarts the task.
+	r.poll(23 * time.Hour)
+	if restarts != 1 || pageCalls != 3 {
+		t.Fatalf("after cooldown expected restart=1 pageCalls=3, got restart=%d pageCalls=%d", restarts, pageCalls)
+	}
+	stored := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if stored.Status != offlinedownload.StatusRunning || stored.Recovery.RestartAttempts != 1 {
+		t.Fatalf("expected StatusRunning and RestartAttempts=1 after restart, got status=%s recovery=%+v", stored.Status, stored.Recovery)
+	}
+
+	// Immediately after restart, Sync must keep polling and observe progress
+	// rather than being blinded by the 24h RestartAt cooldown.
+	remote = r.remote[offlineHashA]
+	remote.Status = pan.OfflineStatusRunning
+	remote.Progress = 65
+	remote.RawProgress = 65
+	remote.CanRestart = false
+	r.remote[offlineHashA] = remote
+	pageCalls = 0
+	r.poll(time.Minute)
+	stored = r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if pageCalls == 0 || stored.Progress != 65 {
+		t.Fatalf("restarted task was skipped during cooldown: pageCalls=%d progress=%d", pageCalls, stored.Progress)
+	}
+}
+
+func TestDeferActionTerminatesConflictAndExcessiveRetries(t *testing.T) {
+	t.Run("conflict", func(t *testing.T) {
+		r := newRecoveryRig(t)
+		r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+			return "", pan.ErrOfflineExists
+		}
+		r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, DirectoryID: "other-dir"}
+
+		if _, err := r.s.AddForAccount(t.Context(), "100", "fixture-movie", offlineHashA); !domain.IsKind(err, domain.KindConflict) {
+			t.Fatalf("expected conflict error, got %v", err)
+		}
+		rec := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
+		if rec.Status != offlinedownload.StatusFailed || rec.Recovery.Action != "" || !rec.Recovery.Exhausted || !rec.Recovery.RetryAt.IsZero() {
+			t.Fatalf("conflict action was not terminated: %+v %+v", rec, rec.Recovery)
+		}
+		pageCalls := 0
+		r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+			pageCalls++
+			return pan.OfflinePage{PageCount: 1}, nil
+		}
+		r.poll(2 * time.Hour)
+		if pageCalls != 0 {
+			t.Fatalf("terminated conflict task kept polling: %d", pageCalls)
+		}
+	})
+
+	t.Run("max_failures", func(t *testing.T) {
+		r := newRecoveryRig(t)
+		transient := errors.New("temporary upstream failure")
+		r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+			return "", transient
+		}
+		if _, err := r.s.AddForAccount(t.Context(), "100", "fixture-movie", offlineHashA); !errors.Is(err, transient) {
+			t.Fatalf("expected transient error, got %v", err)
+		}
+		rec := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
+		for i := 1; i < maxActionFailures; i++ {
+			if rec.Status != offlinedownload.StatusRunning || rec.Recovery.Action != actionSubmit {
+				t.Fatalf("attempt %d terminated early: %+v %+v", i, rec, rec.Recovery)
+			}
+			r.now = rec.Recovery.RetryAt
+			if err := r.s.Sync(t.Context()); !errors.Is(err, transient) {
+				t.Fatalf("attempt %d: %v", i+1, err)
+			}
+			rec = r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
+		}
+		if rec.Status != offlinedownload.StatusFailed || rec.Recovery.Action != "" || !rec.Recovery.Exhausted || !rec.Recovery.RetryAt.IsZero() || rec.Recovery.Failures != 0 {
+			t.Fatalf("task did not terminate cleanly after maxActionFailures: %+v %+v", rec, rec.Recovery)
+		}
+	})
+
+	t.Run("cancel_never_abandoned_and_running_preserved_on_switch_abort", func(t *testing.T) {
+		r := newRecoveryRig(t)
+		rec := r.add(offlineHashA)
+		// Stalled switch failing before removal must keep the running task alive.
+		r.client.removeOffline = func(context.Context, string, string) error {
+			return errors.New("temporary remove error")
+		}
+		delete(r.remote, offlineHashA)
+		// Trigger manual switch against a missing remote task (KindConflict before removal).
+		if _, err := r.s.TryNext(t.Context(), rec.ID); !domain.IsKind(err, domain.KindConflict) {
+			t.Fatalf("expected conflict error, got %v", err)
+		}
+		got := r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
+		if got.Status != offlinedownload.StatusRunning || got.Recovery.Action != "" || !got.Recovery.Exhausted || got.Recovery.Failures != 0 {
+			t.Fatalf("switch abort before removal should preserve running task: %+v %+v", got, got.Recovery)
+		}
+
+		// Explicit Cancel must keep retrying past maxActionFailures rather than dropping intent.
+		r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, Progress: 21, DirectoryID: "10"}
+		if _, err := r.s.Cancel(t.Context(), rec.ID); err == nil {
+			t.Fatal("expected cancel failure")
+		}
+		got = r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
+		for i := 1; i <= maxActionFailures; i++ {
+			r.now = got.Recovery.RetryAt
+			_ = r.s.Sync(t.Context())
+			got = r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
+			if got.Recovery.Action != actionCancel {
+				t.Fatalf("cancel action dropped at failure %d: %+v", i, got.Recovery)
+			}
+		}
+	})
+}
+
+func TestOriginalRestartBusyErrorRestoresBudgetAndUsesShortBackoff(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	remote := r.remote[offlineHashA]
+	remote.Status = pan.OfflineStatusFailed
+	remote.CanRestart = true
+	r.remote[offlineHashA] = remote
+
+	busy := domain.E(domain.KindBusy, "115 rate limited", nil)
+	calls := 0
+	r.client.restartOffline = func(string) error {
+		calls++
+		if calls == 1 {
+			return busy
+		}
+		return nil
+	}
+
+	r.poll(time.Minute)
+	r.now = r.now.Add(24 * time.Hour)
+	if err := r.s.Sync(t.Context()); !errors.Is(err, busy) {
+		t.Fatalf("expected busy error, got %v", err)
+	}
+	stored := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if stored.Recovery.RestartAttempts != 0 {
+		t.Fatalf("busy error consumed restart budget: %+v", stored.Recovery)
+	}
+	if !stored.Recovery.RestartAt.Equal(r.now.Add(5 * time.Minute)) {
+		t.Fatalf("expected 5m short backoff, got %v (now=%v)", stored.Recovery.RestartAt, r.now)
+	}
+
+	r.poll(5 * time.Minute)
+	stored = r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if calls != 2 || stored.Recovery.RestartAttempts != 1 {
+		t.Fatalf("short backoff retry did not succeed: calls=%d recovery=%+v", calls, stored.Recovery)
+	}
+}
