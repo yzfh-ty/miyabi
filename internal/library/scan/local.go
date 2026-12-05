@@ -94,6 +94,9 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if d.IsDir() && d.Name() == ".miyabi-trash" {
+			return filepath.SkipDir
+		}
 		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}

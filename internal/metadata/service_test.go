@@ -733,3 +733,33 @@ func TestConfirmedMissIsCachedAndSourceSettingsValidate(t *testing.T) {
 		t.Fatal("unknown source accepted")
 	}
 }
+
+func TestDetailReturnsWhileSupplementalSourceIsPending(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	official := &sourceStub{id: "fanza", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		<-started
+		m := completeFixture("fanza", code)
+		m.Detail.Cover = "cover"
+		return m, nil
+	}}
+	slow := &sourceStub{id: "slow", fetch: func(ctx context.Context, code string) (domain.MovieMetadata, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return domain.MovieMetadata{}, ctx.Err()
+		case <-release:
+		}
+		m := fixture("slow", code, "title")
+		m.Detail.Plot = "supplemental plot"
+		return m, nil
+	}}
+	s := newTestService(t, official, slow)
+	defer close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result, err := s.ResolveExcept(ctx, domain.MovieRef{Code: "ABP-123"}, "javdb")
+	if err != nil || result.Detail.Cover != "cover" || result.Detail.Plot == "supplemental plot" {
+		t.Fatal("detail did not complete independently", err)
+	}
+}

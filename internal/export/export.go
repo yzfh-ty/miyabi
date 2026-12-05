@@ -86,6 +86,9 @@ func RewriteSTRM(ctx context.Context, embyDir, publicURL, strmToken string) (int
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if d.IsDir() && d.Name() == ".miyabi-trash" {
+			return filepath.SkipDir
+		}
 		if d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return nil
 		}

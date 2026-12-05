@@ -8,6 +8,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/guangya"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/syncx"
@@ -62,10 +63,12 @@ func (r mountRecord) source() domain.LibrarySource {
 // Drive coordinates the registry of 115 accounts and their mounts. Every account
 // is independent; there is no primary account.
 type Drive struct {
-	database  *ent.Client
-	client    Client
-	providers map[string]Client
-	guangya   *guangya.Client
+	exportMgr      *export.Manager
+	exportNotifier export.MediaNotifier
+	database       *ent.Client
+	client         Client
+	providers      map[string]Client
+	guangya        *guangya.Client
 
 	mu     sync.Mutex
 	commit syncx.ContextLock
@@ -214,4 +217,10 @@ func (d *Drive) OpenMediaByProvider(ctx context.Context, provider, method, addre
 		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 	}
 	return client.OpenMedia(ctx, method, address, headers)
+}
+
+// SetExportCleanup connects explicit account removal to the current Emby export configuration.
+func (d *Drive) SetExportCleanup(mgr *export.Manager, notifier export.MediaNotifier) {
+	d.exportMgr = mgr
+	d.exportNotifier = notifier
 }

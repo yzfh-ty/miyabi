@@ -105,7 +105,7 @@ func (s *Service) UpdateSettings(ctx context.Context, settings []domain.SourceTo
 // merges the collected results in source order. No source is privileged; a
 // network failure never permits a weaker identity.
 func (s *Service) Resolve(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	return s.resolve(ctx, ref, nil)
+	return s.resolve(ctx, ref, nil, false)
 }
 
 // ResolveExcept behaves like Resolve but skips the given source IDs, letting a
@@ -118,10 +118,10 @@ func (s *Service) ResolveExcept(ctx context.Context, ref domain.MovieRef, exclud
 			skip[id] = true
 		}
 	}
-	return s.resolve(ctx, ref, skip)
+	return s.resolve(ctx, ref, skip, true)
 }
 
-func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[string]bool) (domain.MovieMetadata, error) {
+func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[string]bool, detailOnly bool) (domain.MovieMetadata, error) {
 	settings := s.Settings()
 	var failures []error
 	var failedSources []string
@@ -137,37 +137,62 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 		}
 	}
 	for _, layer := range codeid.Layers(ref.Code) {
-		// Query every enabled source for this layer concurrently, then merge the
-		// collected results in source order. Waiting for all sources keeps latency
-		// near the slowest single source instead of summing them; fetch already
-		// bounds concurrency via singleflight + a capacity semaphore.
 		prefetched := s.prefetchLayer(ctx, layer, ref.Refresh)
 		type outcome struct {
+			index  int
 			id     string
 			result domain.MovieMetadata
 			err    error
 			used   bool
 		}
 		outcomes := make([]outcome, len(settings))
-		var wg sync.WaitGroup
+		completed := make(chan outcome, len(settings))
+		pending, required := 0, 0
+		workCtx, cancel := context.WithCancel(ctx)
 		for i, setting := range settings {
 			if !setting.Enabled || skip[setting.ID] {
 				continue
 			}
-			source := s.sources[setting.ID]
-			if source == nil {
+			provider := s.sources[setting.ID]
+			if provider == nil {
 				continue
 			}
-			outcomes[i] = outcome{id: setting.ID, used: true}
-			wg.Add(1)
-			go func(index int, source Source) {
-				defer wg.Done()
-				result, err := s.resolveLayer(ctx, source, ref, layer, prefetched)
-				outcomes[index].result = result
-				outcomes[index].err = err
-			}(i, source)
+			pending++
+			if s.authoritative(setting.ID) {
+				required++
+			}
+			go func() {
+				result, err := s.resolveLayer(workCtx, provider, ref, layer, prefetched)
+				completed <- outcome{i, setting.ID, result, err, true}
+			}()
 		}
-		wg.Wait()
+		// Shared upstream fetches can still populate the cache for a full scrape.
+		for pending > 0 {
+			select {
+			case <-ctx.Done():
+				cancel()
+				return domain.MovieMetadata{}, ctx.Err()
+			case item := <-completed:
+				pending--
+				outcomes[item.index] = item
+				if s.authoritative(item.id) {
+					required--
+				}
+			}
+			if detailOnly && !ref.Refresh && authoritative && required == 0 && pending > 0 {
+				var ready []domain.MovieMetadata
+				for _, item := range outcomes {
+					if item.used && item.err == nil && item.result.Detail.Code != "" {
+						ready = append(ready, item.result)
+					}
+				}
+				detail := merge(ready, s.plotFallback).Detail
+				if detail.Code != "" && detail.Title != "" && detail.Cover != "" && len(detail.Actors) > 0 && len(detail.Tags) > 0 && len(detail.PreviewImages) > 0 {
+					break
+				}
+			}
+		}
+		cancel()
 		var results []domain.MovieMetadata
 		var confirmedCode string
 		var femaleCast []string

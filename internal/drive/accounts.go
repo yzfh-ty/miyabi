@@ -10,6 +10,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
+	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -199,7 +200,7 @@ func (d *Drive) removeAccount(ctx context.Context, accountID string) error {
 	if accountID == "" {
 		return nil
 	}
-	return d.removeAccountWhere(ctx, accountID, d.database.PanAccount.Delete())
+	return d.exportMgr.WithConfig(func(cfg export.Config) error { return d.disconnectLibrary(ctx, accountID, cfg) })
 }
 
 func (d *Drive) removeAccountWhere(ctx context.Context, accountID string, query *ent.PanAccountDelete) error {
