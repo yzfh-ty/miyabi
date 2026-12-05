@@ -26,7 +26,7 @@ export function PanDirectoryDialog({
   children
 }: {
   accountID: string
-  provider?: '115' | 'guangya'
+  provider?: '115' | 'guangya' | 'pikpak'
   directory?: PanDirectory
   downloadDirectory?: PanDirectory
   prescrapedDirectories?: PanDirectory[]
