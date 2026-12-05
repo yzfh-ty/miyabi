@@ -336,7 +336,7 @@ func (d *Drive) planOrganizeOffline(ctx context.Context, source domain.LibrarySo
 				continue
 			}
 			if err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-				return client.List(ctx, token, entry.ID, offset, 100)
+				return client.List(ctx, token, entry.ID, offset, panListPageLimit)
 			}, func(page pan.FilePage) (bool, error) {
 				if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
 					return false, ErrSourceChanged
@@ -599,7 +599,7 @@ func (d *Drive) cleanupStagingEntry(ctx context.Context, source domain.LibrarySo
 				dirID := queue[next]
 				keep := false
 				err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-					return client.List(ctx, token, dirID, offset, 100)
+					return client.List(ctx, token, dirID, offset, panListPageLimit)
 				}, func(page pan.FilePage) (bool, error) {
 					if !slices.ContainsFunc(page.Path, func(dir pan.Directory) bool { return dir.ID == staging.Directory.ID }) {
 						return false, ErrSourceChanged
@@ -734,7 +734,7 @@ func trimExt(name string) string {
 func ensureOrganizeDirectory(ctx context.Context, client organizeClient, token, parent, name string) (string, error) {
 	var found string
 	err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-		return client.List(ctx, token, parent, offset, 100)
+		return client.List(ctx, token, parent, offset, panListPageLimit)
 	}, func(page pan.FilePage) (bool, error) {
 		for _, entry := range page.Files {
 			if strings.EqualFold(entry.Name, name) {
@@ -761,7 +761,7 @@ type organizeNameIndex map[string]map[string]struct{}
 func listOrganizeNames(ctx context.Context, client organizeClient, token, parent string) (organizeNameIndex, error) {
 	names := make(organizeNameIndex)
 	err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-		return client.List(ctx, token, parent, offset, 100)
+		return client.List(ctx, token, parent, offset, panListPageLimit)
 	}, func(page pan.FilePage) (bool, error) {
 		for _, entry := range page.Files {
 			names.add(entry.ID, entry.Name)

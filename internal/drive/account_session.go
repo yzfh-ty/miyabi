@@ -180,9 +180,22 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 	return value, nil
 }
 
+const (
+	panListPageLimit     = 1000
+	defaultListPageLimit = 100
+)
+
+func listPageLimitForProvider(provider string) int {
+	if provider == "" || provider == Provider115 {
+		return panListPageLimit
+	}
+	return defaultListPageLimit
+}
+
 func (s *accountSession) List(ctx context.Context, dirID string, offset int) (pan.FilePage, error) {
+	limit := listPageLimitForProvider(s.provider)
 	return readAccount(ctx, s, func(token string) (pan.FilePage, error) {
-		return s.client.List(ctx, token, dirID, offset, 100)
+		return s.client.List(ctx, token, dirID, offset, limit)
 	})
 }
 

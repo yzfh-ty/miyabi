@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const MediaUserAgent = "Miyabi/1.0"
+const MediaUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/19C512 115wangpan_ios/36.2.20"
 
 type PlaySource struct {
 	URL        string `json:"url"`

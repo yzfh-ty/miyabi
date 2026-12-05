@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -18,22 +19,89 @@ const (
 )
 
 type Client struct {
-	http  *resty.Client
-	media *http.Client
+	http             *resty.Client
+	media            *http.Client
+	lifeFallback     webFallbackState
+	listFallback     webFallbackState
+	lifePageCooldown time.Duration
+	now              func() time.Time
+}
+
+const (
+	webFallbackPro405Threshold = 3
+	webFallbackDuration        = 24 * time.Hour
+)
+
+type webFallbackState struct {
+	mu       sync.Mutex
+	pro405   int
+	webUntil time.Time
+}
+
+func (s *webFallbackState) useWeb(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.webUntil.IsZero() {
+		return false
+	}
+	if now.Before(s.webUntil) {
+		return true
+	}
+	s.webUntil = time.Time{}
+	return false
+}
+
+func (s *webFallbackState) resetPro405() {
+	s.mu.Lock()
+	s.pro405 = 0
+	s.mu.Unlock()
+}
+
+func (s *webFallbackState) clearWeb() {
+	s.mu.Lock()
+	s.pro405 = 0
+	s.webUntil = time.Time{}
+	s.mu.Unlock()
+}
+
+func (s *webFallbackState) tripWeb(now time.Time) {
+	s.mu.Lock()
+	s.pro405 = 0
+	s.webUntil = now.Add(webFallbackDuration)
+	s.mu.Unlock()
+}
+
+func (s *webFallbackState) recordPro405(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pro405++
+	if s.pro405 >= webFallbackPro405Threshold {
+		s.pro405 = 0
+		s.webUntil = now.Add(webFallbackDuration)
+	}
+}
+
+func (client *Client) nowTime() time.Time {
+	if client.now != nil {
+		return client.now()
+	}
+	return time.Now()
 }
 
 const (
 	// requestTimeout bounds network I/O after throttling; media transfers only bound the
 	// wait for response headers because video bodies stream for hours.
 	requestTimeout = 35 * time.Second
-	// requestGap keeps the client under the 4 req/s that 115 tolerates safely.
-	requestGap = 250 * time.Millisecond
-	// maxInFlight bounds concurrent in-flight requests to avoid tripping 115 risk control.
-	maxInFlight = 2
+	// requestGap paces API calls at 2 req/s to avoid tripping 115 risk control.
+	requestGap = 500 * time.Millisecond
+	// maxInFlight serializes API requests to avoid concurrent burst pressure on 115.
+	maxInFlight = 1
 	// maxInlineRetryWait caps waiting inside one request. A longer Retry-After
 	// ends the request with an HTTPError hint so the task scheduler defers the
 	// work instead of holding a worker.
 	maxInlineRetryWait = 5 * time.Second
+	// defaultLifePageCooldown mirrors p115strmhelper's 2s pause between life-event pages.
+	defaultLifePageCooldown = 2 * time.Second
 )
 
 // New creates a 115 client. 115 is always reached directly: routing it through
@@ -55,8 +123,10 @@ func New() *Client {
 	mediaTransport := netx.NewTransport(nil)
 	mediaTransport.ResponseHeaderTimeout = requestTimeout
 	return &Client{
-		http:  httpClient,
-		media: &http.Client{Transport: mediaTransport},
+		http:             httpClient,
+		media:            &http.Client{Transport: mediaTransport},
+		lifePageCooldown: defaultLifePageCooldown,
+		now:              time.Now,
 	}
 }
 

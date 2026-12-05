@@ -67,6 +67,8 @@ func (a *App) pollSourceLife(ctx context.Context, source domain.LibrarySource) e
 	}
 	staging := map[string]bool{}
 	imports := map[string]map[string]bool{}
+	infoCache := map[string]pan.FileInfo{}
+	missingCache := map[string]bool{}
 	var organized bool
 	for _, event := range events {
 		switch event.Type {
@@ -77,12 +79,20 @@ func (a *App) pollSourceLife(ctx context.Context, source domain.LibrarySource) e
 		if event.FileID == "" {
 			continue
 		}
-		info, err := sess.Info(ctx, event.FileID)
-		if errors.Is(err, pan.ErrNotFound) {
+		if missingCache[event.FileID] {
 			continue
 		}
-		if err != nil {
-			return err
+		info, cached := infoCache[event.FileID]
+		if !cached {
+			info, err = sess.Info(ctx, event.FileID)
+			if errors.Is(err, pan.ErrNotFound) {
+				missingCache[event.FileID] = true
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			infoCache[event.FileID] = info
 		}
 		if drive.WithinSource(info, source.DownloadSource()) {
 			id := info.ID
@@ -133,12 +143,14 @@ func (a *App) pollSourceLife(ctx context.Context, source domain.LibrarySource) e
 			organized = organized || drive.WithinSource(info, source)
 		}
 	}
+	var organizeErr error
 	if len(staging) > 0 {
-		if err := a.offline.OrganizeStagingSource(ctx, source, staging); err != nil {
-			return err
-		}
+		// Advance the life cursor even if immediate staging organization fails:
+		// the periodic OrganizeStaging worker retries staging folders independently,
+		// so holding the cursor would replay the same life batch every minute.
+		organizeErr = a.offline.OrganizeStagingSource(ctx, source, staging)
 	}
-	return sess.Commit(ctx, func(tx *ent.Tx) error {
+	commitErr := sess.Commit(ctx, func(tx *ent.Tx) error {
 		if organized {
 			if _, err := a.library.EnqueueTargetedScan(ctx, tx, source, source.Directory.ID, 0, ""); err != nil {
 				return err
@@ -159,4 +171,5 @@ func (a *App) pollSourceLife(ctx context.Context, source domain.LibrarySource) e
 		}
 		return database.SaveSetting(ctx, tx.Client(), key, events[len(events)-1].LifeCursor)
 	})
+	return errors.Join(commitErr, organizeErr)
 }

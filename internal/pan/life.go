@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"strconv"
+	"time"
 )
 
 type LifeCursor struct {
@@ -20,10 +22,57 @@ type LifeEvent struct {
 }
 
 // LifeEvents returns one polling interval in chronological order. The caller advances its cursor after handling it.
+// Matches p115strmhelper: prefers proapi (/ios/behavior/detail) with bidirectional 405 fallback to webapi
+// and switches to webapi for 24h after 3 consecutive proapi 405 responses.
 func (c *Client) LifeEvents(ctx context.Context, cookie string, after LifeCursor) ([]LifeEvent, error) {
+	useWeb := c.lifeFallback.useWeb(c.nowTime())
+	events, err := c.fetchLifeEvents(ctx, cookie, after, useWeb)
+	if err == nil {
+		if !useWeb {
+			c.lifeFallback.resetPro405()
+		}
+		return events, nil
+	}
+	if !isHTTPStatus(err, http.StatusMethodNotAllowed) {
+		return nil, err
+	}
+	if useWeb {
+		events, err = c.fetchLifeEvents(ctx, cookie, after, false)
+		if err != nil {
+			return nil, err
+		}
+		c.lifeFallback.clearWeb()
+		return events, nil
+	}
+	events, err = c.fetchLifeEvents(ctx, cookie, after, true)
+	if err != nil {
+		return nil, err
+	}
+	c.lifeFallback.recordPro405(c.nowTime())
+	return events, nil
+}
+
+func (c *Client) fetchLifeEvents(ctx context.Context, cookie string, after LifeCursor, useWeb bool) ([]LifeEvent, error) {
+	baseURL := apiURL + "/ios"
+	if useWeb {
+		baseURL = cookieFilesURL
+	}
+	limit := 1000
+	if after.Time != 0 || after.ID != 0 {
+		limit = 64
+	}
 	var events []LifeEvent
 	seen := map[int64]bool{}
 	for offset := 0; ; {
+		if offset > 0 && c.lifePageCooldown > 0 {
+			timer := time.NewTimer(c.lifePageCooldown)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
 		var reply struct {
 			Data struct {
 				Count json.Number `json:"count"`
@@ -35,8 +84,8 @@ func (c *Client) LifeEvents(ctx context.Context, cookie string, after LifeCursor
 				} `json:"list"`
 			} `json:"data"`
 		}
-		err := c.cookieGET(ctx, cookie, cookieFilesURL+"/behavior/detail?type=&limit=64&offset="+strconv.Itoa(offset), &reply)
-		if err != nil {
+		endpoint := baseURL + "/behavior/detail?type=&limit=" + strconv.Itoa(limit) + "&offset=" + strconv.Itoa(offset)
+		if err := c.cookieGET(ctx, cookie, endpoint, &reply); err != nil {
 			return nil, err
 		}
 		count, err := reply.Data.Count.Int64()
@@ -76,6 +125,7 @@ func (c *Client) LifeEvents(ctx context.Context, cookie string, after LifeCursor
 		if len(reply.Data.List) == 0 {
 			return nil, errors.New("115 生活事件分页不完整")
 		}
+		limit = 1000
 	}
 	slices.SortFunc(events, func(a, b LifeEvent) int {
 		return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
