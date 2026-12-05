@@ -210,6 +210,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	panAPI.GET("/cookie/login/:id", panCookieLoginStatusHandler(deps.Drive))
 	panAPI.POST("/guangya/login", panBeginGuangyaLoginHandler(deps.Drive))
 	panAPI.GET("/guangya/login/:id", panGuangyaLoginStatusHandler(deps.Drive))
+	panAPI.POST("/pikpak/login", panBeginPikPakLoginHandler(deps.Drive))
+	panAPI.GET("/pikpak/login/:id", panPikPakLoginStatusHandler(deps.Drive))
 
 	if deps.Frontend != nil {
 		installFrontend(router, deps.Frontend)

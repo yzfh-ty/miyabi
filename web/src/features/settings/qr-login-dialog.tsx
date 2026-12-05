@@ -60,6 +60,14 @@ const loginConfig = {
     expiredMessage: '二维码已过期，请重新获取。',
     canceledMessage: '已取消授权或会话已被替换，请重新扫码。',
     deferAuthorized: true
+  },
+  pikpak: {
+    title: '登录 PikPak',
+    description: '请使用 PikPak App 扫码，并在手机上确认登录。',
+    expiredMessage: '二维码已过期，请重新获取。',
+    canceledMessage: '已取消授权或会话已被替换，请重新扫码。',
+    refreshExpired: false,
+    deferAuthorized: true
   }
 } as const
 
@@ -79,9 +87,9 @@ export function QrLoginDialog({
   const [open, setOpen] = useState(false)
   const [cookieApp, setCookieApp] = useState('alipaymini')
   const login = useBeginLogin(provider, accountID)
-  // Binding the Guangya account switches the source card away from its login
-  // branch, which unmounts this dialog. Report the account only after the exit
-  // animation completes.
+  // Binding a Guangya/PikPak account switches the source card away from its
+  // login branch, which unmounts this dialog. Report the account only after the
+  // exit animation completes.
   const authorizedAccountID = useRef('')
 
   function changeOpen(next: boolean) {

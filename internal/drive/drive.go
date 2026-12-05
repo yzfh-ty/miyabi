@@ -12,17 +12,20 @@ import (
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/guangya"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/pikpak"
 	"github.com/ppxb/miyabi/internal/syncx"
 	"golang.org/x/sync/singleflight"
 )
 
 const (
-	// Provider115 and ProviderGuangya identify the storage backend of an account.
+	// Provider115, ProviderGuangya, and ProviderPikPak identify the storage
+	// backend of an account.
 	Provider115     = "115"
 	ProviderGuangya = "guangya"
+	ProviderPikPak  = "pikpak"
 )
 
-// Client abstracts authenticated cloud storage operations.
+// Client abstracts the upstream pan API calls shared by storage providers.
 type Client interface {
 	Close()
 	accountClient
@@ -70,6 +73,7 @@ type Drive struct {
 	client         Client
 	providers      map[string]Client
 	guangya        *guangya.Client
+	pikpak         *pikpak.Client
 
 	mu     sync.Mutex
 	commit syncx.ContextLock
@@ -78,6 +82,7 @@ type Drive struct {
 
 	login            qrLogin
 	guangyaLogin     guangyaLogin
+	pikpakLogin      pikpakLogin
 	mountListener    MountListener
 	media            mediaResolver
 	playbackCopyMu   sync.Mutex
@@ -110,10 +115,16 @@ func New(ctx context.Context, db *ent.Client) (*Drive, error) {
 	client := pan.New()
 	client.EnableDynamicUA()
 	client.SetFallbackStore(ctx, dbFallbackStore{db: db})
-	d, err := newDrive(ctx, db, map[string]Client{Provider115: client, ProviderGuangya: gy}, gy)
+	pk := pikpak.New()
+	d, err := newDrive(ctx, db, map[string]Client{
+		Provider115:     client,
+		ProviderGuangya: gy,
+		ProviderPikPak:  pk,
+	}, gy, pk)
 	if err != nil {
 		client.Close()
 		gy.Close()
+		pk.Close()
 	}
 	return d, err
 }
@@ -132,15 +143,16 @@ func (s dbFallbackStore) Save(ctx context.Context, name string, snap pan.Fallbac
 
 // NewWithClient keeps the 115-only constructor used by tests.
 func NewWithClient(ctx context.Context, db *ent.Client, client Client) (*Drive, error) {
-	return newDrive(ctx, db, map[string]Client{Provider115: client}, nil)
+	return newDrive(ctx, db, map[string]Client{Provider115: client}, nil, nil)
 }
 
-func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy *guangya.Client) (*Drive, error) {
+func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy *guangya.Client, pk *pikpak.Client) (*Drive, error) {
 	d := &Drive{
 		database:            db,
 		client:              providers[Provider115],
 		providers:           providers,
 		guangya:             gy,
+		pikpak:              pk,
 		refreshStop:         make(chan struct{}),
 		accountCredVersions: make(map[string]uint64),
 		accountAuthVersions: make(map[string]uint64),
@@ -149,6 +161,7 @@ func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy
 	}
 	d.login.drive = d
 	d.guangyaLogin.drive = d
+	d.pikpakLogin.drive = d
 	return d, nil
 }
 
@@ -175,6 +188,9 @@ func (d *Drive) Close() {
 	}
 	if d.guangya != nil && Client(d.guangya) != d.client {
 		d.guangya.Close()
+	}
+	if d.pikpak != nil {
+		d.pikpak.Close()
 	}
 }
 

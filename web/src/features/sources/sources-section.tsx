@@ -208,7 +208,7 @@ function SourceCard({
   onEdit: () => void
   onBind: (accountID: string) => void
 }) {
-  return source.kind === '115' || source.kind === 'guangya' ? (
+  return source.kind === '115' || source.kind === 'guangya' || source.kind === 'pikpak' ? (
     <PanSourceCard source={source} provider={source.kind} onEdit={onEdit} onBind={onBind} />
   ) : (
     <PlainSourceCard source={source} onEdit={onEdit} />
@@ -250,7 +250,7 @@ function PanSourceCard({
   onBind
 }: {
   source: StorageSource
-  provider: '115' | 'guangya'
+  provider: '115' | 'guangya' | 'pikpak'
   onEdit: () => void
   onBind: (accountID: string) => void
 }) {
@@ -292,8 +292,8 @@ function PanSourceCard({
         {!accountID ? (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">未绑定账号</span>
-            {provider === 'guangya' && (
-              <QrLoginDialog provider="guangya" onAuthorized={onBind}>
+            {(provider === 'guangya' || provider === 'pikpak') && (
+              <QrLoginDialog provider={provider} onAuthorized={onBind}>
                 <Button size="icon" variant="outline" aria-label={`登录${providerLabel}`}>
                   <QrCodeIcon />
                 </Button>
@@ -344,45 +344,49 @@ function PanSourceCard({
               <PanSpaceBlocks space={profile.space} />
             ) : null}
 
-            <div className="flex items-center justify-between gap-2">
-              <dl className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
-                {provider === '115' && (
-                  <>
-                    <dt className="text-muted-foreground">已刮削目录</dt>
-                    <dd className="min-w-0">
-                      {status.data?.prescraped_directories?.length
-                        ? status.data.prescraped_directories.map(dir => (
-                            <div key={dir.id} className="truncate" title={dir.path}>
-                              {dir.path}
-                            </div>
-                          ))
-                        : '未绑定'}
-                    </dd>
-                    <dt className="text-muted-foreground">临时目录</dt>
-                    <dd className="truncate" title={status.data?.download_directory?.path}>
-                      {status.data?.download_directory?.path ?? '未绑定'}
-                    </dd>
-                  </>
-                )}
-                <dt className="text-muted-foreground">
-                  {provider === '115' ? '整理后目录' : '媒体目录'}
-                </dt>
-                <dd className="truncate" title={status.data?.directory?.path}>
-                  {status.data?.directory?.path ?? '未绑定'}
-                </dd>
-              </dl>
-              <PanDirectoryDialog
-                accountID={accountID}
-                provider={provider}
-                directory={status.data?.directory}
-                downloadDirectory={status.data?.download_directory}
-                prescrapedDirectories={status.data?.prescraped_directories}
-              >
-                <Button variant="ghost" size="icon" aria-label="修改目录">
-                  <FolderOpenIcon />
-                </Button>
-              </PanDirectoryDialog>
-            </div>
+            {provider === 'pikpak' ? (
+              <span className="text-xs text-muted-foreground">PikPak 目录功能待接入</span>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                <dl className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
+                  {provider === '115' && (
+                    <>
+                      <dt className="text-muted-foreground">已刮削目录</dt>
+                      <dd className="min-w-0">
+                        {status.data?.prescraped_directories?.length
+                          ? status.data.prescraped_directories.map(dir => (
+                              <div key={dir.id} className="truncate" title={dir.path}>
+                                {dir.path}
+                              </div>
+                            ))
+                          : '未绑定'}
+                      </dd>
+                      <dt className="text-muted-foreground">临时目录</dt>
+                      <dd className="truncate" title={status.data?.download_directory?.path}>
+                        {status.data?.download_directory?.path ?? '未绑定'}
+                      </dd>
+                    </>
+                  )}
+                  <dt className="text-muted-foreground">
+                    {provider === '115' ? '整理后目录' : '媒体目录'}
+                  </dt>
+                  <dd className="truncate" title={status.data?.directory?.path}>
+                    {status.data?.directory?.path ?? '未绑定'}
+                  </dd>
+                </dl>
+                <PanDirectoryDialog
+                  accountID={accountID}
+                  provider={provider}
+                  directory={status.data?.directory}
+                  downloadDirectory={status.data?.download_directory}
+                  prescrapedDirectories={status.data?.prescraped_directories}
+                >
+                  <Button variant="ghost" size="icon" aria-label="修改目录">
+                    <FolderOpenIcon />
+                  </Button>
+                </PanDirectoryDialog>
+              </div>
+            )}
           </div>
         )}
       </CardContent>
@@ -496,8 +500,8 @@ function SourceDialog({
               </SelectTrigger>
               <SelectContent>
                 {KIND_ORDER.map(value => (
-                  <SelectItem key={value} value={value} disabled={value === 'pikpak'}>
-                    {value === 'pikpak' ? `${KIND_LABELS[value]}（即将支持）` : KIND_LABELS[value]}
+                  <SelectItem key={value} value={value}>
+                    {KIND_LABELS[value]}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -538,7 +542,11 @@ function SourceDialog({
               </Field>
             </>
           ) : (
-            <FieldDescription>保存后请在卡片中登录账号，登录后再选择媒体目录。</FieldDescription>
+            <FieldDescription>
+              {kind === 'pikpak'
+                ? '保存后请在卡片中登录 PikPak 账号。目录功能待接入。'
+                : '保存后请在卡片中登录账号，登录后再选择媒体目录。'}
+            </FieldDescription>
           )}
 
           <Field orientation="horizontal">

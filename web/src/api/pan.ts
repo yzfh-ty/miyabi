@@ -52,7 +52,7 @@ type PanFilePage = {
   has_more: boolean
 }
 
-export type LoginProvider = 'guangya' | 'cookie'
+export type LoginProvider = 'guangya' | 'cookie' | 'pikpak'
 
 export type PanLoginState = 'waiting' | 'scanned' | 'authorized' | 'expired' | 'canceled'
 
@@ -61,6 +61,7 @@ export type LoginSession = {
   qr_code_url: string
 }
 
+
 type PanLoginStatus = {
   state: PanLoginState
   account_id?: string
@@ -68,7 +69,8 @@ type PanLoginStatus = {
 
 const loginProviderConfig = {
   cookie: { path: '/api/pan/cookie/login', queryKey: panKeys.login, pollInterval: 1500 },
-  guangya: { path: '/api/pan/guangya/login', queryKey: panKeys.guangyaLogin, pollInterval: 2000 }
+  guangya: { path: '/api/pan/guangya/login', queryKey: panKeys.guangyaLogin, pollInterval: 2000 },
+  pikpak: { path: '/api/pan/pikpak/login', queryKey: panKeys.pikpakLogin, pollInterval: 2000 }
 } as const
 
 export { panKeys }
@@ -88,7 +90,10 @@ export function useBeginLogin(provider: LoginProvider, accountID?: string) {
           account_id: accountID
         })
       }
-      return apiPost<LoginSession>(loginProviderConfig.guangya.path)
+      if (provider === 'guangya') {
+        return apiPost<LoginSession>(loginProviderConfig.guangya.path)
+      }
+      return apiPost<LoginSession>(loginProviderConfig.pikpak.path)
     },
     gcTime: 0
   })
