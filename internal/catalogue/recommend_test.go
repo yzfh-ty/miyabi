@@ -9,17 +9,15 @@ import (
 )
 
 type stubMetadataResolver struct {
-	meta     domain.MovieMetadata
-	err      error
-	calls    int
-	ref      domain.MovieRef
-	excluded []string
+	meta  domain.MovieMetadata
+	err   error
+	calls int
+	ref   domain.MovieRef
 }
 
-func (resolver *stubMetadataResolver) ResolveExcept(_ context.Context, ref domain.MovieRef, excluded ...string) (domain.MovieMetadata, error) {
+func (resolver *stubMetadataResolver) ResolveDetail(_ context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	resolver.calls++
 	resolver.ref = ref
-	resolver.excluded = excluded
 	return resolver.meta, resolver.err
 }
 
@@ -48,9 +46,8 @@ func TestDetailWithRecommendationsUsesMetadataAndLocalRecommendations(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolver.calls != 1 || resolver.ref.Code != "SSIS-001" ||
-		len(resolver.excluded) != 1 || resolver.excluded[0] != "javdb" {
-		t.Fatalf("resolver call = %d ref = %+v excluded = %v", resolver.calls, resolver.ref, resolver.excluded)
+	if resolver.calls != 1 || resolver.ref.Code != "SSIS-001" {
+		t.Fatalf("resolver call = %d ref = %+v", resolver.calls, resolver.ref)
 	}
 	if detail.Code != "SSIS-001" || detail.Title != "Title" || detail.Zone != domain.ZoneCensored {
 		t.Fatalf("detail = %+v", detail)
@@ -63,6 +60,21 @@ func TestDetailWithRecommendationsUsesMetadataAndLocalRecommendations(t *testing
 	service.AttachRecommendations(ctx, meta, &saved)
 	if len(saved.ActorMovies) != 1 || saved.ActorMovies[0].Code != "SSIS-002" {
 		t.Fatalf("attached actor movies = %+v", saved.ActorMovies)
+	}
+}
+
+func TestDetailWithRecommendationsPassesJavdbIDFromPath(t *testing.T) {
+	service := &Service{}
+	resolver := &stubMetadataResolver{meta: domain.MovieMetadata{Detail: domain.MovieDetail{Movie: domain.Movie{
+		Code: "SSIS-001", Title: "Title",
+	}}}}
+	service.SetMetadataResolver(resolver)
+
+	if _, err := service.DetailWithRecommendations(t.Context(), "ZY5eq", "SSIS-001"); err != nil {
+		t.Fatal(err)
+	}
+	if resolver.ref.Code != "SSIS-001" || resolver.ref.JavdbID != "ZY5eq" {
+		t.Fatalf("resolver ref = %+v", resolver.ref)
 	}
 }
 
@@ -110,7 +122,7 @@ func TestDetailWithRecommendationsKeepsDetailWhenRecommendationsFail(t *testing.
 
 func TestDetailWithRecommendationsFallsBackToCatalogueForInvalidCodes(t *testing.T) {
 	provider := &stubProviderWithMagnets{}
-	service := newService(nil, provider, nil, unexpectedLocalState{t: t}, persistedRoute{}, nil)
+	service := newService(nil, provider, nil, unexpectedLocalState{t: t}, nil)
 	defer service.Close()
 
 	detail, err := service.DetailWithRecommendations(t.Context(), "movie-exact", "")

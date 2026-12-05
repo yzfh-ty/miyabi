@@ -101,6 +101,9 @@ type MovieDetail struct {
 	Zone          Zone             `json:"zone"`
 	ActorMovies   []MovieReference `json:"actor_movies"`
 	RelatedMovies []MovieReference `json:"related_movies"`
+	// Magnets is populated when a provider's detail page carries magnet links.
+	// It stays out of API payloads: magnets have their own endpoint and cache.
+	Magnets []Magnet `json:"-"`
 }
 
 // PreviewImage is one image returned for a movie preview gallery.
@@ -127,7 +130,6 @@ type Tag struct {
 	CategoryID string `json:"category_id"`
 }
 
-// TagOption is a content tag or a browse option such as year or resource type.
 type TagOption struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`

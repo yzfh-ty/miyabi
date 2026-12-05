@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -130,9 +131,11 @@ func TestSourceFailuresExposeOnlySourceNamesAndKeepDiagnosticCauses(t *testing.T
 func completeFixture(provider, code string) domain.MovieMetadata {
 	m := fixture(provider, code, provider+" title")
 	m.Detail.ReleaseDate, m.Detail.Duration = "2026-01-01", 120
+	m.Detail.Cover = provider + " cover"
 	m.Detail.Actors = []domain.Actor{{Provider: provider, ID: "actor", Name: "Actor"}}
 	m.Detail.Maker = &domain.Maker{Provider: provider, ID: "maker", Name: "Studio"}
 	m.Detail.Tags = []domain.Tag{{Provider: provider, ID: "tag", Name: "Genre"}}
+	m.Detail.Magnets = []domain.Magnet{{Hash: "1111111111111111111111111111111111111111", Sources: []string{domain.MagnetSourceJavDB}}}
 	m.Images = []domain.ImageCandidate{{Provider: provider, URL: "cover", Role: "cover"}, {Provider: provider, URL: "preview", Role: "preview"}}
 	return m
 }
@@ -167,6 +170,38 @@ func TestCompleteOfficialMetadataStillQueriesJavDBAndReusesCache(t *testing.T) {
 	}
 	if _, err := s.Fallback(t.Context(), domain.MovieRef{Code: "ABP-123"}); err == nil {
 		t.Fatal("disabled javdb should not be used as a fallback")
+	}
+}
+
+func TestResolveAbandonsSlowSupplementalAfterRequiredFieldsComplete(t *testing.T) {
+	started := make(chan struct{})
+	official := &sourceStub{id: "fanza", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		<-started
+		return completeFixture("fanza", code), nil
+	}}
+	catalogue := &sourceStub{id: "javdb", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return completeFixture("javdb", code), nil
+	}}
+	slow := &sourceStub{id: "slow", fetch: func(ctx context.Context, _ string) (domain.MovieMetadata, error) {
+		close(started)
+		<-ctx.Done()
+		return domain.MovieMetadata{}, ctx.Err()
+	}}
+
+	s := newTestService(t, official, catalogue, slow)
+	start := time.Now()
+	result, err := s.ResolveDetail(t.Context(), domain.MovieRef{Code: "ABP-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("slow supplemental source was not abandoned: %v", elapsed)
+	}
+	if slow.calls.Load() != 1 {
+		t.Fatalf("slow source calls = %d, want 1", slow.calls.Load())
+	}
+	if len(result.Detail.Magnets) != 1 || result.Detail.Magnets[0].Hash != "1111111111111111111111111111111111111111" {
+		t.Fatalf("magnets = %+v", result.Detail.Magnets)
 	}
 }
 
@@ -761,5 +796,28 @@ func TestDetailReturnsWhileSupplementalSourceIsPending(t *testing.T) {
 	result, err := s.ResolveExcept(ctx, domain.MovieRef{Code: "ABP-123"}, "javdb")
 	if err != nil || result.Detail.Cover != "cover" || result.Detail.Plot == "supplemental plot" {
 		t.Fatal("detail did not complete independently", err)
+	}
+}
+
+func TestExplicitJavdbIDIsolatesCachedMatchesAndMisses(t *testing.T) {
+	provider := &sourceStub{id: "javdb"}
+	provider.fetch = func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		if provider.calls.Load() == 1 {
+			return domain.MovieMetadata{}, ErrNotFound
+		}
+		return fixture("javdb", code, fmt.Sprint(provider.calls.Load())), nil
+	}
+	svc := newTestService(t, provider)
+	for i, id := range []string{"", "first", "second", "first"} {
+		result, err := svc.ResolveDetail(t.Context(), domain.MovieRef{Code: "ABP-123", JavdbID: id})
+		if i == 0 {
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err != nil || result.Detail.Title != []string{"", "2", "3", "2"}[i] {
+			t.Fatalf("wrong cached result for %q: %q, %v", id, result.Detail.Title, err)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package catalogue
 import (
 	"context"
 	"log/slog"
+	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -18,7 +19,7 @@ const recommendationLimit = 12
 
 // MetadataResolver supplies multi-source metadata for code-based details.
 type MetadataResolver interface {
-	ResolveExcept(context.Context, domain.MovieRef, ...string) (domain.MovieMetadata, error)
+	ResolveDetail(context.Context, domain.MovieRef) (domain.MovieMetadata, error)
 }
 
 // SetMetadataResolver wires the metadata layer used by DetailWithRecommendations.
@@ -28,9 +29,9 @@ func (service *Service) SetMetadataResolver(resolver MetadataResolver) {
 }
 
 // DetailWithRecommendations resolves a discover detail. A valid code is resolved
-// from multi-source metadata with JavDB excluded; otherwise the JavDB catalogue
-// entry is used. Recommendations always come from already-indexed local data,
-// never from a source's suggestion lists.
+// from all enabled metadata sources, including JavDB; otherwise the JavDB
+// catalogue entry is used. Recommendations always come from already-indexed
+// local data, never from a source's suggestion lists.
 func (service *Service) DetailWithRecommendations(ctx context.Context, id, code string) (MovieDetail, error) {
 	code = codeid.Normalize(code)
 	if code == "" {
@@ -42,7 +43,7 @@ func (service *Service) DetailWithRecommendations(ctx context.Context, id, code 
 	if service.metadata == nil {
 		return MovieDetail{}, domain.E(domain.KindUnexpected, "metadata resolver is not configured", nil)
 	}
-	meta, err := service.metadata.ResolveExcept(ctx, domain.MovieRef{Code: code}, "javdb")
+	meta, err := service.metadata.ResolveDetail(ctx, domain.MovieRef{Code: code, JavdbID: service.javdbIDForDetail(ctx, id, code)})
 	if err != nil {
 		return MovieDetail{}, err
 	}
@@ -52,6 +53,22 @@ func (service *Service) DetailWithRecommendations(ctx context.Context, id, code 
 		detail.RelatedMovies = related
 	}
 	return detail, nil
+}
+
+// javdbIDForDetail prefers the id from a JavDB catalogue card, then the id
+// persisted in the local library metadata. JavDB detail pages are id-only;
+// searching for a code is no longer available anonymously.
+func (service *Service) javdbIDForDetail(ctx context.Context, id, code string) string {
+	if id = strings.TrimSpace(id); id != "" && !codeid.IsFormatEquivalent(id, code) {
+		return id
+	}
+	if service.database != nil {
+		record, err := service.database.Movie.Query().Where(movie.CodeEQ(code)).Only(ctx)
+		if err == nil && record.Metadata != nil {
+			return record.Metadata.SourceID(domain.MagnetSourceJavDB)
+		}
+	}
+	return ""
 }
 
 // AttachRecommendations fills a saved-library detail with recommendations

@@ -94,7 +94,7 @@ func (c *Client) accountJSON(ctx context.Context, path string, params url.Values
 		return err
 	}
 	defer sessionClient.CloseIdleConnections()
-	t, err := routeTransport(webBaseURL, sessionClient, c.options)
+	t, err := newTransport(webBaseURL, sessionClient, c.options)
 	if err != nil {
 		return err
 	}
@@ -110,4 +110,9 @@ func (c *Client) accountJSON(ctx context.Context, path string, params url.Values
 		return fmt.Errorf("get authenticated JavDB data: %w", err)
 	}
 	return nil
+}
+
+func (c *Client) HasAccountSession() bool {
+	token, _ := c.categorySession.Load().(string)
+	return token != ""
 }

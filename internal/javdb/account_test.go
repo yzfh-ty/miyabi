@@ -12,6 +12,7 @@ import (
 
 func TestLoginAndCategorySession(t *testing.T) {
 	const token = "fixture-session"
+	var tagsCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Cookie") != "" {
 			t.Error("login cookies escaped their request")
@@ -52,7 +53,14 @@ func TestLoginAndCategorySession(t *testing.T) {
 			}
 			fmt.Fprint(w, webSearchSample)
 		case "/api/v2/tags", "/api/v1/movies/tags":
-			if r.Header.Get("Authorization") != "Bearer "+token {
+			want := "Bearer " + token
+			if r.URL.Path == "/api/v2/tags" {
+				tagsCalls++
+				if tagsCalls == 2 {
+					want = ""
+				}
+			}
+			if r.Header.Get("Authorization") != want {
 				t.Error("missing session")
 			}
 			fmt.Fprint(w, `{"success":1,"data":{"tags":[],"movies":[]}}`)
@@ -64,16 +72,10 @@ func TestLoginAndCategorySession(t *testing.T) {
 	old := webBaseURL
 	webBaseURL = server.URL
 	t.Cleanup(func() { webBaseURL = old })
-	mirrorCalls := 0
-	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mirrorCalls++
-		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
-			t.Error("credentials sent to mirror")
-		}
-		fmt.Fprint(w, `{"success":1,"data":{"tags":[],"movies":[]}}`)
-	}))
-	defer mirror.Close()
-	c, err := New(Options{DeviceUUID: "00000000-0000-4000-8000-000000000001", CachedHost: mirror.URL})
+	oldAPI := apiBaseURL
+	apiBaseURL = server.URL
+	t.Cleanup(func() { apiBaseURL = oldAPI })
+	c, err := New(Options{DeviceUUID: "00000000-0000-4000-8000-000000000001"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +96,7 @@ func TestLoginAndCategorySession(t *testing.T) {
 	if err != nil || id != "fixture" {
 		t.Fatalf("authenticated search = %q, %v", id, err)
 	}
-	c.webFallback.Store(true)
+
 	detail, err := c.MovieDetail(t.Context(), id)
 	if err != nil || detail.Code != "ABP-123" || detail.Title != "Fixture" {
 		t.Fatalf("authenticated detail = %+v, %v", detail, err)
@@ -110,8 +112,5 @@ func TestLoginAndCategorySession(t *testing.T) {
 	c.SetCategorySession(v)
 	if _, err = c.ResolveMovieID(t.Context(), "ABP-999"); err == nil {
 		t.Fatal("authenticated search must return the upstream rate limit")
-	}
-	if mirrorCalls != 1 {
-		t.Fatalf("anonymous mirror calls=%d", mirrorCalls)
 	}
 }

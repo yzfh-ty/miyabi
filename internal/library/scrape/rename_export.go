@@ -36,14 +36,24 @@ func (service *Service) removePreviousExport(ctx context.Context, root string, r
 	if err != nil {
 		return "", err
 	}
-	// Match the writer's exact naming rules, including positive disc numbers.
-	generated := regexp.MustCompile(`^` + regexp.QuoteMeta(nfo.FileStem(oldCode)) + `(?:\.nfo|(?:-cd[1-9][0-9]*)?\.strm)$`)
+	// Match the writer's exact naming rules, including the generic NFO and
+	// positive disc numbers.
+	generated := regexp.MustCompile(`^(?:movie\.nfo|` + regexp.QuoteMeta(nfo.FileStem(oldCode)) + `(?:\.nfo|(?:-cd[1-9][0-9]*)?\.strm))$`)
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || (name != "poster.jpg" && name != "fanart.jpg" && !generated.MatchString(name)) {
+		if !entry.Type().IsRegular() || (name != "poster.jpg" && name != "fanart.jpg" && !generated.MatchString(name)) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(oldDir, name)); err != nil && !os.IsNotExist(err) {
+		if name == "movie.nfo" {
+			body, err := os.ReadFile(filepath.Join(oldDir, name))
+			if err != nil {
+				return "", err
+			}
+			if !export.IsGeneratedFolderNFO(body) {
+				continue
+			}
+		}
+		if err := export.RecycleRenamedFile(root, filepath.Join(oldDir, name)); err != nil && !os.IsNotExist(err) {
 			return "", fmt.Errorf("remove previous export: %w", err)
 		}
 	}

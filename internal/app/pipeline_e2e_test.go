@@ -274,22 +274,6 @@ func (catalogue *fakeCatalogue) FetchMedia(_ context.Context, rawURL string) (do
 	return domain.Media{ContentType: "image/jpeg", Body: catalogue.cover}, nil
 }
 
-func (catalogue *fakeCatalogue) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
-	catalogue.count("tags")
-	return []domain.TagCategory{}, nil
-}
-
-func (catalogue *fakeCatalogue) ResolveMovieID(_ context.Context, code string) (string, error) {
-	catalogue.count("resolve")
-	id, ok := catalogue.ids[code]
-	if !ok {
-		return "", fmt.Errorf("catalogue number %s was not found on JavDB", code)
-	}
-	return id, nil
-}
-
-func (catalogue *fakeCatalogue) Route() (javdb.RouteStatus, bool) { return javdb.RouteStatus{}, false }
-
 func fixtureJPEG(t testing.TB, width, height int) []byte {
 	t.Helper()
 	var body bytes.Buffer
@@ -914,4 +898,9 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "40"); !errors.Is(err, drive.ErrSourceChanged) {
 		t.Fatal("empty selection retained a root", err)
 	}
+}
+
+func (catalogue *fakeCatalogue) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
+	catalogue.count("tags")
+	return []domain.TagCategory{}, nil
 }

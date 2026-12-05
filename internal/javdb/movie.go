@@ -12,86 +12,21 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 )
 
-// MovieDetail fetches a movie and its graph metadata.
+// MovieDetail uses the official account API when signed in, otherwise the known-ID public page.
 func (c *Client) MovieDetail(ctx context.Context, movieID string) (domain.MovieDetail, error) {
 	movieID = strings.TrimSpace(movieID)
 	if movieID == "" {
 		return domain.MovieDetail{}, errors.New("JavDB movie ID is required")
 	}
-
-	path := "/api/v4/movies/" + url.PathEscape(movieID)
 	if token, _ := c.categorySession.Load().(string); token != "" {
 		var data wireMovieData
-		if err := c.accountJSON(ctx, path, nil, &data, token); err == nil {
+		if err := c.accountJSON(ctx, "/api/v4/movies/"+url.PathEscape(movieID), nil, &data, token); err == nil {
 			return movieDetailFromWire(ctx, data)
 		} else if !requiresWebFallback(err) {
 			return domain.MovieDetail{}, err
 		}
 	}
-	var data wireMovieData
-	if c.webFallback.Load() {
-		return c.movieDetailFromWeb(ctx, movieID)
-	}
-	if err := c.getJSON(ctx, path, nil, &data); err != nil {
-		if requiresWebFallback(err) {
-			c.webFallback.Store(true)
-			return c.movieDetailFromWeb(ctx, movieID)
-		}
-		return domain.MovieDetail{}, err
-	}
-	return movieDetailFromWire(ctx, data)
-}
-
-func movieDetailFromWire(ctx context.Context, data wireMovieData) (domain.MovieDetail, error) {
-	movie, err := movieFromWire(ctx, data.Movie.wireMovie)
-	if err != nil {
-		return domain.MovieDetail{}, err
-	}
-	zone := domain.ZoneUnknown
-	if data.Movie.Type != nil {
-		zone = zoneFromCode(*data.Movie.Type)
-		if zone == domain.ZoneUnknown {
-			slog.WarnContext(ctx, "unknown JavDB movie type; using unknown zone",
-				"movie_id", movie.ID, "field", "type", "value", *data.Movie.Type)
-		}
-	}
-	return domain.MovieDetail{
-		Movie: movie, Zone: zone,
-		ActorMovies:   movieReferencesFromWire(ctx, movie.ID, "actor_movies", data.Movie.ActorMovies),
-		RelatedMovies: movieReferencesFromWire(ctx, movie.ID, "relative_movies", data.Movie.RelatedMovies),
-	}, nil
-}
-
-func zoneFromCode(code int) domain.Zone {
-	for zone, value := range zoneCodes {
-		if value == code {
-			return zone
-		}
-	}
-	return domain.ZoneUnknown
-}
-
-func movieReferencesFromWire(ctx context.Context, movieID, field string, source []wireMovieReference) []domain.MovieReference {
-	result := make([]domain.MovieReference, 0, len(source))
-	for index, item := range source {
-		id := strings.TrimSpace(item.ID)
-		code := strings.TrimSpace(item.Number)
-		reason := ""
-		switch {
-		case id == "":
-			reason = "missing id"
-		case code == "":
-			reason = "missing number"
-		}
-		if reason != "" {
-			slog.WarnContext(ctx, "skipping invalid JavDB recommendation",
-				"movie_id", movieID, "field", field, "index", index,
-				"reference_id", id, "reason", reason)
-			continue
-		}
-		result = append(result, domain.MovieReference{ID: codeid.Normalize(code), Code: code, Thumbnail: item.ThumbURL, Cover: item.CoverURL})
-	}
-	return result
+	return c.movieDetailFromWeb(ctx, movieID, false)
 }
 
 func moviesFromWire(ctx context.Context, source []wireMovie) ([]domain.Movie, error) {
@@ -183,4 +118,56 @@ func movieFromWire(ctx context.Context, source wireMovie) (domain.Movie, error) 
 		movie.Director = &domain.Director{Provider: "javdb", ID: source.DirectorID, Name: source.DirectorName}
 	}
 	return movie, nil
+}
+
+func movieDetailFromWire(ctx context.Context, data wireMovieData) (domain.MovieDetail, error) {
+	movie, err := movieFromWire(ctx, data.Movie.wireMovie)
+	if err != nil {
+		return domain.MovieDetail{}, err
+	}
+	zone := domain.ZoneUnknown
+	if data.Movie.Type != nil {
+		zone = zoneFromCode(*data.Movie.Type)
+		if zone == domain.ZoneUnknown {
+			slog.WarnContext(ctx, "unknown JavDB movie type; using unknown zone",
+				"movie_id", movie.ID, "field", "type", "value", *data.Movie.Type)
+		}
+	}
+	return domain.MovieDetail{
+		Movie: movie, Zone: zone,
+		ActorMovies:   movieReferencesFromWire(ctx, movie.ID, "actor_movies", data.Movie.ActorMovies),
+		RelatedMovies: movieReferencesFromWire(ctx, movie.ID, "relative_movies", data.Movie.RelatedMovies),
+	}, nil
+}
+
+func zoneFromCode(code int) domain.Zone {
+	for zone, value := range zoneCodes {
+		if value == code {
+			return zone
+		}
+	}
+	return domain.ZoneUnknown
+}
+
+func movieReferencesFromWire(ctx context.Context, movieID, field string, source []wireMovieReference) []domain.MovieReference {
+	result := make([]domain.MovieReference, 0, len(source))
+	for index, item := range source {
+		id := strings.TrimSpace(item.ID)
+		code := strings.TrimSpace(item.Number)
+		reason := ""
+		switch {
+		case id == "":
+			reason = "missing id"
+		case code == "":
+			reason = "missing number"
+		}
+		if reason != "" {
+			slog.WarnContext(ctx, "skipping invalid JavDB recommendation",
+				"movie_id", movieID, "field", field, "index", index,
+				"reference_id", id, "reason", reason)
+			continue
+		}
+		result = append(result, domain.MovieReference{ID: codeid.Normalize(code), Code: code, Thumbnail: item.ThumbURL, Cover: item.CoverURL})
+	}
+	return result
 }

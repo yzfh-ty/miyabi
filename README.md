@@ -24,9 +24,13 @@ Miyabi 支持直接对接 115、光鸭和本地影片进行刮削、订阅，也
 - **内置 Emby 302 反代（WebUI 热生效）**：可在 Web 界面「设置 → 输出目标」一键开启 Emby 302 反代（或通过 `MIYABI_EMBY_PROXY_LISTEN` 预配置端口），客户端连接反代端口播放 `.strm` 时在进程内直接换取 115/光鸭直链并返回 `302` 重定向，媒体流量直连网盘 CDN、不经过 Emby 与 Miyabi 服务器；支持强制 DirectPlay 与浏览器 CORS 补丁。
 - **独立发布工作流**：GitHub Actions 仅在推送 `v*.*.*` 标签或手动触发 **Run workflow** 时构建多架构镜像（`linux/amd64`、`linux/arm64`）与 Release；手动触发可选择 `patch` / `minor` / `major` 自动递增并推送新标签。
 
+JavDB 目录、影片详情与磁链统一使用 `javdb.com`，可继续使用已配置的代理和账号。发现页保留分类浏览。Miyabi 导出影片时同时生成 `<番号>.nfo` 和 `movie.nfo`；再次导出时会补齐缺失的文件夹 NFO，并保留用户已有的 `movie.nfo`。
+
 ## 项目预览
 
 ![影片](./screenshots/ScreenShot_2026-09-19_131853_357.png)
+
+![演员](./screenshots/ScreenShot_2026-12-04_155917_922.png)
 
 ## Docker 部署
 

@@ -1,6 +1,6 @@
 import type { BrowseMoviesParams } from '@/api/discover'
 import { DISCOVER_PAGE_SIZE } from './constants'
-import type { CategoryFilters, DiscoverView } from './search'
+import type { CategoryFilters } from './search'
 
 export function categoryBrowseParams({
   zone,
@@ -34,14 +34,4 @@ export function categoryMovieParams(
   }
 }
 
-export function viewBrowseParams(
-  view: Exclude<DiscoverView, 'category'>,
-  page: number
-): BrowseMoviesParams & { page: number } {
-  return {
-    page,
-    limit: DISCOVER_PAGE_SIZE,
-    order: 'desc',
-    ...(view === 'released' ? { main: ['m'], sort: 'update' } : { sort: 'release' })
-  }
-}
+export { viewBrowseParams } from './browse-params'

@@ -59,6 +59,9 @@ test('full detail cache counts as a card source', () => {
   const client = clientFixture()
   const detail = movie('one')
   client.setQueryData(discoverKeys.movie('one'), detail)
+  client.setQueryData(discoverKeys.magnets('one', 'ABP-123', 'id'), [{ hash: 'fixture' }], {
+    updatedAt: Date.now() + 10
+  })
   assert.deepEqual(findCachedMovieCard(client, 'one'), detail)
 })
 

@@ -53,7 +53,7 @@ func hasMiyabiMarker(path string) (bool, error) {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".nfo":
 		if filepath.Base(path) == "movie.nfo" {
-			return bytes.HasSuffix(body, []byte(stackNFOMarker+"\n")), nil
+			return IsGeneratedFolderNFO(body), nil
 		}
 		return bytes.Contains(body, []byte("<miyabi_")), nil
 	case ".strm":
@@ -305,4 +305,25 @@ func RepairSharedLinks(cfg Config, code string, removed map[string]bool, kept []
 		}
 	}
 	return nil
+}
+
+// RecycleRenamedFile moves an obsolete generated file off the live media path.
+func RecycleRenamedFile(root, path string) error {
+	actual, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	base, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) || actual != filepath.Join(base, rel) {
+		return fmt.Errorf("无效的导出路径 %s", path)
+	}
+	trash := filepath.Join(root, ".miyabi-trash")
+	if err := ensureDirectory(trash); err != nil {
+		return err
+	}
+	return os.Rename(path, filepath.Join(trash, uuid.NewString()+"-"+filepath.Base(path)))
 }

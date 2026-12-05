@@ -108,6 +108,11 @@ func (s *Service) Resolve(ctx context.Context, ref domain.MovieRef) (domain.Movi
 	return s.resolve(ctx, ref, nil, false)
 }
 
+// ResolveDetail returns once confirmed catalogue fields are ready; background scrapes use Resolve.
+func (s *Service) ResolveDetail(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
+	return s.resolve(ctx, ref, nil, true)
+}
+
 // ResolveExcept behaves like Resolve but skips the given source IDs, letting a
 // caller resolve detail without a particular provider (for example JavDB).
 func (s *Service) ResolveExcept(ctx context.Context, ref domain.MovieRef, excluded ...string) (domain.MovieMetadata, error) {
@@ -363,7 +368,11 @@ func (s *Service) Fallback(ctx context.Context, ref domain.MovieRef) (domain.Mov
 func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef, prefetched map[string]*ent.MetadataCache) (domain.MovieMetadata, error) {
 	code := codeid.Normalize(ref.Code)
 	ref.Code = code
-	key := source.ID() + ":" + code
+	cacheCode := code
+	if id := strings.TrimSpace(ref.JavdbID); source.ID() == "javdb" && id != "" {
+		cacheCode += "@" + id
+	}
+	key := source.ID() + ":" + cacheCode
 	if ref.Refresh {
 		key += ":refresh"
 	} else if entry := prefetched[key]; entry != nil && time.Now().Before(entry.ExpiresAt) {
@@ -396,7 +405,7 @@ func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef,
 		timeout := cmp.Or(source.Policy().Timeout, 25*time.Second)
 		queryCtx, cancel := context.WithTimeout(s.ctx, timeout)
 		defer cancel()
-		entry, err := s.db.MetadataCache.Query().Where(metadatacache.ProviderEQ(source.ID()), metadatacache.CodeEQ(code)).Only(queryCtx)
+		entry, err := s.db.MetadataCache.Query().Where(metadatacache.ProviderEQ(source.ID()), metadatacache.CodeEQ(cacheCode)).Only(queryCtx)
 		if err != nil && !ent.IsNotFound(err) {
 			return nil, err
 		}
@@ -439,7 +448,7 @@ func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef,
 		} else {
 			ttl = 10 * time.Minute
 		}
-		if saveErr := s.db.MetadataCache.Create().SetProvider(source.ID()).SetCode(code).SetResult(cached).
+		if saveErr := s.db.MetadataCache.Create().SetProvider(source.ID()).SetCode(cacheCode).SetResult(cached).
 			SetExpiresAt(time.Now().Add(ttl)).OnConflictColumns(metadatacache.FieldProvider, metadatacache.FieldCode).UpdateNewValues().Exec(queryCtx); saveErr != nil {
 			return nil, saveErr
 		}
