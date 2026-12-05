@@ -37,7 +37,22 @@ func strmStreamHandler(relay STRMRelay, token string, gate AccessGate) gin.Handl
 			return
 		}
 		if c.Request.Method == http.MethodHead {
-			if response, err := relay.Probe(c.Request.Context(), uri.FileID, streamURL, c.Request.Header); err == nil {
+			response, err := relay.Probe(c.Request.Context(), uri.FileID, streamURL, c.Request.Header)
+			if err == nil && (response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone) {
+				// Probe evicted the stale cached direct URL; resolve and re-probe once.
+				freshURL, refreshErr := relay.StreamURL(c.Request.Context(), uri.FileID, c.Request.UserAgent())
+				if refreshErr != nil {
+					response.Body.Close()
+					c.Error(refreshErr)
+					return
+				}
+				if freshURL != "" && freshURL != streamURL {
+					response.Body.Close()
+					streamURL = freshURL
+					response, err = relay.Probe(c.Request.Context(), uri.FileID, streamURL, c.Request.Header)
+				}
+			}
+			if err == nil && response != nil {
 				defer response.Body.Close()
 				for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 					if value := response.Header.Get(name); value != "" {

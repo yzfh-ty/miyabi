@@ -13,6 +13,7 @@ var (
 	ErrOfflineExists        = domain.E(domain.KindConflict, "115 offline task already exists", nil)
 	ErrTranscodeUnavailable = errors.New("transcoded playback sources unavailable")
 	ErrDownloadUnavailable  = errors.New("direct download URL unavailable")
+	ErrIncompleteUpload     = errors.New("115 文件上传不完整")
 )
 
 type apiError struct {

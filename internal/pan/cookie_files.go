@@ -64,6 +64,14 @@ func (c *Client) CreateDirectory(ctx context.Context, cookie, parent, name strin
 	c.pathCache.cacheChild(cookieScope(cookie), parent, dir, c.nowTime())
 	return dir, nil
 }
+func (c *Client) Copy(ctx context.Context, cookie, id, target string) error {
+	ua := c.apiUserAgent(ctx)
+	err := c.cookieRequest(ctx, cookie, apiURL+"/ios/files/copy", url.Values{"fid": {id}, "pid": {target}}, ua, nil)
+	if isHTTPStatus(err, http.StatusMethodNotAllowed) {
+		err = c.cookieRequest(ctx, cookie, cookieFilesURL+"/files/copy", url.Values{"fid[0]": {id}, "pid": {target}}, ua, nil)
+	}
+	return err
+}
 func (c *Client) Move(ctx context.Context, cookie, id, target string) error {
 	form := url.Values{"ids": {id}, "to_cid": {target}}
 	if uid := cookieUserID(cookie); uid != "" {

@@ -278,3 +278,49 @@ func TestSTRMStreamHandlerAcceptsSignedInSessionsBehindTheAccessGate(t *testing.
 		})
 	}
 }
+
+type refreshingSTRMRelayStub struct {
+	urls        []string
+	streamCalls int
+	probeCalls  int
+}
+
+func (s *refreshingSTRMRelayStub) StreamURL(context.Context, string, string) (string, error) {
+	idx := min(s.streamCalls, len(s.urls)-1)
+	s.streamCalls++
+	return s.urls[idx], nil
+}
+
+func (s *refreshingSTRMRelayStub) Probe(_ context.Context, _ string, address string, _ http.Header) (*http.Response, error) {
+	s.probeCalls++
+	status := http.StatusOK
+	if address == s.urls[0] {
+		status = http.StatusForbidden
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Length": {"1024"}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}, nil
+}
+
+func (s *refreshingSTRMRelayStub) MPVTargets(context.Context, string, string, bool, string, string, string) (string, string) {
+	return "", ""
+}
+
+func TestSTRMHeadProbeRefreshesAfter403(t *testing.T) {
+	stub := &refreshingSTRMRelayStub{
+		urls: []string{"https://cdn.115.com/stale.mp4", "https://cdn.115.com/fresh.mp4"},
+	}
+	router := NewRouter(Dependencies{
+		STRM:   stub,
+		Access: NewAccessGateService("", ""),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodHead, "/api/strm/play/12345", nil)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || stub.streamCalls != 2 || stub.probeCalls != 2 {
+		t.Fatalf("expected HEAD 403 refresh: status=%d streamCalls=%d probeCalls=%d", rec.Code, stub.streamCalls, stub.probeCalls)
+	}
+}

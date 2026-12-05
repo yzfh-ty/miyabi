@@ -68,6 +68,9 @@ func (client *Client) cookieRequest(ctx context.Context, cookie, endpoint string
 		if strings.Contains(envelope.Error, "请先登录") {
 			return ErrUnauthorized
 		}
+		if strings.Contains(envelope.Error, "文件上传不完整") {
+			return ErrIncompleteUpload
+		}
 		for _, code := range []json.Number{envelope.Errno, envelope.ErrNoAlt, envelope.Code} {
 			switch code.String() {
 			case "99", "401", "990001":
@@ -112,38 +115,60 @@ func (client *Client) Account(ctx context.Context, cookie string) (Account, erro
 }
 
 func (client *Client) List(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
-	page, err := client.listPage(ctx, cookie, directoryID, offset, limit)
+	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
+	page, err := client.listWithParams(ctx, cookie, directoryID, params, offset, limit, false, true)
 	if err == nil && len(page.Path) > 0 {
 		client.pathCache.put(cookieScope(cookie), page.Path, client.nowTime())
 	}
 	return page, err
 }
 
-func (client *Client) listPage(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
-	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
+// ListLatest lists the most recently created entries in directoryID (o=user_ptime&asc=0),
+// used to locate a freshly copied temporary playback file (matching p115strmhelper).
+func (client *Client) ListLatest(ctx context.Context, cookie, directoryID string, limit int) (FilePage, error) {
+	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {"0"}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"user_ptime"}, "asc": {"0"}, "custom_order": {"2"}}
+	return client.listWithParams(ctx, cookie, directoryID, params, 0, limit, false, false)
+}
+
+// ListFlat recursively lists all descendant directories (dirsOnly=true, show_dir=1&cur=0&nf=1)
+// or all descendant files (dirsOnly=false, show_dir=0&cur=0) under directoryID in flat pages.
+func (client *Client) ListFlat(ctx context.Context, cookie, directoryID string, offset, limit int, dirsOnly bool) (FilePage, error) {
+	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "cur": {"0"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
+	if dirsOnly {
+		params.Set("show_dir", "1")
+		params.Set("count_folders", "1")
+		params.Set("nf", "1")
+	} else {
+		params.Set("show_dir", "0")
+		params.Set("count_folders", "0")
+	}
+	return client.listWithParams(ctx, cookie, directoryID, params, offset, limit, true, false)
+}
+
+func (client *Client) listWithParams(ctx context.Context, cookie, directoryID string, params url.Values, offset, limit int, flat, allowNatural bool) (FilePage, error) {
 	useWeb := client.listFallback.useWeb(client.nowTime())
 	if useWeb {
-		page, err := client.listWebPage(ctx, cookie, directoryID, params, offset)
+		page, err := client.listWebPage(ctx, cookie, directoryID, params, offset, flat)
 		if err == nil {
 			return page, nil
 		}
-		if offset == 0 && errors.Is(err, errNaturalSortRequired) {
+		if allowNatural && offset == 0 && errors.Is(err, errNaturalSortRequired) {
 			return client.listNaturalPage(ctx, cookie, directoryID, params, limit)
 		}
 		if offset != 0 || !isHTTPStatus(err, http.StatusMethodNotAllowed) {
 			return FilePage{}, err
 		}
-		page, err = client.listProPage(ctx, cookie, directoryID, params, offset)
+		page, err = client.listProPage(ctx, cookie, directoryID, params, offset, flat)
 		if err == nil {
 			client.listFallback.clearWeb()
 			return page, nil
 		}
-		if !isHTTPStatus(err, http.StatusMethodNotAllowed) {
+		if !allowNatural || !isHTTPStatus(err, http.StatusMethodNotAllowed) {
 			return FilePage{}, err
 		}
 		return client.listNaturalPage(ctx, cookie, directoryID, params, limit)
 	}
-	page, err := client.listProPage(ctx, cookie, directoryID, params, offset)
+	page, err := client.listProPage(ctx, cookie, directoryID, params, offset, flat)
 	if err == nil {
 		client.listFallback.resetPro405()
 		return page, nil
@@ -151,7 +176,7 @@ func (client *Client) listPage(ctx context.Context, cookie, directoryID string, 
 	if offset != 0 || !isHTTPStatus(err, http.StatusMethodNotAllowed) {
 		return FilePage{}, err
 	}
-	page, err = client.listWebPage(ctx, cookie, directoryID, params, offset)
+	page, err = client.listWebPage(ctx, cookie, directoryID, params, offset, flat)
 	if err == nil {
 		// If more pages remain in a real multi-page listing (limit != 1), switch
 		// to webapi immediately so subsequent offset > 0 pages stay on the same
@@ -163,13 +188,13 @@ func (client *Client) listPage(ctx context.Context, cookie, directoryID string, 
 		}
 		return page, nil
 	}
-	if !isHTTPStatus(err, http.StatusMethodNotAllowed) && !errors.Is(err, errNaturalSortRequired) {
+	if !allowNatural || (!isHTTPStatus(err, http.StatusMethodNotAllowed) && !errors.Is(err, errNaturalSortRequired)) {
 		return FilePage{}, err
 	}
 	return client.listNaturalPage(ctx, cookie, directoryID, params, limit)
 }
 
-func (client *Client) listProPage(ctx context.Context, cookie, directoryID string, params url.Values, offset int) (FilePage, error) {
+func (client *Client) listProPage(ctx context.Context, cookie, directoryID string, params url.Values, offset int, flat bool) (FilePage, error) {
 	var result fileListWire
 	if err := client.cookieGET(ctx, cookie, apiURL+"/ios/2.0/ufile/files?"+params.Encode(), &result); err != nil {
 		return FilePage{}, err
@@ -178,7 +203,7 @@ func (client *Client) listProPage(ctx context.Context, cookie, directoryID strin
 		return FilePage{}, errors.New("invalid 115 file page")
 	}
 	for _, entry := range result.Data {
-		if entry.ID == "" || entry.ParentID != directoryID {
+		if entry.ID == "" || entry.ParentID == "" || (!flat && entry.ParentID != directoryID) {
 			return FilePage{}, errors.New("invalid 115 directory entry")
 		}
 	}
@@ -195,12 +220,12 @@ type cookieFilePageWire struct {
 	Data []cookieFile `json:"data"`
 }
 
-func (client *Client) listWebPage(ctx context.Context, cookie, dirID string, params url.Values, offset int) (FilePage, error) {
+func (client *Client) listWebPage(ctx context.Context, cookie, dirID string, params url.Values, offset int, flat bool) (FilePage, error) {
 	var result cookieFilePageWire
 	if err := client.cookieGET(ctx, cookie, cookieFilesURL+"/files?"+params.Encode(), &result); err != nil {
 		return FilePage{}, err
 	}
-	return result.page(dirID, offset, "invalid 115 web file page")
+	return result.page(dirID, offset, flat, "invalid 115 web file page")
 }
 
 // A blocked App/Web listing can use the natural-sort endpoint for a complete page.
@@ -211,7 +236,7 @@ func (client *Client) listNaturalPage(ctx context.Context, cookie, dirID string,
 	if err := client.cookieGET(ctx, cookie, "https://aps.115.com/natsort/files.php?"+params.Encode(), &result); err != nil {
 		return FilePage{}, err
 	}
-	page, err := result.page(dirID, 0, "invalid 115 natural-sort page")
+	page, err := result.page(dirID, 0, false, "invalid 115 natural-sort page")
 	if err != nil {
 		return FilePage{}, err
 	}
@@ -221,7 +246,7 @@ func (client *Client) listNaturalPage(ctx context.Context, cookie, dirID string,
 	return page, nil
 }
 
-func (result cookieFilePageWire) page(dirID string, offset int, errLabel string) (FilePage, error) {
+func (result cookieFilePageWire) page(dirID string, offset int, flat bool, errLabel string) (FilePage, error) {
 	total, err := strconv.Atoi(result.Count.String())
 	if err != nil || total < 0 || offset+len(result.Data) > total || result.Data == nil || result.CID.String() != dirID || len(result.Path) == 0 || result.Path[len(result.Path)-1].ID.String() != dirID {
 		return FilePage{}, errors.New(errLabel)
@@ -235,7 +260,7 @@ func (result cookieFilePageWire) page(dirID string, offset int, errLabel string)
 		if err != nil {
 			return FilePage{}, err
 		}
-		if file.ParentID != dirID {
+		if !flat && file.ParentID != dirID {
 			return FilePage{}, errors.New("invalid 115 directory entry")
 		}
 		page.Files = append(page.Files, file)

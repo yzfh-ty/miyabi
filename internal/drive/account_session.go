@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -183,7 +184,31 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 const (
 	panListPageLimit     = 1000
 	defaultListPageLimit = 100
+	playbackTempDirName  = ".miyabi_playback_tmp"
 )
+
+// ErrFlatListUnsupported indicates the current provider/client does not support
+// recursive flat directory listing and callers should use per-directory List.
+var ErrFlatListUnsupported = errors.New("provider does not support flat directory listing")
+
+var errPlaybackCopyUnsupported = errors.New("provider does not support playback copy")
+
+// FlatLister is optionally implemented by sessions whose provider supports
+// recursive flat directory/file listing (115 cur=0).
+type FlatLister interface {
+	ListFlat(ctx context.Context, dirID string, offset int, dirsOnly bool) (pan.FilePage, error)
+}
+
+type flatListClient interface {
+	ListFlat(ctx context.Context, cookie, dirID string, offset, limit int, dirsOnly bool) (pan.FilePage, error)
+}
+
+type playbackCopyClient interface {
+	CreateDirectory(ctx context.Context, cookie, parent, name string) (pan.Directory, error)
+	Copy(ctx context.Context, cookie, id, target string) error
+	ListLatest(ctx context.Context, cookie, dirID string, limit int) (pan.FilePage, error)
+	Delete(ctx context.Context, cookie, parent string, ids ...string) error
+}
 
 func listPageLimitForProvider(provider string) int {
 	if provider == "" || provider == Provider115 {
@@ -197,6 +222,126 @@ func (s *accountSession) List(ctx context.Context, dirID string, offset int) (pa
 	return readAccount(ctx, s, func(token string) (pan.FilePage, error) {
 		return s.client.List(ctx, token, dirID, offset, limit)
 	})
+}
+
+func (s *accountSession) ListFlat(ctx context.Context, dirID string, offset int, dirsOnly bool) (pan.FilePage, error) {
+	if s.provider != "" && s.provider != Provider115 {
+		return pan.FilePage{}, ErrFlatListUnsupported
+	}
+	fl, ok := s.client.(flatListClient)
+	if !ok {
+		return pan.FilePage{}, ErrFlatListUnsupported
+	}
+	return readAccount(ctx, s, func(token string) (pan.FilePage, error) {
+		return fl.ListFlat(ctx, token, dirID, offset, panListPageLimit, dirsOnly)
+	})
+}
+
+func (s *accountSession) CopyPlaybackFile(ctx context.Context, fileID string) (copyFileID, copyPickCode, tempDirID string, err error) {
+	if s.provider != "" && s.provider != Provider115 {
+		return "", "", "", errPlaybackCopyUnsupported
+	}
+	copier, ok := s.client.(playbackCopyClient)
+	if !ok || s.drive == nil {
+		return "", "", "", errPlaybackCopyUnsupported
+	}
+	s.drive.playbackCopyMu.Lock()
+	defer s.drive.playbackCopyMu.Unlock()
+
+	type copyResult struct {
+		fileID    string
+		pickCode  string
+		tempDirID string
+	}
+	res, err := readAccount(ctx, s, func(token string) (copyResult, error) {
+		dirID, err := s.ensurePlaybackTempDirLocked(ctx, copier, token)
+		if err != nil {
+			return copyResult{}, err
+		}
+		before := make(map[string]bool)
+		if existing, listErr := copier.ListLatest(ctx, token, dirID, 10); listErr == nil {
+			for _, entry := range existing.Files {
+				before[entry.ID] = true
+			}
+		}
+		if err := copier.Copy(ctx, token, fileID, dirID); err != nil {
+			if errors.Is(err, pan.ErrNotFound) {
+				prevDirID := dirID
+				delete(s.drive.playbackTempDirs, s.accountID)
+				newDirID, dirErr := s.ensurePlaybackTempDirLocked(ctx, copier, token)
+				if dirErr != nil || newDirID == prevDirID {
+					return copyResult{}, err
+				}
+				dirID = newDirID
+				clear(before)
+				err = copier.Copy(ctx, token, fileID, dirID)
+			}
+			if err != nil {
+				return copyResult{}, err
+			}
+		}
+		page, err := copier.ListLatest(ctx, token, dirID, 10)
+		if err != nil {
+			return copyResult{}, err
+		}
+		for _, entry := range page.Files {
+			if !entry.IsDirectory && !before[entry.ID] && strings.TrimSpace(entry.PickCode) != "" {
+				return copyResult{fileID: entry.ID, pickCode: entry.PickCode, tempDirID: dirID}, nil
+			}
+		}
+		return copyResult{}, errors.New("115 did not return copied playback file")
+	})
+	if err != nil {
+		return "", "", "", err
+	}
+	return res.fileID, res.pickCode, res.tempDirID, nil
+}
+
+func (s *accountSession) ensurePlaybackTempDirLocked(ctx context.Context, copier playbackCopyClient, token string) (string, error) {
+	if s.drive.playbackTempDirs != nil {
+		if id := s.drive.playbackTempDirs[s.accountID]; id != "" {
+			return id, nil
+		}
+	}
+	// Reuse existing temp directory in 115 root across restarts before creating.
+	var foundID string
+	if err := WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+		return s.client.List(ctx, token, "0", offset, panListPageLimit)
+	}, func(page pan.FilePage) (bool, error) {
+		for _, entry := range page.Files {
+			if entry.IsDirectory && entry.Name == playbackTempDirName {
+				foundID = entry.ID
+				return false, nil
+			}
+		}
+		return true, nil
+	}); err == nil && foundID != "" {
+		if s.drive.playbackTempDirs == nil {
+			s.drive.playbackTempDirs = make(map[string]string)
+		}
+		s.drive.playbackTempDirs[s.accountID] = foundID
+		return foundID, nil
+	}
+	dir, err := copier.CreateDirectory(ctx, token, "0", playbackTempDirName)
+	if err != nil {
+		return "", err
+	}
+	if s.drive.playbackTempDirs == nil {
+		s.drive.playbackTempDirs = make(map[string]string)
+	}
+	s.drive.playbackTempDirs[s.accountID] = dir.ID
+	return dir.ID, nil
+}
+
+func (s *accountSession) DeletePlaybackCopy(ctx context.Context, tempDirID, copyFileID string) error {
+	copier, ok := s.client.(playbackCopyClient)
+	if !ok || tempDirID == "" || copyFileID == "" {
+		return nil
+	}
+	_, err := accountWithCredential(ctx, s, func(token string) (struct{}, error) {
+		return struct{}{}, copier.Delete(ctx, token, tempDirID, copyFileID)
+	})
+	return err
 }
 
 func (s *accountSession) Info(ctx context.Context, fileID string) (pan.FileInfo, error) {

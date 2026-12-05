@@ -239,7 +239,7 @@ func TestMediaCacheSkipsUncertainOrExpiringSignatures(t *testing.T) {
 		signedMediaURL(1, now), signedMediaURL(1, now.Add(mediaExpiryMargin)),
 	} {
 		resolver := &mediaResolver{}
-		resolver.remember("file", Media{DownloadURL: address}, now)
+		resolver.remember("file", 0, "acct", "file", "", Media{DownloadURL: address}, now)
 		if media, ok := resolver.cached("file", now); ok {
 			t.Errorf("unsafe signature cached: %s (%+v)", address, media)
 		}
@@ -349,9 +349,9 @@ func TestMediaCacheBoundsAndReclaimsEntries(t *testing.T) {
 	resolver := &mediaResolver{}
 	now := time.Unix(1700000000, 0)
 	for i := range mediaCacheLimit {
-		resolver.remember(fmt.Sprint(i), Media{DownloadURL: signedMediaURL(i, now.Add(time.Hour))}, now.Add(time.Duration(i)*time.Millisecond))
+		resolver.remember(fmt.Sprint(i), 0, "acct", fmt.Sprint(i), "", Media{DownloadURL: signedMediaURL(i, now.Add(time.Hour))}, now.Add(time.Duration(i)*time.Millisecond))
 	}
-	resolver.remember("new", Media{DownloadURL: signedMediaURL(999, now.Add(time.Hour))}, now.Add(time.Second))
+	resolver.remember("new", 0, "acct", "new", "", Media{DownloadURL: signedMediaURL(999, now.Add(time.Hour))}, now.Add(time.Second))
 	first, firstOK := resolver.cached("0", now.Add(time.Second))
 	fresh, freshOK := resolver.cached("new", now.Add(time.Second))
 	if len(resolver.urls) != mediaCacheLimit || firstOK || !freshOK || fresh.DownloadURL == "" {
@@ -360,9 +360,133 @@ func TestMediaCacheBoundsAndReclaimsEntries(t *testing.T) {
 	if media, ok := resolver.cached("missing", now.Add(2*mediaCacheTTL)); ok || len(resolver.urls) != 0 {
 		t.Fatalf("access did not reclaim expired entries: %+v", media)
 	}
-	resolver.remember("old", Media{DownloadURL: signedMediaURL(1, now.Add(time.Hour))}, now)
-	resolver.remember("new", Media{DownloadURL: signedMediaURL(2, now.Add(time.Hour))}, now.Add(2*mediaCacheTTL))
+	resolver.remember("old", 0, "acct", "old", "", Media{DownloadURL: signedMediaURL(1, now.Add(time.Hour))}, now)
+	resolver.remember("new", 0, "acct", "new", "", Media{DownloadURL: signedMediaURL(2, now.Add(time.Hour))}, now.Add(2*mediaCacheTTL))
 	if len(resolver.urls) != 1 {
 		t.Fatal("write did not reclaim expired entries")
 	}
+}
+
+type samePlaybackStub struct {
+	mediaSessionStub
+	copyFn   func(context.Context, string) (string, string, string, error)
+	deleteFn func(context.Context, string, string) error
+}
+
+func (s samePlaybackStub) CopyPlaybackFile(ctx context.Context, fileID string) (string, string, string, error) {
+	return s.copyFn(ctx, fileID)
+}
+
+func (s samePlaybackStub) DeletePlaybackCopy(ctx context.Context, tempDirID, copyFileID string) error {
+	return s.deleteFn(ctx, tempDirID, copyFileID)
+}
+
+func TestResolveMediaSamePlaybackCopiesRetriesAndCleansUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &Drive{}
+		var copied, deleted, copyAttempts int
+		sess := samePlaybackStub{
+			mediaSessionStub: mediaSessionStub{
+				authVersion: 1,
+				download: func(_ context.Context, pickCode, ua string) (string, error) {
+					if pickCode == "copy-pick" {
+						copyAttempts++
+						if copyAttempts == 1 {
+							return "", pan.ErrIncompleteUpload
+						}
+						return signedMediaURL(2, time.Now().Add(time.Hour)) + "&pick=" + pickCode + "&ua=" + ua, nil
+					}
+					return signedMediaURL(1, time.Now().Add(time.Hour)) + "&pick=" + pickCode + "&ua=" + ua, nil
+				},
+				play: func(context.Context, string, string) ([]pan.PlaySource, error) { return nil, nil },
+			},
+			copyFn: func(_ context.Context, fileID string) (string, string, string, error) {
+				copied++
+				if fileID != "file-1" {
+					t.Errorf("unexpected copy fileID=%q", fileID)
+				}
+				return "copy-id", "copy-pick", "tmp-dir", nil
+			},
+			deleteFn: func(_ context.Context, tempDirID, copyFileID string) error {
+				deleted++
+				if tempDirID != "tmp-dir" || copyFileID != "copy-id" {
+					t.Errorf("unexpected delete args: %q %q", tempDirID, copyFileID)
+				}
+				return nil
+			},
+		}
+
+		// First client gets original pickcode without copying.
+		m1, err := d.ResolveMedia(t.Context(), sess, "acct", "file-1", "orig-pick", "Chrome")
+		if err != nil || copied != 0 || m1.DownloadURL == "" {
+			t.Fatalf("first client: copied=%d media=%+v err=%v", copied, m1, err)
+		}
+		// Second concurrent client with different UA triggers copy + incomplete-upload retry + delayed delete.
+		m2, err := d.ResolveMedia(t.Context(), sess, "acct", "file-1", "orig-pick", "Infuse")
+		if err != nil || copied != 1 || copyAttempts != 2 || m2.DownloadURL == "" {
+			t.Fatalf("second client: copied=%d attempts=%d media=%+v err=%v", copied, copyAttempts, m2, err)
+		}
+		if deleted != 0 {
+			t.Fatalf("copy deleted prematurely before 5s delay")
+		}
+		time.Sleep(samePlaybackDeleteDelay + time.Second)
+		synctest.Wait()
+		if deleted != 1 {
+			t.Fatalf("expected delayed copy cleanup after 5s, deleted=%d", deleted)
+		}
+
+		// EvictMedia drops only the targeted user agent entry (including exact empty UA).
+		d.EvictMedia("acct", "file-1", "")
+		if _, ok := d.media.cached(fmt.Sprintf("%d:%q:%q:%q", 1, "acct", "file-1", "Infuse"), time.Now()); !ok {
+			t.Fatal("empty UA eviction must not wipe Infuse entry")
+		}
+		d.EvictMedia("acct", "file-1", "Chrome")
+		if _, ok := d.media.cached(fmt.Sprintf("%d:%q:%q:%q", 1, "acct", "file-1", "Chrome"), time.Now()); ok {
+			t.Fatal("evicted Chrome entry still cached")
+		}
+		if _, ok := d.media.cached(fmt.Sprintf("%d:%q:%q:%q", 1, "acct", "file-1", "Infuse"), time.Now()); !ok {
+			t.Fatal("unrelated Infuse entry should stay cached")
+		}
+	})
+}
+
+func TestResolveMediaSamePlaybackFallsBackOnCopyDownloadErrorAndCloseWakesDelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &Drive{refreshStop: make(chan struct{})}
+		deleted := 0
+		origCalls := 0
+		sess := samePlaybackStub{
+			mediaSessionStub: mediaSessionStub{
+				authVersion: 1,
+				download: func(_ context.Context, pickCode, ua string) (string, error) {
+					if pickCode == "copy-pick" {
+						return "", pan.ErrIncompleteUpload
+					}
+					origCalls++
+					return signedMediaURL(origCalls, time.Now().Add(time.Hour)) + "&pick=" + pickCode + "&ua=" + ua, nil
+				},
+				play: func(context.Context, string, string) ([]pan.PlaySource, error) { return nil, nil },
+			},
+			copyFn: func(context.Context, string) (string, string, string, error) {
+				return "copy-id", "copy-pick", "tmp-dir", nil
+			},
+			deleteFn: func(context.Context, string, string) error {
+				deleted++
+				return nil
+			},
+		}
+		if _, err := d.ResolveMedia(t.Context(), sess, "acct", "file-1", "orig-pick", "Chrome"); err != nil {
+			t.Fatal(err)
+		}
+		m2, err := d.ResolveMedia(t.Context(), sess, "acct", "file-1", "orig-pick", "Infuse")
+		if err != nil || origCalls != 2 || m2.DownloadURL == "" {
+			t.Fatalf("expected fallback to original pickcode after copy retries exhausted: origCalls=%d media=%+v err=%v", origCalls, m2, err)
+		}
+		// Close() must wake the 5s delete goroutine immediately without waiting 5s.
+		start := time.Now()
+		d.Close()
+		if deleted != 1 || time.Since(start) >= samePlaybackDeleteDelay {
+			t.Fatalf("Close did not wake delayed delete immediately: deleted=%d elapsed=%v", deleted, time.Since(start))
+		}
+	})
 }

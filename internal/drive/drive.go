@@ -76,10 +76,12 @@ type Drive struct {
 	work   sync.WaitGroup
 	closed bool
 
-	login         qrLogin
-	guangyaLogin  guangyaLogin
-	mountListener MountListener
-	media         mediaResolver
+	login            qrLogin
+	guangyaLogin     guangyaLogin
+	mountListener    MountListener
+	media            mediaResolver
+	playbackCopyMu   sync.Mutex
+	playbackTempDirs map[string]string
 
 	// Account profiles come from the provider; reuse them and invalidate when
 	// the stored account or mount changes.
@@ -164,7 +166,6 @@ func (d *Drive) Close() {
 		d.closed = true
 		if d.refreshStop != nil {
 			close(d.refreshStop)
-			d.refreshStop = nil
 		}
 	}
 	d.mu.Unlock()
@@ -175,6 +176,21 @@ func (d *Drive) Close() {
 	if d.guangya != nil && Client(d.guangya) != d.client {
 		d.guangya.Close()
 	}
+}
+
+var preClosedCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+func (d *Drive) closedCh() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return preClosedCh
+	}
+	return d.refreshStop
 }
 
 func (d *Drive) closedState() bool {

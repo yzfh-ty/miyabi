@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -16,11 +17,23 @@ import (
 )
 
 const (
-	mediaCacheLimit     = 256
-	mediaCacheTTL       = 55 * time.Minute
-	mediaExpiryMargin   = 30 * time.Second
-	mediaResolveTimeout = 45 * time.Second
+	mediaCacheLimit         = 256
+	mediaCacheTTL           = 55 * time.Minute
+	mediaExpiryMargin       = 30 * time.Second
+	mediaResolveTimeout     = 45 * time.Second
+	samePlaybackDeleteDelay = 5 * time.Second
 )
+
+var samePlaybackRetryDelays = []time.Duration{
+	500 * time.Millisecond,
+	time.Second,
+	2 * time.Second,
+}
+
+type samePlaybackSession interface {
+	CopyPlaybackFile(ctx context.Context, fileID string) (copyFileID, copyPickCode, tempDirID string, err error)
+	DeletePlaybackCopy(ctx context.Context, tempDirID, copyFileID string) error
+}
 
 // MediaSession is the session subset required to resolve playable media.
 type MediaSession interface {
@@ -38,8 +51,12 @@ type Media struct {
 }
 
 type mediaCacheEntry struct {
-	media   Media
-	expires time.Time
+	authVersion uint64
+	accountID   string
+	fileID      string
+	userAgent   string
+	media       Media
+	expires     time.Time
 }
 
 // mediaResolver shares recent direct URLs between web playback and the STRM relay.
@@ -67,11 +84,12 @@ func (d *Drive) ResolveMedia(ctx context.Context, sess MediaSession, accountID, 
 		if media, ok := d.media.cached(key, time.Now()); ok {
 			return media, nil
 		}
-		media, err := resolveMedia(resolveCtx, sess, fileID, pickCode, ua)
+		samePlayback := d.media.countActiveFile(sess.AuthorizationVersion(), accountID, fileID, ua, time.Now()) > 0
+		media, err := d.resolveMediaWithPlayback(resolveCtx, sess, fileID, pickCode, ua, samePlayback)
 		if err != nil {
 			return Media{}, err
 		}
-		d.media.remember(key, media, time.Now())
+		d.media.remember(key, sess.AuthorizationVersion(), accountID, fileID, ua, media, time.Now())
 		return media, nil
 	})
 	select {
@@ -88,6 +106,72 @@ func (d *Drive) ResolveMedia(ctx context.Context, sess MediaSession, accountID, 
 		}
 		return media, nil
 	}
+}
+
+// EvictMedia drops cached direct URLs for the specified file and user agent,
+// used when a CDN probe or redirect reveals an early 403/404/410 invalidation.
+func (d *Drive) EvictMedia(accountID, fileID, userAgent string) {
+	d.media.evict(accountID, fileID, strings.TrimSpace(userAgent))
+}
+
+func (d *Drive) resolveMediaWithPlayback(ctx context.Context, sess MediaSession, fileID, pickCode, userAgent string, samePlayback bool) (Media, error) {
+	if samePlayback {
+		if copier, ok := sess.(samePlaybackSession); ok {
+			copyID, copyPick, tempDirID, err := copier.CopyPlaybackFile(ctx, fileID)
+			if err != nil {
+				slog.WarnContext(ctx, "copy file for concurrent playback failed, falling back to original pickcode", "file_id", fileID, "error", err)
+			} else {
+				defer d.schedulePlaybackCopyDelete(copier, tempDirID, copyID)
+				address, err := downloadURLWithCopyRetry(ctx, sess, copyPick, userAgent)
+				if err == nil {
+					return Media{DownloadURL: address}, nil
+				}
+				if ctx.Err() != nil || errors.Is(err, pan.ErrUnauthorized) || errors.Is(err, ErrSourceChanged) {
+					return Media{}, fmt.Errorf("get 115 download URL: %w", err)
+				}
+				slog.WarnContext(ctx, "download URL for playback copy failed, falling back to original pickcode", "file_id", fileID, "error", err)
+			}
+		}
+	}
+	return resolveMedia(ctx, sess, fileID, pickCode, userAgent)
+}
+
+func downloadURLWithCopyRetry(ctx context.Context, sess MediaSession, copyPickCode, userAgent string) (string, error) {
+	for i := 0; ; i++ {
+		address, err := sess.DownloadURL(ctx, copyPickCode, userAgent)
+		if err == nil || !errors.Is(err, pan.ErrIncompleteUpload) || i >= len(samePlaybackRetryDelays) {
+			return address, err
+		}
+		timer := time.NewTimer(samePlaybackRetryDelays[i])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (d *Drive) schedulePlaybackCopyDelete(copier samePlaybackSession, tempDirID, copyFileID string) {
+	done, ok := d.StartWork()
+	if !ok {
+		return
+	}
+	go func() {
+		defer done()
+		timer := time.NewTimer(samePlaybackDeleteDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-d.closedCh():
+			// Still attempt quick cleanup before shutdown finishes.
+		}
+		delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := copier.DeletePlaybackCopy(delCtx, tempDirID, copyFileID); err != nil {
+			slog.Warn("delete temporary playback copy failed", "file_id", copyFileID, "error", err)
+		}
+	}()
 }
 
 func resolveMedia(ctx context.Context, sess MediaSession, fileID, pickCode, userAgent string) (Media, error) {
@@ -131,7 +215,33 @@ func (resolver *mediaResolver) cached(key string, now time.Time) (Media, bool) {
 	return entry.media, ok
 }
 
-func (resolver *mediaResolver) remember(key string, media Media, now time.Time) {
+func (resolver *mediaResolver) countActiveFile(authVersion uint64, accountID, fileID, excludeUA string, now time.Time) int {
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	count := 0
+	for key, entry := range resolver.urls {
+		if !now.Before(entry.expires) {
+			delete(resolver.urls, key)
+			continue
+		}
+		if entry.authVersion == authVersion && entry.accountID == accountID && entry.fileID == fileID && entry.userAgent != excludeUA {
+			count++
+		}
+	}
+	return count
+}
+
+func (resolver *mediaResolver) evict(accountID, fileID, userAgent string) {
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	for key, entry := range resolver.urls {
+		if entry.accountID == accountID && entry.fileID == fileID && entry.userAgent == userAgent {
+			delete(resolver.urls, key)
+		}
+	}
+}
+
+func (resolver *mediaResolver) remember(key string, authVersion uint64, accountID, fileID, userAgent string, media Media, now time.Time) {
 	expires := mediaExpiry(media, now)
 	if !now.Before(expires) {
 		return
@@ -156,7 +266,14 @@ func (resolver *mediaResolver) remember(key string, media Media, now time.Time) 
 		}
 		delete(resolver.urls, oldest)
 	}
-	resolver.urls[key] = mediaCacheEntry{media: media, expires: expires}
+	resolver.urls[key] = mediaCacheEntry{
+		authVersion: authVersion,
+		accountID:   accountID,
+		fileID:      fileID,
+		userAgent:   userAgent,
+		media:       media,
+		expires:     expires,
+	}
 }
 
 // mediaExpiry returns the earliest signature deadline. Any stream with an

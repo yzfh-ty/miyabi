@@ -2,6 +2,7 @@ package pan
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -207,5 +208,64 @@ func TestDirPathCacheSkipsParentListAndInvalidatesOnMutation(t *testing.T) {
 	}
 	if len(paths) != 2 || paths[0] != "/files/get_info" || paths[1] != "/ios/2.0/ufile/files" {
 		t.Fatalf("expected life event to invalidate cached ancestor path, got requests %v", paths)
+	}
+}
+
+func TestListFlatCopyListLatestAndIncompleteUpload(t *testing.T) {
+	client := New()
+	defer client.Close()
+	const cookie = "UID=42_fixture"
+	var seen []string
+	client.http.SetTransport(offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
+		seen = append(seen, r.Method+" "+r.URL.Host+r.URL.Path+"?"+r.URL.RawQuery)
+		switch r.URL.Host + r.URL.Path {
+		case "proapi.115.com/ios/2.0/ufile/files":
+			q := r.URL.Query()
+			if q.Get("cur") == "0" && q.Get("nf") == "1" {
+				body := `{"state":1,"cid":"10","count":"1","path":[{"cid":"0"},{"cid":"10"}],"data":[{"fid":"20","pid":"10","fc":"0","fn":"Sub"}]}`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+			}
+			if q.Get("cur") == "0" && q.Get("show_dir") == "0" {
+				// File belongs to descendant dir "20" (ParentID != "10"), which flat listing must accept.
+				body := `{"state":1,"cid":"10","count":"1","path":[{"cid":"0"},{"cid":"10"}],"data":[{"fid":"30","pid":"20","fc":"1","fn":"ABC-001.mp4","fs":"100","pc":"p1","fta":1}]}`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+			}
+			if q.Get("o") == "user_ptime" && q.Get("asc") == "0" {
+				body := `{"state":1,"cid":"99","count":"1","path":[{"cid":"0"},{"cid":"99"}],"data":[{"fid":"88","pid":"99","fc":"1","fn":"copy.mp4","pc":"copy-pick","fta":1}]}`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+			}
+			t.Fatalf("unexpected files query: %s", r.URL.RawQuery)
+		case "proapi.115.com/ios/files/copy":
+			return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: http.NoBody, Header: make(http.Header)}, nil
+		case "webapi.115.com/files/copy":
+			if err := r.ParseForm(); err != nil || r.PostForm.Get("fid[0]") != "30" || r.PostForm.Get("pid") != "99" {
+				t.Fatalf("unexpected web copy form: %v", r.PostForm)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"state":true}`)), Header: make(http.Header)}, nil
+		case "proapi.115.com/android/2.0/ufile/download":
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"state":false,"error":"文件上传不完整"}`)), Header: make(http.Header)}, nil
+		default:
+			t.Fatalf("unexpected request: %s%s", r.URL.Host, r.URL.Path)
+		}
+		return nil, nil
+	}))
+
+	dirs, err := client.ListFlat(t.Context(), cookie, "10", 0, 1000, true)
+	if err != nil || len(dirs.Files) != 1 || !dirs.Files[0].IsDirectory || dirs.Files[0].ID != "20" {
+		t.Fatalf("flat dirs: %+v, %v", dirs, err)
+	}
+	files, err := client.ListFlat(t.Context(), cookie, "10", 0, 1000, false)
+	if err != nil || len(files.Files) != 1 || files.Files[0].ParentID != "20" || files.Files[0].ID != "30" {
+		t.Fatalf("flat files: %+v, %v", files, err)
+	}
+	if err := client.Copy(t.Context(), cookie, "30", "99"); err != nil {
+		t.Fatalf("copy fallback failed: %v", err)
+	}
+	latest, err := client.ListLatest(t.Context(), cookie, "99", 1)
+	if err != nil || len(latest.Files) != 1 || latest.Files[0].PickCode != "copy-pick" {
+		t.Fatalf("list latest: %+v, %v", latest, err)
+	}
+	if _, err := client.DownloadURL(t.Context(), cookie, "copy-pick", "Player"); !errors.Is(err, ErrIncompleteUpload) {
+		t.Fatalf("expected ErrIncompleteUpload, got %v", err)
 	}
 }

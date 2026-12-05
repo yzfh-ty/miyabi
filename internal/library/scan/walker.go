@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -298,6 +299,8 @@ func (r *scanRun) checkpoint(ctx context.Context) error {
 	return tasks.Checkpoint(ctx, r.scanner.db)
 }
 
+var errFlatFallback = errors.New("fallback to recursive directory walk")
+
 func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) error {
 	r.seen = make(map[string]bool)
 	r.directories = resumeDirectories(ctx, r.payload.Checkpoint)
@@ -316,6 +319,26 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 		}
 		for _, code := range existing {
 			r.codes[code] = true
+		}
+	}
+	if !isResume && r.payload.Checkpoint == "" {
+		if flat, ok := r.session.(drive.FlatLister); ok {
+			err := r.walkFlat(ctx, flat, start)
+			if err == nil {
+				return r.finishWalk(ctx)
+			}
+			if !errors.Is(err, drive.ErrFlatListUnsupported) && !errors.Is(err, errFlatFallback) {
+				return err
+			}
+			// Reset scan progress and fall back cleanly to recursive BFS walk.
+			r.seen = map[string]bool{start.ID: true}
+			r.directories = []Directory{start}
+			r.codes = make(map[string]bool)
+			r.payload.Scan = domain.ScanProgress{
+				Stage:                 "scanning",
+				CurrentPath:           start.Path,
+				DirectoriesDiscovered: 1,
+			}
 		}
 	}
 	for next := 0; next < len(r.directories); next++ {
@@ -339,7 +362,10 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 			return err
 		}
 	}
+	return r.finishWalk(ctx)
+}
 
+func (r *scanRun) finishWalk(ctx context.Context) error {
 	r.payload.Checkpoint = ""
 	r.payload.Scan.Stage = "reconciling"
 	r.payload.Scan.CurrentPath = r.payload.Source.Directory.Path
@@ -352,10 +378,150 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 	return r.reconcile(ctx)
 }
 
-func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error {
-	var directoryVideos []Video
-	var sidecars []pan.File
+// walkFlat scans a 115 subtree in flat batches (all subdirectories via nf=1&cur=0,
+// then all files via show_dir=0&cur=0) matching p115strmhelper's iter_files strategy,
+// then feeds each reconstructed directory into the exact same per-directory indexer.
+func (r *scanRun) walkFlat(ctx context.Context, flat drive.FlatLister, start Directory) error {
+	fetchAll := func(dirsOnly bool) ([]pan.File, error) {
+		var entries []pan.File
+		err := drive.WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
+			if err := r.checkpoint(ctx); err != nil {
+				return pan.FilePage{}, err
+			}
+			if r.scanner.pace != nil {
+				if err := r.scanner.pace(ctx); err != nil {
+					return pan.FilePage{}, err
+				}
+			}
+			page, err := flat.ListFlat(ctx, start.ID, offset, dirsOnly)
+			if err != nil {
+				return pan.FilePage{}, err
+			}
+			if r.payload.Source.Directory.ID != "0" &&
+				!slices.ContainsFunc(page.Path, func(d pan.Directory) bool { return d.ID == r.payload.Source.Directory.ID }) {
+				return pan.FilePage{}, domain.E(domain.KindConflict, "该文件夹已移出媒体目录，请重新扫描", nil)
+			}
+			return page, nil
+		}, func(page pan.FilePage) (bool, error) {
+			entries = append(entries, page.Files...)
+			return true, nil
+		})
+		return entries, err
+	}
 
+	shouldFallbackFlat := func(err error) bool {
+		if ctx.Err() != nil || errors.Is(err, tasks.ErrPaused) ||
+			errors.Is(err, pan.ErrUnauthorized) || errors.Is(err, drive.ErrSourceChanged) ||
+			errors.Is(err, drive.ErrFlatListUnsupported) || domain.IsKind(err, domain.KindConflict) {
+			return false
+		}
+		return true
+	}
+
+	dirEntries, err := fetchAll(true)
+	if err != nil {
+		if shouldFallbackFlat(err) {
+			slog.WarnContext(ctx, "flat directory listing failed, falling back to recursive walk", "path", start.Path, "error", err)
+			return errFlatFallback
+		}
+		return err
+	}
+	type dirNode struct {
+		parent string
+		name   string
+	}
+	nodes := make(map[string]dirNode, len(dirEntries))
+	for _, entry := range dirEntries {
+		if !entry.IsDirectory || entry.ID == start.ID {
+			continue
+		}
+		nodes[entry.ID] = dirNode{parent: entry.ParentID, name: entry.Name}
+	}
+
+	dirPaths := map[string]string{start.ID: start.Path}
+	var resolveDir func(id string, depth int) (string, bool)
+	resolveDir = func(id string, depth int) (string, bool) {
+		if p, ok := dirPaths[id]; ok {
+			return p, true
+		}
+		if depth > 64 {
+			return "", false
+		}
+		node, ok := nodes[id]
+		if !ok {
+			return "", false
+		}
+		parentPath, ok := resolveDir(node.parent, depth+1)
+		if !ok {
+			return "", false
+		}
+		full := path.Join(parentPath, node.name)
+		dirPaths[id] = full
+		return full, true
+	}
+	for id := range nodes {
+		if _, ok := resolveDir(id, 0); !ok {
+			return errFlatFallback
+		}
+	}
+
+	fileEntries, err := fetchAll(false)
+	if err != nil {
+		if shouldFallbackFlat(err) {
+			slog.WarnContext(ctx, "flat file listing failed, falling back to recursive walk", "path", start.Path, "error", err)
+			return errFlatFallback
+		}
+		return err
+	}
+	filesByDir := make(map[string][]pan.File, len(dirPaths))
+	for _, entry := range fileEntries {
+		if entry.IsDirectory {
+			continue
+		}
+		if _, ok := dirPaths[entry.ParentID]; !ok {
+			// A concurrent new directory appeared between the two flat queries.
+			return errFlatFallback
+		}
+		filesByDir[entry.ParentID] = append(filesByDir[entry.ParentID], entry)
+	}
+
+	ordered := make([]Directory, 0, len(dirPaths))
+	for id, p := range dirPaths {
+		ordered = append(ordered, Directory{ID: id, Path: p})
+	}
+	slices.SortFunc(ordered, func(a, b Directory) int {
+		if a.ID == start.ID {
+			return -1
+		}
+		if b.ID == start.ID {
+			return 1
+		}
+		return cmp.Or(cmp.Compare(a.Path, b.Path), cmp.Compare(a.ID, b.ID))
+	})
+
+	r.directories = ordered
+	r.payload.Scan.DirectoriesDiscovered = len(ordered)
+	for next, directory := range ordered {
+		r.payload.Scan.CurrentPath = directory.Path
+		if err := r.checkpoint(ctx); err != nil {
+			if saveErr := r.saveCheckpoint(ctx, next); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+			return err
+		}
+		if next%checkpointEvery == 0 {
+			if err := r.saveCheckpoint(ctx, next); err != nil {
+				return err
+			}
+		}
+		if err := r.indexDirectoryEntries(ctx, directory, filesByDir[directory.ID], false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error {
 	read := func() ([]pan.File, error) {
 		var entries []pan.File
 		err := drive.WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
@@ -389,14 +555,22 @@ func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error
 	if err != nil {
 		return fmt.Errorf("scan %s: %w", directory.Path, err)
 	}
+	return r.indexDirectoryEntries(ctx, directory, entries, true)
+}
+
+func (r *scanRun) indexDirectoryEntries(ctx context.Context, directory Directory, entries []pan.File, discoverSubdirs bool) error {
+	var directoryVideos []Video
+	var sidecars []pan.File
 	for _, entry := range entries {
 		if r.seen[entry.ID] {
 			continue
 		}
 		r.seen[entry.ID] = true
 		if entry.IsDirectory {
-			r.directories = append(r.directories, Directory{ID: entry.ID, Path: path.Join(directory.Path, entry.Name)})
-			r.payload.Scan.DirectoriesDiscovered++
+			if discoverSubdirs {
+				r.directories = append(r.directories, Directory{ID: entry.ID, Path: path.Join(directory.Path, entry.Name)})
+				r.payload.Scan.DirectoriesDiscovered++
+			}
 			continue
 		}
 		r.payload.Scan.FilesScanned++

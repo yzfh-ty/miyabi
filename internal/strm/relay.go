@@ -87,13 +87,22 @@ func bestStream(sources []pan.PlaySource) string {
 }
 
 // Probe forwards a HEAD request through the client that owns the indexed file,
-// so 115 and Guangya media are probed by their own provider.
+// so 115 and Guangya media are probed by their own provider. If the CDN reports
+// 403/404/410, the cached signed URL is evicted immediately so the next call refreshes.
 func (relay *Relay) Probe(ctx context.Context, fileID, address string, headers http.Header) (*http.Response, error) {
 	record, err := relay.indexedFile(ctx, fileID)
 	if err != nil {
 		return nil, err
 	}
-	return relay.drive.OpenMediaFor(ctx, record.AccountID, http.MethodHead, address, headers)
+	resp, err := relay.drive.OpenMediaFor(ctx, record.AccountID, http.MethodHead, address, headers)
+	if err == nil && isExpiredDirectURLStatus(resp.StatusCode) {
+		relay.drive.EvictMedia(record.AccountID, fileID, headers.Get("User-Agent"))
+	}
+	return resp, err
+}
+
+func isExpiredDirectURLStatus(status int) bool {
+	return status == http.StatusForbidden || status == http.StatusNotFound || status == http.StatusGone
 }
 
 func (relay *Relay) indexedFile(ctx context.Context, fileID string) (*ent.File, error) {
