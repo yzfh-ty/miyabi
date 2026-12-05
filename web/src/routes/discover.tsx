@@ -20,23 +20,22 @@ export const Route = createFileRoute('/discover')({
       category: categoryFromSearch(search)
     }
   },
-  loader: async ({ context, deps }) => {
+  loader: ({ context, deps }) => {
     const { queryClient } = context
     if (deps.view !== 'category') {
-      await queryClient
-        .ensureQueryData(discoverMoviesOptions(viewBrowseParams(deps.view, deps.page)))
+      void queryClient
+        .prefetchQuery(discoverMoviesOptions(viewBrowseParams(deps.view, deps.page)))
         .catch(() => undefined)
       return
     }
-    const taxonomy = await queryClient
+    void queryClient
       .ensureQueryData(discoverTagsOptions(deps.category.zone))
-      .catch(() => undefined)
-    if (!taxonomy) return
-    const { selectedCategory } = categorySelection(taxonomy, deps.category.categoryID)
-    await queryClient
-      .ensureQueryData(
-        discoverMoviesOptions(categoryMovieParams(deps.page, deps.category, selectedCategory?.id))
-      )
+      .then(taxonomy => {
+        const { selectedCategory } = categorySelection(taxonomy, deps.category.categoryID)
+        return queryClient.prefetchQuery(
+          discoverMoviesOptions(categoryMovieParams(deps.page, deps.category, selectedCategory?.id))
+        )
+      })
       .catch(() => undefined)
   },
   component: DiscoverRoute
