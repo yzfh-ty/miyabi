@@ -18,7 +18,7 @@ var errNaturalSortRequired = errors.New("115 directory requires natural-sort end
 
 // Cookie requests share the 115 rate limiter, but never use a shared cookie jar.
 func (client *Client) cookieGET(ctx context.Context, cookie, endpoint string, target any) error {
-	return client.cookieRequest(ctx, cookie, endpoint, nil, MediaUserAgent, target)
+	return client.cookieRequest(ctx, cookie, endpoint, nil, client.apiUserAgent(ctx), target)
 }
 
 func (client *Client) cookieRequest(ctx context.Context, cookie, endpoint string, form url.Values, userAgent string, target any) error {
@@ -112,6 +112,14 @@ func (client *Client) Account(ctx context.Context, cookie string) (Account, erro
 }
 
 func (client *Client) List(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
+	page, err := client.listPage(ctx, cookie, directoryID, offset, limit)
+	if err == nil && len(page.Path) > 0 {
+		client.pathCache.put(cookieScope(cookie), page.Path, client.nowTime())
+	}
+	return page, err
+}
+
+func (client *Client) listPage(ctx context.Context, cookie, directoryID string, offset, limit int) (FilePage, error) {
 	params := url.Values{"aid": {"1"}, "cid": {directoryID}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "show_dir": {"1"}, "count_folders": {"1"}, "cur": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"2"}}
 	useWeb := client.listFallback.useWeb(client.nowTime())
 	if useWeb {

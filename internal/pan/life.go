@@ -130,5 +130,17 @@ func (c *Client) fetchLifeEvents(ctx context.Context, cookie string, after LifeC
 	slices.SortFunc(events, func(a, b LifeEvent) int {
 		return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
 	})
+	var mutated []string
+	for _, ev := range events {
+		switch ev.Type {
+		case 5, 6, 20, 22, 24:
+			if ev.FileID != "" {
+				mutated = append(mutated, ev.FileID)
+			}
+		}
+	}
+	if len(mutated) > 0 {
+		c.pathCache.invalidate(cookieScope(cookie), mutated...)
+	}
 	return events, nil
 }

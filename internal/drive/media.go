@@ -17,7 +17,7 @@ import (
 
 const (
 	mediaCacheLimit     = 256
-	mediaCacheTTL       = time.Minute
+	mediaCacheTTL       = 55 * time.Minute
 	mediaExpiryMargin   = 30 * time.Second
 	mediaResolveTimeout = 45 * time.Second
 )

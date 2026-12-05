@@ -34,6 +34,9 @@ func (c *Client) Info(ctx context.Context, cookie, id string) (FileInfo, error) 
 	if file.ID != id {
 		return FileInfo{}, errors.New("115 returned a different file than requested")
 	}
+	if cached, ok := c.pathCache.get(cookieScope(cookie), file.ParentID, c.nowTime()); ok {
+		return FileInfo{File: file, Path: cached}, nil
+	}
 	parent, err := c.List(ctx, cookie, file.ParentID, 0, 1)
 	if err != nil {
 		return FileInfo{}, err
@@ -45,10 +48,11 @@ func (c *Client) CreateDirectory(ctx context.Context, cookie, parent, name strin
 	var out struct {
 		ID json.Number `json:"cid"`
 	}
-	err := c.cookieRequest(ctx, cookie, apiURL+"/ios/2.0/ufile/add_path", url.Values{"parent_id": {parent}, "path": {name}}, MediaUserAgent, &out)
+	ua := c.apiUserAgent(ctx)
+	err := c.cookieRequest(ctx, cookie, apiURL+"/ios/2.0/ufile/add_path", url.Values{"parent_id": {parent}, "path": {name}}, ua, &out)
 	if isHTTPStatus(err, http.StatusMethodNotAllowed) {
 		out.ID = ""
-		err = c.cookieRequest(ctx, cookie, cookieFilesURL+"/files/add", url.Values{"pid": {parent}, "cname": {name}}, MediaUserAgent, &out)
+		err = c.cookieRequest(ctx, cookie, cookieFilesURL+"/files/add", url.Values{"pid": {parent}, "cname": {name}}, ua, &out)
 	}
 	if err != nil {
 		return Directory{}, err
@@ -56,33 +60,41 @@ func (c *Client) CreateDirectory(ctx context.Context, cookie, parent, name strin
 	if out.ID == "" || out.ID == "0" {
 		return Directory{}, errors.New("115 did not return created directory ID")
 	}
-	return Directory{ID: out.ID.String(), Name: name}, nil
+	dir := Directory{ID: out.ID.String(), Name: name}
+	c.pathCache.cacheChild(cookieScope(cookie), parent, dir, c.nowTime())
+	return dir, nil
 }
 func (c *Client) Move(ctx context.Context, cookie, id, target string) error {
 	form := url.Values{"ids": {id}, "to_cid": {target}}
 	if uid := cookieUserID(cookie); uid != "" {
 		form.Set("user_id", uid)
 	}
-	err := c.cookieRequest(ctx, cookie, apiURL+"/ios/files/move", form, MediaUserAgent, nil)
+	ua := c.apiUserAgent(ctx)
+	err := c.cookieRequest(ctx, cookie, apiURL+"/ios/files/move", form, ua, nil)
 	if isHTTPStatus(err, http.StatusMethodNotAllowed) {
-		return c.cookieRequest(ctx, cookie, cookieFilesURL+"/files/move", url.Values{"fid[0]": {id}, "pid": {target}}, MediaUserAgent, nil)
+		err = c.cookieRequest(ctx, cookie, cookieFilesURL+"/files/move", url.Values{"fid[0]": {id}, "pid": {target}}, ua, nil)
 	}
+	c.pathCache.invalidate(cookieScope(cookie), id)
 	return err
 }
 func (c *Client) Rename(ctx context.Context, cookie, id, name string) error {
 	form := url.Values{"files_new_name[" + id + "]": {name}}
-	err := c.cookieRequest(ctx, cookie, apiURL+"/ios/files/batch_rename", form, MediaUserAgent, nil)
+	ua := c.apiUserAgent(ctx)
+	err := c.cookieRequest(ctx, cookie, apiURL+"/ios/files/batch_rename", form, ua, nil)
 	if isHTTPStatus(err, http.StatusMethodNotAllowed) {
-		return c.cookieRequest(ctx, cookie, cookieFilesURL+"/files/batch_rename", form, MediaUserAgent, nil)
+		err = c.cookieRequest(ctx, cookie, cookieFilesURL+"/files/batch_rename", form, ua, nil)
 	}
+	c.pathCache.invalidate(cookieScope(cookie), id)
 	return err
 }
 func (c *Client) Delete(ctx context.Context, cookie, parent string, ids ...string) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	defer c.pathCache.invalidate(cookieScope(cookie), ids...)
+	ua := c.apiUserAgent(ctx)
 	if uid := cookieUserID(cookie); uid != "" {
-		err := c.cookieRequest(ctx, cookie, apiURL+"/ios/rb/delete", url.Values{"user_id": {uid}, "file_ids": {strings.Join(ids, ",")}}, MediaUserAgent, nil)
+		err := c.cookieRequest(ctx, cookie, apiURL+"/ios/rb/delete", url.Values{"user_id": {uid}, "file_ids": {strings.Join(ids, ",")}}, ua, nil)
 		if !isHTTPStatus(err, http.StatusMethodNotAllowed) {
 			return err
 		}
@@ -93,7 +105,7 @@ func (c *Client) Delete(ctx context.Context, cookie, parent string, ids ...strin
 	for i, id := range ids {
 		form.Set("fid["+strconv.Itoa(i)+"]", id)
 	}
-	return c.cookieRequest(ctx, cookie, cookieFilesURL+"/rb/delete", form, MediaUserAgent, nil)
+	return c.cookieRequest(ctx, cookie, cookieFilesURL+"/rb/delete", form, ua, nil)
 }
 
 func isHTTPStatus(err error, status int) bool {

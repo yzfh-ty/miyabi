@@ -1,8 +1,10 @@
 package pan
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -21,6 +23,8 @@ const (
 type Client struct {
 	http             *resty.Client
 	media            *http.Client
+	ua               dynamicUAState
+	pathCache        dirPathCache
 	lifeFallback     webFallbackState
 	listFallback     webFallbackState
 	lifePageCooldown time.Duration
@@ -30,38 +34,122 @@ type Client struct {
 const (
 	webFallbackPro405Threshold = 3
 	webFallbackDuration        = 24 * time.Hour
+	fallbackSaveTimeout        = 5 * time.Second
 )
 
+// FallbackSnapshot persists the 115 proapi/webapi 405 circuit-breaker state across restarts.
+type FallbackSnapshot struct {
+	Pro405Count      int   `json:"pro_405_count"`
+	WebFallbackUntil int64 `json:"web_fallback_until,omitempty"`
+}
+
+// FallbackStore loads and persists named 405 circuit-breaker snapshots.
+type FallbackStore interface {
+	Load(ctx context.Context, name string) (FallbackSnapshot, bool, error)
+	Save(ctx context.Context, name string, snap FallbackSnapshot) error
+}
+
 type webFallbackState struct {
-	mu       sync.Mutex
-	pro405   int
-	webUntil time.Time
+	mu        sync.Mutex
+	persistMu sync.Mutex
+	name      string
+	store     FallbackStore
+	pro405    int
+	webUntil  time.Time
+}
+
+// SetFallbackStore attaches persistent storage for 405 circuit-breaker state and
+// restores any active windows previously saved.
+func (client *Client) SetFallbackStore(ctx context.Context, store FallbackStore) {
+	if store == nil {
+		return
+	}
+	client.lifeFallback.attach(ctx, "life", store)
+	client.listFallback.attach(ctx, "list", store)
+}
+
+func (s *webFallbackState) attach(ctx context.Context, name string, store FallbackStore) {
+	snap, found, err := store.Load(ctx, name)
+	if err != nil {
+		slog.WarnContext(ctx, "load 115 fallback state failed", "name", name, "error", err)
+	}
+	s.mu.Lock()
+	s.name = name
+	s.store = store
+	if err == nil && found {
+		s.pro405 = max(snap.Pro405Count, 0)
+		if snap.WebFallbackUntil > 0 {
+			s.webUntil = time.Unix(snap.WebFallbackUntil, 0)
+		} else {
+			s.webUntil = time.Time{}
+		}
+	}
+	s.mu.Unlock()
+}
+
+// persistLatest serializes DB writes and re-reads the newest in-memory snapshot
+// under persistMu so concurrent state changes never overwrite newer state with older snapshots.
+func (s *webFallbackState) persistLatest() {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	store, name, snap := s.store, s.name, s.snapshotLocked()
+	s.mu.Unlock()
+	if store == nil || name == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fallbackSaveTimeout)
+	defer cancel()
+	if err := store.Save(ctx, name, snap); err != nil {
+		slog.Warn("save 115 fallback state failed", "name", name, "error", err)
+	}
+}
+
+func (s *webFallbackState) snapshotLocked() FallbackSnapshot {
+	var until int64
+	if !s.webUntil.IsZero() {
+		until = s.webUntil.Unix()
+	}
+	return FallbackSnapshot{Pro405Count: s.pro405, WebFallbackUntil: until}
 }
 
 func (s *webFallbackState) useWeb(now time.Time) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.webUntil.IsZero() {
+		s.mu.Unlock()
 		return false
 	}
 	if now.Before(s.webUntil) {
+		s.mu.Unlock()
 		return true
 	}
 	s.webUntil = time.Time{}
+	s.mu.Unlock()
+	s.persistLatest()
 	return false
 }
 
 func (s *webFallbackState) resetPro405() {
 	s.mu.Lock()
+	if s.pro405 == 0 {
+		s.mu.Unlock()
+		return
+	}
 	s.pro405 = 0
 	s.mu.Unlock()
+	s.persistLatest()
 }
 
 func (s *webFallbackState) clearWeb() {
 	s.mu.Lock()
+	if s.pro405 == 0 && s.webUntil.IsZero() {
+		s.mu.Unlock()
+		return
+	}
 	s.pro405 = 0
 	s.webUntil = time.Time{}
 	s.mu.Unlock()
+	s.persistLatest()
 }
 
 func (s *webFallbackState) tripWeb(now time.Time) {
@@ -69,16 +157,18 @@ func (s *webFallbackState) tripWeb(now time.Time) {
 	s.pro405 = 0
 	s.webUntil = now.Add(webFallbackDuration)
 	s.mu.Unlock()
+	s.persistLatest()
 }
 
 func (s *webFallbackState) recordPro405(now time.Time) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.pro405++
 	if s.pro405 >= webFallbackPro405Threshold {
 		s.pro405 = 0
 		s.webUntil = now.Add(webFallbackDuration)
 	}
+	s.mu.Unlock()
+	s.persistLatest()
 }
 
 func (client *Client) nowTime() time.Time {
@@ -133,6 +223,12 @@ func New() *Client {
 func (client *Client) Close() {
 	client.http.GetClient().CloseIdleConnections()
 	client.media.CloseIdleConnections()
+	client.ua.mu.Lock()
+	uaClient := client.ua.client
+	client.ua.mu.Unlock()
+	if uaClient != nil {
+		uaClient.CloseIdleConnections()
+	}
 }
 
 func (client *Client) request(request *resty.Request, method, endpoint string) (*resty.Response, error) {

@@ -53,11 +53,12 @@ func (c *Client) DownloadURL(ctx context.Context, cookie, pc, ua string) (string
 }
 
 func (c *Client) ReadMetadata(ctx context.Context, cookie, pc string, limit int64) ([]byte, error) {
-	address, err := c.DownloadURL(ctx, cookie, pc, MediaUserAgent)
+	ua := c.apiUserAgent(ctx)
+	address, err := c.DownloadURL(ctx, cookie, pc, ua)
 	if err != nil {
 		return nil, err
 	}
-	return c.readSignedMetadata(ctx, address, limit)
+	return c.readSignedMetadataWithUA(ctx, address, ua, limit)
 }
 
 func (c *Client) PlayURL(ctx context.Context, cookie, pc, ua string) ([]PlaySource, error) {

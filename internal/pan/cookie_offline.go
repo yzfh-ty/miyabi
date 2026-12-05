@@ -42,7 +42,7 @@ func (c *Client) AddOffline(ctx context.Context, cookie, uri, dir string) (strin
 	return item.Hash, nil
 }
 func (c *Client) RemoveOffline(ctx context.Context, cookie, hash string) error {
-	return c.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"task_del"}, "hash[0]": {hash}, "flag": {"0"}}, MediaUserAgent, nil)
+	return c.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"task_del"}, "hash[0]": {hash}, "flag": {"0"}}, c.apiUserAgent(ctx), nil)
 }
 
 // Older 115 tasks can use an empty string for an unknown file or directory ID.
@@ -113,5 +113,5 @@ func (c *Client) OfflineTasks(ctx context.Context, cookie string, page int) (Off
 }
 
 func (c *Client) RestartOffline(ctx context.Context, cookie, hash string) error {
-	return c.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"restart"}, "info_hash": {hash}}, MediaUserAgent, nil)
+	return c.cookieRequest(ctx, cookie, cookieOfflineURL+"/web/", url.Values{"ac": {"restart"}, "info_hash": {hash}}, c.apiUserAgent(ctx), nil)
 }

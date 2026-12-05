@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/export"
@@ -105,12 +106,26 @@ func New(ctx context.Context, db *ent.Client) (*Drive, error) {
 	}
 	gy := guangya.New()
 	client := pan.New()
+	client.EnableDynamicUA()
+	client.SetFallbackStore(ctx, dbFallbackStore{db: db})
 	d, err := newDrive(ctx, db, map[string]Client{Provider115: client, ProviderGuangya: gy}, gy)
 	if err != nil {
 		client.Close()
 		gy.Close()
 	}
 	return d, err
+}
+
+type dbFallbackStore struct {
+	db *ent.Client
+}
+
+func (s dbFallbackStore) Load(ctx context.Context, name string) (pan.FallbackSnapshot, bool, error) {
+	return database.LoadSetting[pan.FallbackSnapshot](ctx, s.db, "pan.fallback."+name)
+}
+
+func (s dbFallbackStore) Save(ctx context.Context, name string, snap pan.FallbackSnapshot) error {
+	return database.SaveSetting(ctx, s.db, "pan.fallback."+name, snap)
 }
 
 // NewWithClient keeps the 115-only constructor used by tests.
