@@ -122,3 +122,20 @@ func (err *apiError) Is(target error) bool {
 		return false
 	}
 }
+
+// LimitDelay only classifies throttling. A timeout or a failed metadata
+// provider must not pause a storage account.
+func LimitDelay(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	var httpErr *domain.HTTPError
+	var api *apiError
+	if !domain.IsKind(err, domain.KindRateLimited) && !(errors.As(err, &httpErr) && httpErr.StatusCode == 429 && httpErr.Source == "115") && !(errors.As(err, &api) && api.Retryable()) {
+		return 0
+	}
+	if delay, _ := domain.RetryDelay(err); delay > 0 {
+		return delay
+	}
+	return RateLimitCooldown
+}

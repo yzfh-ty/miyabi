@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/ent"
@@ -22,7 +23,10 @@ type importFile struct {
 type importFiles map[string]importFile
 
 func (r *scanRun) finishImport(ctx context.Context, cfg export.Config, base, key string, old, current importFiles) error {
-	if err := r.checkCleanup(ctx); err != nil {
+	if r.payload.Changes != nil {
+		// A confirmed provider deletion must not require three full listings.
+		r.payload.CleanupDeferred = false
+	} else if err := r.checkCleanup(ctx); err != nil {
 		return err
 	}
 	return r.scanner.exportMgr.WithConfig(func(active export.Config) error {
@@ -77,7 +81,17 @@ func (r *scanRun) finishImport(ctx context.Context, cfg export.Config, base, key
 				if err := os.MkdirAll(filepath.Dir(trash), 0755); err != nil {
 					return err
 				}
-				if err := os.Rename(real, trash); err != nil {
+				if err := os.Rename(real, trash); errors.Is(err, syscall.EXDEV) {
+					// A bind-mounted export can live on a different filesystem from
+					// the data directory. Keep the same atomic move inside that mount.
+					relTrash := filepath.Join(".miyabi-trash", r.payload.ScanID, filepath.Dir(rel))
+					if err := prepareImportDir(root, relTrash); err != nil {
+						return err
+					}
+					if err := os.Rename(real, filepath.Join(root, relTrash, filepath.Base(rel)+".trash")); err != nil {
+						return err
+					}
+				} else if err != nil {
 					return err
 				}
 				if r.scanner.notifier != nil {
@@ -85,6 +99,9 @@ func (r *scanRun) finishImport(ctx context.Context, cfg export.Config, base, key
 						return err
 					}
 				}
+			}
+			if err := r.saveFolderPaths(ctx, tx); err != nil {
+				return err
 			}
 			return database.SaveSetting(ctx, tx.Client(), key, current)
 		})

@@ -24,9 +24,8 @@ func (s *Service) logPoll(ctx context.Context, roots []domain.LibrarySource, eve
 	matched := make(map[int]bool)
 	queued, reused, details := 0, 0, 0
 	for _, source := range roots {
-		group := changes[source.Directory.ID]
-		for _, id := range slices.Sorted(maps.Keys(group)) {
-			target := group[id]
+		target := changes[source.Directory.ID]
+		if target != nil {
 			message := "扫描任务已入队"
 			if target.reused {
 				message = "已复用排队中的扫描任务"

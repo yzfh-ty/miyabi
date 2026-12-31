@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -44,6 +45,14 @@ func (r *scanRun) staleFiles() predicate.File {
 
 func (r *scanRun) scanScope() predicate.File {
 	stale := database.LibraryFiles(r.payload.Source)
+	if r.payload.Changes != nil {
+		// Match both ID and old path, even when a newer scan has already
+		// re-indexed the same ID elsewhere. Bind one JSON value for bulk jobs.
+		removed, _ := json.Marshal(r.payload.Changes.Removed)
+		return file.And(stale, func(s *sql.Selector) {
+			s.Where(sql.ExprP("("+s.C(file.FieldFileID)+", "+s.C(file.FieldPath)+") IN (SELECT key, value FROM json_each(?))", string(removed)))
+		})
+	}
 	if r.payload.TargetID != "" {
 		if r.payload.TargetFile {
 			stale = file.And(stale, file.FileIDEQ(r.payload.TargetID))
@@ -300,6 +309,9 @@ func (r *scanRun) reconcileFinishTx(ctx context.Context, tx *ent.Tx, cfg export.
 				return err
 			}
 		}
+	}
+	if err := r.saveFolderPaths(ctx, tx); err != nil {
+		return err
 	}
 	r.payload.ExportedCodes = nil
 	r.payload.Scan.Stage = "done"

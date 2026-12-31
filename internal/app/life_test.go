@@ -79,7 +79,7 @@ func TestLifeEventsExportBothMountModes(t *testing.T) {
 	client := &lifeProvider{accountID: f.source.AccountID}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
 	status, err := svc.Status(ctx)
 	if err != nil || status.Minutes != 5 || len(status.Accounts) != 1 || status.Accounts[0].Enabled {
 		t.Fatalf("initial: %+v %v", status, err)
@@ -148,7 +148,7 @@ func TestLifeLogsEmptyPollAndBoundedRootScan(t *testing.T) {
 	client := &lifeProvider{accountID: f.source.AccountID}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
 	authorizeLife(t, svc, client.accountID)
 	if err := svc.Poll(ctx); err != nil {
 		t.Fatal(err)
@@ -162,7 +162,7 @@ func TestLifeLogsEmptyPollAndBoundedRootScan(t *testing.T) {
 			Type: 2, FileID: fmt.Sprint(100 + i), ParentID: "11", FileName: fmt.Sprintf("file-%d.mp4", i),
 		})
 	}
-	// The root scan subsumes the first 52 uploads. The other mount's task
+	// The mount batch includes all 52 uploads. The other mount's task
 	// should still be visible after the file detail budget has been spent.
 	client.events = append(client.events,
 		pan.LifeEvent{Type: 22, FileID: "12", ParentID: "10", FileName: "old.mp4"},
@@ -187,7 +187,7 @@ func TestLifeLogsEmptyPollAndBoundedRootScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Count(logs.String(), "已复用排队中的扫描任务") != 1 || !strings.Contains(logs.String(), `"changes":53`) {
-		t.Fatal("one queued root scan should cover both changed directories")
+		t.Fatal("one queued batch should cover both changed directories")
 	}
 }
 
@@ -198,7 +198,7 @@ func TestLifeMonitorLoginAndBackoff(t *testing.T) {
 	client := &lifeProvider{accountID: "different"}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
 	qr, err := svc.Begin(ctx, id)
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +215,7 @@ func TestLifeMonitorLoginAndBackoff(t *testing.T) {
 	if err := svc.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	svc = life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	svc = life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
 	status, err := svc.Status(ctx)
 	if err != nil || status.Minutes != 7 || status.Accounts[0].RetryAt <= time.Now().Unix() || !status.Accounts[0].Enabled {
 		t.Fatalf("retry: %+v %v", status, err)
@@ -256,11 +256,12 @@ func TestLifeCursorAndTasksCommitTogether(t *testing.T) {
 		{Type: 17, FileID: "11"}, {Type: 17, FileID: "12", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 2}},
 	}}
 	failure := errors.New("failed to enqueue")
-	enqueue := func(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, target string, offline int, code string) (int, error) {
-		if target == "12" {
-			return 0, failure
+	enqueue := func(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, changes *domain.ScanChanges) (int, bool, error) {
+		id, reused, err := f.library.EnqueueEventScan(ctx, tx, source, changes)
+		if err == nil && len(changes.Folders) == 2 {
+			return 0, false, failure
 		}
-		return f.library.EnqueueTargetedScan(ctx, tx, source, target, offline, code)
+		return id, reused, err
 	}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
@@ -272,20 +273,329 @@ func TestLifeCursorAndTasksCommitTogether(t *testing.T) {
 	if strings.Contains(logs.String(), "已入队") || strings.Contains(logs.String(), "查询完成") {
 		t.Fatal("reported rolled-back scan as committed")
 	}
-	svc = life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	svc = life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
 	if err := svc.Poll(ctx); err != nil || len(client.cursors) != 2 || client.cursors[0] != client.cursors[1] {
 		t.Fatalf("failed batch lost: %v", err)
 	}
 	authorizeLife(t, svc, client.accountID)
-	if err := svc.Poll(ctx); err != nil || len(client.cursors) != 3 || client.cursors[2].ID != 2 || len(f.tasksOfType(t, tasks.KindScan.String())) != 2 {
+	if err := svc.Poll(ctx); err != nil || len(client.cursors) != 3 || client.cursors[2].ID != 2 || len(f.tasksOfType(t, tasks.KindScan.String())) != 1 {
 		t.Fatalf("cursor or dedup: %v", err)
 	}
 	for _, job := range f.tasksOfType(t, "scan") {
-		if strings.Count(logs.String(), fmt.Sprintf(`"scan_task":%d,"changes":1`, job.ID)) != 2 {
+		if strings.Count(logs.String(), fmt.Sprintf(`"scan_task":%d,"changes":2`, job.ID)) != 2 {
 			t.Fatal("missing original or reused scan ID")
 		}
 	}
-	if !strings.Contains(logs.String(), `"queued":0,"reused":2`) {
+	if !strings.Contains(logs.String(), `"queued":0,"reused":1`) {
 		t.Fatal("missing reuse summary")
+	}
+}
+
+func importedEvents(t *testing.T) (*pipelineFixture, *lifeProvider, *life.Service) {
+	t.Helper()
+	f := newPipelineFixture(t)
+	f.library = library.New(f.store.Client, f.driveService, f.tasks, f.images, library.Options{ExportManager: export.NewManager(export.Config{EmbyDir: f.embyDir, PublicURL: "http://127.0.0.1:8080"})})
+	f.driveService.SetMountListener(nil)
+	f.drive.addDirectory("30", "0", "Imported")
+	if _, err := f.driveService.SetLibraryMounts(t.Context(), f.source.AccountID, []string{"30"}, "30"); err != nil {
+		t.Fatal(err)
+	}
+	client := &lifeProvider{accountID: f.source.AccountID}
+	svc := life.New(f.store.Client, client, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
+	return f, client, svc
+}
+
+func TestLifeBatchDeletesOnlyIndexedFiles(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	var removed []pan.LifeEvent
+	for i := range 50 {
+		id, video := fmt.Sprint(100+i), fmt.Sprint(200+i)
+		f.drive.addDirectory(id, "30", id)
+		f.drive.addFile(video, id, "film.mp4", 1, []byte("x"))
+		client.events = append(client.events, pan.LifeEvent{Type: 17, FileID: id, ParentID: "30"})
+		removed = append(removed, pan.LifeEvent{Type: 22, FileID: video, ParentID: id, FileName: "film.mp4"})
+	}
+	f.drive.addFile("900", "100", "keep.mp4", 1, []byte("y"))
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := f.runQueue(t); len(jobs) != 1 || f.store.Client.File.Query().CountX(ctx) != 51 {
+		t.Fatalf("initial batch: %d jobs", len(jobs))
+	}
+	stub := stubOf(t, f.driveService)
+	stub.list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		t.Fatal("a confirmed file deletion listed a directory")
+		return pan.FilePage{}, nil
+	}
+	stub.info = func(context.Context, string, string) (pan.FileInfo, error) {
+		t.Fatal("a confirmed file deletion looked up a file")
+		return pan.FileInfo{}, nil
+	}
+	for _, batch := range [][]pan.LifeEvent{removed[:20], removed[20:]} {
+		client.events = batch
+		authorizeLife(t, svc, client.accountID)
+		if err := svc.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if jobs := f.runQueue(t); len(jobs) != 1 {
+		t.Fatalf("got %d deletion jobs", len(jobs))
+	}
+	if got := f.store.Client.File.Query().OnlyX(ctx).FileID; got != "900" {
+		t.Fatalf("retained %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(f.embyDir, "Imported/100/keep.strm")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.embyDir, "Imported/100/film.strm")); !os.IsNotExist(err) {
+		t.Fatal("stale export")
+	}
+}
+
+func TestLifeRootUploadSkipsOtherFilesAndSubtrees(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	f.drive.addDirectory("11", "30", "Unrelated")
+	f.drive.addFile("101", "11", "nested.mp4", 1, []byte("x"))
+	f.drive.addFile("102", "30", "unrelated.mp4", 1, []byte("x"))
+	f.drive.addFile("103", "30", "new.mp4", 1, []byte("x"))
+	f.drive.addFile("104", "30", "new.nfo", 3, []byte("nfo"))
+	client.events = []pan.LifeEvent{{Type: 2, FileID: "103", ParentID: "30", FileName: "new.mp4"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if got := f.store.Client.File.Query().OnlyX(ctx).FileID; got != "103" {
+		t.Fatal(got)
+	}
+	if _, err := os.Stat(filepath.Join(f.embyDir, "Imported/new.nfo")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLifeScanCooldownSkipsOnlyThrottledAccount(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	f.drive.addDirectory("11", "30", "Film")
+	client.events = []pan.LifeEvent{{Type: 17, FileID: "11"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queue := f.tasks.Queue()
+	kinds := []tasks.Kind{tasks.KindScan}
+	job, err := queue.Claim(ctx, kinds)
+	if err != nil || job == nil {
+		t.Fatal(err)
+	}
+	enqueue := func(account string) int {
+		p, err := tasks.EncodePayload(domain.ScanPayload{Source: domain.LibrarySource{AccountID: account}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.store.Client.Task.Create().SetType("scan").SetPayload(p).SaveX(ctx).ID
+	}
+	a := enqueue(client.accountID)
+	for range 3 {
+		enqueue(client.accountID)
+	}
+	b := enqueue(client.accountID)
+	stubOf(t, f.driveService).list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		return pan.FilePage{}, pan.NewRateLimitError("limited")
+	}
+	err = f.library.Scan(ctx, *job)
+	if !domain.IsKind(err, domain.KindRateLimited) {
+		t.Fatal(err)
+	}
+	session, openErr := f.driveService.OpenSource(ctx, domain.LibrarySource{AccountID: client.accountID, Directory: domain.LibraryDirectory{ID: "30"}})
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	if _, readErr := session.Info(ctx, "11"); !domain.IsKind(readErr, domain.KindRateLimited) {
+		t.Fatal("active reader bypassed cooldown")
+	}
+	if err := queue.Finish(ctx, job.ID, err); err != nil {
+		t.Fatal(err)
+	}
+	later := enqueue(client.accountID)
+	other := enqueue("another")
+	newQueue := tasks.NewService(f.store.Client, tasks.NewRegistry()).Queue()
+	next, err := newQueue.Claim(ctx, kinds)
+	if err != nil || next == nil || next.ID != other {
+		t.Fatalf("other account blocked: %v %v", next, err)
+	}
+	for _, id := range []int{a, b, later} {
+		task := f.store.Client.Task.GetX(ctx, id)
+		if task.RetryAt == nil || time.Until(*task.RetryAt) < 59*time.Minute || task.RetryCount != 0 {
+			t.Fatalf("incorrect cooldown for %d", id)
+		}
+	}
+	if !f.store.Client.Task.GetX(ctx, a).RetryAt.Before(*f.store.Client.Task.GetX(ctx, b).RetryAt) {
+		t.Fatal("simultaneous retries")
+	}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil || len(client.cursors) != 1 {
+		t.Fatal("cooldown bypassed by monitor")
+	}
+}
+
+func TestLifeFolderRemovalUsesSnapshotAndSurvivesRecreation(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	poll := func(event pan.LifeEvent) {
+		t.Helper()
+		client.events = []pan.LifeEvent{event}
+		authorizeLife(t, svc, client.accountID)
+		if err := svc.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.drive.addDirectory("40", "30", "Group")
+	f.drive.addDirectory("41", "40", "Child")
+	f.drive.addFile("80", "41", "old.mp4", 1, []byte("x"))
+	f.drive.addFile("81", "41", "poster.jpg", 1, []byte("y"))
+	poll(pan.LifeEvent{Type: 17, FileID: "40", ParentID: "30", DirectoryName: "Group"})
+	f.runQueue(t)
+	if f.store.Client.File.Query().OnlyX(ctx).FileID != "80" {
+		t.Fatal("missing initial file")
+	}
+	f.drive.dirs = map[string]fakeDirectory{"0": {}, "30": {parentID: "0", name: "Imported"}}
+	f.drive.files = map[string]pan.File{}
+	poll(pan.LifeEvent{Type: 22, FileID: "40", ParentID: "30", DirectoryName: "Group"})
+	f.drive.addDirectory("42", "30", "Group")
+	f.drive.addFile("82", "42", "new.mp4", 1, []byte("v"))
+	poll(pan.LifeEvent{Type: 17, FileID: "42", ParentID: "30", DirectoryName: "Group"})
+	if jobs := f.runQueue(t); len(jobs) != 1 {
+		t.Fatalf("got %d tasks", len(jobs))
+	}
+	if f.store.Client.File.Query().OnlyX(ctx).FileID != "82" {
+		t.Fatal("wrong file retained")
+	}
+	for _, name := range []string{"old.strm", "poster.jpg"} {
+		if _, err := os.Stat(filepath.Join(f.embyDir, "Imported/Group/Child", name)); !os.IsNotExist(err) {
+			t.Fatalf("old file %s remains", name)
+		}
+	}
+	poll(pan.LifeEvent{Type: 22, FileID: "40", ParentID: "30", DirectoryName: "Group"})
+	f.runQueue(t)
+	if f.store.Client.File.Query().OnlyX(ctx).FileID != "82" {
+		t.Fatal("late event removed replacement")
+	}
+}
+
+func TestLifeSameStemAndRunningBatch(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	f.drive.addDirectory("11", "30", "Film")
+	keep := f.drive.addFile("90", "11", "Film.mp4", 1, []byte("a"))
+	f.drive.addFile("91", "11", "Film.ts", 1, []byte("b"))
+	client.events = []pan.LifeEvent{{Type: 17, FileID: "11"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queue := f.tasks.Queue()
+	job, err := queue.Claim(ctx, []tasks.Kind{tasks.KindScan})
+	if err != nil || job == nil {
+		t.Fatal(err)
+	}
+	if err := f.library.Scan(ctx, *job); err != nil {
+		t.Fatal(err)
+	}
+	f.drive.files = map[string]pan.File{"90": keep}
+	client.events = []pan.LifeEvent{{Type: 22, FileID: "91", ParentID: "11", FileName: "Film.ts"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Finish(ctx, job.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := f.runQueue(t); len(jobs) != 1 {
+		t.Fatalf("lost concurrent change %v", len(jobs))
+	}
+	names, err := filepath.Glob(filepath.Join(f.embyDir, "Imported/Film/*.strm"))
+	if err != nil || len(names) != 1 || filepath.Base(names[0]) != "Film.strm" {
+		t.Fatalf("stale names %v", names)
+	}
+}
+
+func TestLifeOrdinaryRootAndDelayedDeletion(t *testing.T) {
+	ctx := t.Context()
+	f := newPipelineFixture(t)
+	client := &lifeProvider{accountID: f.source.AccountID}
+	svc := life.New(f.store.Client, client, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
+	f.drive.addDirectory("12", "10", "untouched")
+	f.drive.addFile("99", "12", "unrelated.mp4", 10, []byte("other"))
+	f.drive.addFile("90", "10", "new.mp4", 10, []byte("v"))
+	f.drive.addFile("91", "10", "sibling.mp4", 10, []byte("v"))
+	stubOf(t, f.driveService).list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		t.Fatal("single video change listed a directory")
+		return pan.FilePage{}, nil
+	}
+	client.events = []pan.LifeEvent{{Type: 2, FileID: "90", ParentID: "10"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	row := f.store.Client.File.Query().OnlyX(ctx)
+	if row.FileID != "90" {
+		t.Fatal("scanned unrelated files")
+	}
+	client.events = []pan.LifeEvent{{Type: 22, FileID: "90", ParentID: "10"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	row.Update().SetPath("/Movies/untouched/new.mp4").SetParentID("12").ExecX(ctx)
+	f.runQueue(t)
+	if f.store.Client.File.Query().CountX(ctx) != 1 {
+		t.Fatal("old event removed a reindexed file")
+	}
+	// Pre-migration rows may have no path. The known parent ID still scopes
+	// their removal and must not stall the cursor for other mounts.
+	row.Update().SetPath("").ExecX(ctx)
+	client.events = []pan.LifeEvent{{Type: 22, FileID: "12", ParentID: "10", DirectoryName: "untouched"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if f.store.Client.File.Query().CountX(ctx) != 0 {
+		t.Fatal("legacy child left behind")
+	}
+}
+
+func TestLifeMoveNestedFolderOutOfMount(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	f.drive.addDirectory("40", "30", "Parent")
+	f.drive.addDirectory("41", "40", "Child")
+	f.drive.addFile("91", "41", "Film.mp4", 1, []byte("x"))
+	for _, kind := range []int64{17, 6} {
+		parent := "30"
+		if kind == 6 {
+			parent = "0"
+			f.drive.addDirectory("40", parent, "Parent")
+		}
+		client.events = []pan.LifeEvent{{Type: kind, FileID: "40", ParentID: parent, DirectoryName: "Parent"}}
+		authorizeLife(t, svc, client.accountID)
+		if err := svc.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if jobs := f.runQueue(t); len(jobs) != 1 {
+			t.Fatalf("event %d: got %d jobs", kind, len(jobs))
+		}
+		_, err := os.Stat(filepath.Join(f.embyDir, "Imported/Parent/Child/Film.strm"))
+		if kind == 17 && err != nil || kind == 6 && !os.IsNotExist(err) {
+			t.Fatalf("event %d: export status %v", kind, err)
+		}
+	}
+	if f.store.Client.File.Query().CountX(ctx) != 0 {
+		t.Fatal("stale index after subtree moved out")
 	}
 }

@@ -319,6 +319,7 @@ func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source doma
 			selector.Where(sql.And(
 				sql.Not(sqljson.HasKey(task.FieldPayload, sqljson.Path("movie_id"))),
 				sql.Not(sqljson.HasKey(task.FieldPayload, sqljson.Path("target_id"))),
+				sql.Not(sqljson.HasKey(task.FieldPayload, sqljson.Path("changes"))),
 				sqljson.ValueEQ(task.FieldPayload, source.AccountID, sqljson.Path("source", "account_id")),
 				sqljson.ValueEQ(task.FieldPayload, source.Directory.ID, sqljson.Path("source", "directory", "id")),
 			))

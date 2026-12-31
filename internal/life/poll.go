@@ -15,7 +15,6 @@ import (
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
-	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
@@ -47,6 +46,13 @@ func (s *Service) Poll(ctx context.Context) error {
 	var failures []error
 	for id, entry := range cfg.Accounts {
 		if len(roots[id]) == 0 {
+			continue
+		}
+		until, err := tasks.AccountCooldown(ctx, s.db, id)
+		if err != nil {
+			return err
+		}
+		if until.After(time.Now()) {
 			continue
 		}
 		if err := s.pollAccount(ctx, id, entry, roots[id]); err != nil {
@@ -151,181 +157,225 @@ func (s *Service) commit(ctx context.Context, id string, entry subscription, eve
 	}
 	// Queue the scans and advance the cursor atomically under the mount version check.
 	err = session.Commit(ctx, func(tx *ent.Tx) error {
-		if len(changes) > 0 {
-			if err := changes.matchQueued(ctx, tx, id); err != nil {
+		for _, source := range roots {
+			batch := changes[source.Directory.ID]
+			if batch == nil {
+				continue
+			}
+			id, reused, err := s.enqueue(ctx, tx, source, &batch.changes)
+			if err != nil {
 				return err
 			}
-		}
-		for _, source := range roots {
-			group := changes[source.Directory.ID]
-			for _, target := range slices.Sorted(maps.Keys(group)) {
-				if group[target].reused {
-					continue
-				}
-				taskID, err := s.enqueue(ctx, tx, source, target, 0, "")
-				if err != nil {
-					return err
-				}
-				group[target].taskID = taskID
-			}
+			batch.taskID, batch.reused = id, reused
 		}
 		return database.SaveSetting(ctx, tx.Client(), settingsKey, cfg)
 	})
 	return err == nil, err
 }
 
-// Keep the event indexes behind each scan until its transaction commits.
+// Keep one durable unit of work per mount, with event indexes for the log.
 type scanTarget struct {
-	events map[int]bool
-	taskID int
-	reused bool
+	changes domain.ScanChanges
+	events  map[int]bool
+	taskID  int
+	reused  bool
 }
+type targets map[string]*scanTarget
 
-type targets map[string]map[string]*scanTarget
-
-// Running or resumed scans may already have passed the changed directory.
-func (t targets) matchQueued(ctx context.Context, tx *ent.Tx, account string) error {
-	queued, err := tx.Task.Query().Where(
-		task.TypeEQ(tasks.KindScan.String()), task.StatusEQ(task.StatusQueued),
-		task.RetryCountEQ(0), task.Not(task.HasScanCheckpoint()),
-	).Select(task.FieldID, task.FieldPayload).All(ctx)
-	if err != nil {
-		return err
-	}
-	for _, job := range queued {
-		p, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
-		if err != nil || p.Source.AccountID != account || p.ScanID != "" || p.Scan.Stage != "queued" ||
-			p.OfflineTaskID != 0 || p.MovieID != 0 || p.Rebuild || p.Incremental || p.FolderCatalog || p.BulkRescrape {
-			continue
-		}
-		root := p.Source.Directory.ID
-		group := t[root]
-		if len(group) == 0 {
-			continue
-		}
-		if p.TargetID == "" {
-			t.add(root, "")
-		}
-		if target := group[p.TargetID]; target != nil {
-			target.reused, target.taskID = true, job.ID
-		}
-	}
-	return nil
-}
-
-func (t targets) add(root, id string, indexes ...int) {
+func (t targets) batch(root string, index int) *domain.ScanChanges {
 	if t[root] == nil {
-		t[root] = make(map[string]*scanTarget)
+		t[root] = &scanTarget{events: make(map[int]bool), changes: domain.ScanChanges{Removed: make(map[string]string), RemovedDirs: make(map[string]string)}}
 	}
-	group := t[root]
-	if id == root || group[""] != nil {
-		id = ""
-	}
-	if group[id] == nil {
-		target := &scanTarget{events: make(map[int]bool)}
-		// A root scan covers all earlier changes below the same mount.
-		if id == "" {
-			for _, child := range group {
-				maps.Copy(target.events, child.events)
-			}
-			clear(group)
-		}
-		group[id] = target
-	}
-	for _, i := range indexes {
-		group[id].events[i] = true
-	}
+	t[root].events[index] = true
+	return &t[root].changes
 }
+
+// A monitor session belongs to the account's first mount. Validate a
+// parent listing against the mount that actually owns the event.
+type sessionForRoot struct {
+	drive.Session
+	root domain.LibrarySource
+}
+
+func (s sessionForRoot) Source() domain.LibrarySource { return s.root }
+
+// Resolve old locations from the local index in bounded queries. For a
+// deletion the cloud item can already be gone when this poll starts.
+func (s *Service) previousLocations(ctx context.Context, account string, events []pan.LifeEvent, mounted map[string]domain.LibrarySource, result targets) (map[string]bool, error) {
+	indexes := map[string]int{}
+	for i, e := range events {
+		switch e.Type {
+		case 5, 6, 20, 22, 24:
+			if e.FileID != "" {
+				indexes[e.FileID] = i
+			}
+		}
+	}
+	matched := map[string]bool{}
+	type sibling struct{ parent, stem string }
+	renamed := map[sibling]*domain.ScanChanges{}
+	parents := map[string]bool{}
+	for ids := range slices.Chunk(slices.Collect(maps.Keys(indexes)), 400) {
+		rows, err := s.db.File.Query().Where(file.AccountIDEQ(account), file.Or(file.FileIDIn(ids...), file.ParentIDIn(ids...))).
+			Select(file.FieldRootID, file.FieldFileID, file.FieldPath, file.FieldIsFolder, file.FieldParentID, file.FieldName).All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			root, ok := mounted[row.RootID]
+			if !ok {
+				continue
+			}
+			if i, ok := indexes[row.FileID]; ok && row.FileID != row.RootID {
+				matched[row.FileID] = true
+				batch := result.batch(row.RootID, i)
+				batch.Removed[row.FileID] = row.Path
+				if row.IsFolder {
+					batch.RemovedDirs[row.Path] = row.FileID
+				} else if root.Directory.Prescraped {
+					parents[row.ParentID] = true
+					renamed[sibling{row.ParentID, stem(row.Name)}] = batch
+				}
+			}
+			if i, ok := indexes[row.ParentID]; ok && row.ParentID != row.RootID {
+				matched[row.ParentID] = true
+				batch := result.batch(row.RootID, i)
+				batch.Removed[row.FileID] = row.Path
+				batch.RemovedDirs[path.Dir(row.Path)] = row.ParentID
+			}
+		}
+	}
+	// An intermediate directory may have no directly indexed children.
+	for _, source := range mounted {
+		var paths map[string]string
+		for id, i := range indexes {
+			if matched[id] || events[i].DirectoryName == "" && events[i].Type != 20 {
+				continue
+			}
+			if paths == nil {
+				stored, _, err := database.LoadSetting[map[string]string](ctx, s.db, database.FolderIndexKey(source))
+				if err != nil {
+					return nil, err
+				}
+				if len(stored) == 0 {
+					break
+				}
+				paths = stored
+			}
+			if dir := paths[id]; dir != "" && id != source.Directory.ID {
+				result.batch(source.Directory.ID, i).RemovedDirs[dir] = id
+				matched[id] = true
+			}
+		}
+	}
+	// Removing one of two same-stem formats changes the survivor's STRM name.
+	for ids := range slices.Chunk(slices.Collect(maps.Keys(parents)), 500) {
+		rows, err := s.db.File.Query().Where(file.AccountIDEQ(account), file.ParentIDIn(ids...)).Select(file.FieldFileID, file.FieldParentID, file.FieldName).All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if batch := renamed[sibling{row.ParentID, stem(row.Name)}]; batch != nil && !matched[row.FileID] {
+				batch.AddFolder(row.ParentID, false, row.FileID)
+			}
+		}
+	}
+	return matched, nil
+}
+
+func stem(name string) string { return strings.ToLower(strings.TrimSuffix(name, path.Ext(name))) }
 
 func (s *Service) collect(ctx context.Context, session drive.Session, roots []domain.LibrarySource, events []pan.LifeEvent) (targets, error) {
 	result := make(targets)
-	account := session.Source().AccountID
-	pending := map[string][]int{}
+	mounted := make(map[string]domain.LibrarySource)
+	for _, root := range roots {
+		mounted[root.Directory.ID] = root
+	}
+	matched, err := s.previousLocations(ctx, session.Source().AccountID, events, mounted, result)
+	if err != nil {
+		return nil, err
+	}
+	// Resolve a shared parent only once, even for a large multi-file upload.
+	infoByID := map[string]pan.FileInfo{}
+	resolve := func(id string) (pan.FileInfo, error) {
+		if info, ok := infoByID[id]; ok {
+			return info, nil
+		}
+		info, err := session.Info(ctx, id)
+		if errors.Is(err, pan.ErrNotFound) {
+			err = nil
+			info = pan.FileInfo{}
+		}
+		if err == nil {
+			infoByID[id] = info
+		}
+		return info, err
+	}
 	for i, event := range events {
 		if eventNames[event.Type] == "" || event.FileID == "" {
 			continue
 		}
-		if event.Type == 5 || event.Type == 6 || event.Type == 22 || event.Type == 20 || event.Type == 24 {
-			previous, err := s.db.File.Query().Where(
-				file.AccountIDEQ(account), file.Or(file.FileIDEQ(event.FileID), file.ParentIDEQ(event.FileID)),
-			).Select(file.FieldRootID, file.FieldParentID).All(ctx)
+		isDir := event.DirectoryName != "" || event.Type == 17 || event.Type == 18 || event.Type == 20
+		if event.Type == 22 && matched[event.FileID] {
+			continue
+		}
+		id := event.FileID
+		if event.Type == 22 || (!isDir && event.ParentID != "" && event.Type != 5 && event.Type != 6 && event.Type != 24) {
+			id = event.ParentID
+		}
+		if id == "" {
+			continue
+		}
+		owner, known := mounted[id]
+		var info pan.FileInfo
+		if !known {
+			var err error
+			info, err = resolve(id)
 			if err != nil {
 				return nil, err
 			}
-			for _, old := range previous {
-				if old.ParentID == event.FileID {
-					result.add(old.RootID, "", i)
-				} else {
-					result.add(old.RootID, old.ParentID, i)
+			if info.ID == "" {
+				continue
+			}
+			for _, root := range roots {
+				if drive.WithinSource(info, root) {
+					owner = root
+					known = true
+					break
 				}
 			}
-			// A directory containing only nested folders is absent from the
-			// parent ID index. Its old path still identifies candidate roots.
-			if len(previous) == 0 && event.DirectoryName != "" && (event.Type == 6 || event.Type == 22) {
-				oldRoots, err := s.db.File.Query().Where(
-					file.AccountIDEQ(account), file.PathContains("/"+event.DirectoryName+"/"),
-				).Unique(true).Select(file.FieldRootID).Strings(ctx)
+			if !known {
+				continue
+			}
+		}
+		batch := result.batch(owner.Directory.ID, i)
+		if event.Type == 22 {
+			batch.Removed[event.FileID] = ""
+			if isDir && event.DirectoryName != "" && path.Base(event.DirectoryName) == event.DirectoryName && event.DirectoryName != "." && event.DirectoryName != ".." {
+				parent := owner.Directory.Path
+				if id != owner.Directory.ID {
+					parent = drive.FilePath(info.Path, info.Name)
+				}
+				// Legacy indexes can lack a row for a folder containing only
+				// subdirectories. Check its parent for a newly recreated namesake.
+				children, err := drive.DirectoryEntries(ctx, sessionForRoot{Session: session, root: owner}, id)
 				if err != nil {
 					return nil, err
 				}
-				for _, root := range oldRoots {
-					result.add(root, "", i)
-				}
-			}
-		}
-		if event.Type == 22 || event.Type == 20 || event.Type == 24 {
-			if event.ParentID != "" {
-				pending[event.ParentID] = append(pending[event.ParentID], i)
-			}
-			if event.Type == 22 || event.ParentID != "" {
-				continue
-			}
-		}
-		// Group sidecars and videos by folder. At an ordinary mount root a
-		// direct upload should scan only the new video, not the entire library.
-		rootUpload := slices.ContainsFunc(roots, func(source domain.LibrarySource) bool {
-			return source.Directory.ID == event.ParentID && !source.Directory.Prescraped
-		})
-		if !rootUpload && event.DirectoryName == "" && event.ParentID != "" && (event.Type == 1 || event.Type == 2 || event.Type == 23) {
-			pending[event.ParentID] = append(pending[event.ParentID], i)
-		} else {
-			pending[event.FileID] = append(pending[event.FileID], i)
-		}
-	}
-	for id, indexes := range pending {
-		if id == "0" {
-			for _, source := range roots {
-				if source.Directory.ID == id {
-					result.add(id, "", indexes...)
+				if !slices.ContainsFunc(children, func(f pan.File) bool { return f.IsDirectory && f.Name == event.DirectoryName }) {
+					batch.RemovedDirs[path.Join(parent, event.DirectoryName)] = event.FileID
 				}
 			}
 			continue
 		}
-		info, err := session.Info(ctx, id)
-		if errors.Is(err, pan.ErrNotFound) {
+		if id == event.FileID && id != owner.Directory.ID && !info.IsDirectory {
+			id = info.ParentID
+		}
+		if id == "" {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		for _, source := range roots {
-			if !drive.WithinSource(info, source) {
-				continue
-			}
-			target := info.ID
-			if !info.IsDirectory {
-				target = info.ParentID
-				if target == source.Directory.ID && !source.Directory.Prescraped {
-					if domain.IsVideo(info.Name) {
-						target = info.ID
-					} else if !strings.EqualFold(path.Ext(info.Name), ".nfo") && !domain.IsSubtitle(info.Name) {
-						break
-					}
-				}
-			}
-			result.add(source.Directory.ID, target, indexes...)
-			break
-		}
+		tree := id == event.FileID && id != owner.Directory.ID
+		batch.AddFolder(id, tree, event.FileID)
 	}
 	return result, nil
 }

@@ -70,7 +70,7 @@ type Service struct {
 	client   provider
 	sources  func(context.Context) ([]domain.LibrarySource, error)
 	open     func(context.Context, domain.LibrarySource) (drive.Session, error)
-	enqueue  func(context.Context, *ent.Tx, domain.LibrarySource, string, int, string) (int, error)
+	enqueue  func(context.Context, *ent.Tx, domain.LibrarySource, *domain.ScanChanges) (int, bool, error)
 	mu       sync.Mutex
 	sessions map[string]*qrSession
 	wake     chan struct{}
@@ -79,7 +79,7 @@ type Service struct {
 func New(db *ent.Client, client provider, logger *slog.Logger,
 	sources func(context.Context) ([]domain.LibrarySource, error),
 	open func(context.Context, domain.LibrarySource) (drive.Session, error),
-	enqueue func(context.Context, *ent.Tx, domain.LibrarySource, string, int, string) (int, error),
+	enqueue func(context.Context, *ent.Tx, domain.LibrarySource, *domain.ScanChanges) (int, bool, error),
 ) *Service {
 	if logger == nil {
 		logger = slog.Default()

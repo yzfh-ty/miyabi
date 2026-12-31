@@ -27,3 +27,9 @@ func ReferencedFile(ctx context.Context, query *ent.FileSelect, ref string) (*en
 	}
 	return record, err
 }
+
+// FolderIndexKey scopes the last observed directory paths to one mount. File
+// rows alone cannot identify a moved folder containing only subdirectories.
+func FolderIndexKey(source domain.LibrarySource) string {
+	return "scan.folders." + source.AccountID + "." + source.Directory.ID
+}

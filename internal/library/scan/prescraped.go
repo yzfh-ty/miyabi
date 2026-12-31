@@ -67,6 +67,10 @@ func safeComponent(name string) bool {
 	return filepath.IsLocal(name) && name != "." && !strings.ContainsAny(name, "/\\\x00")
 }
 
+func manifestKey(source domain.LibrarySource, root string) string {
+	return "pan.import.files." + filepath.Join("已刮削", source.AccountID, source.Directory.ID) + "." + root
+}
+
 func (r *scanRun) importPrescraped(ctx context.Context) error {
 	if err := r.scanner.importLock.Lock(ctx); err != nil {
 		return err
@@ -95,14 +99,19 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 		return err
 	}
 	r.payload.ScanID = uuid.NewString()
-	key := "pan.import.files." + filepath.Join("已刮削", source.AccountID, source.Directory.ID) + "." + cfg.EmbyDir
+	key := manifestKey(source, cfg.EmbyDir)
 	old, _, err := database.LoadSetting[importFiles](ctx, r.scanner.db, key)
 	if err != nil {
 		return err
 	}
 	currentFiles := importFiles{}
 	dirs := []Directory{{ID: source.Directory.ID, Path: ""}}
-	if r.payload.TargetID != "" && r.payload.TargetID != source.Directory.ID {
+	if r.payload.Changes != nil {
+		dirs, err = r.eventDirectories(ctx)
+		if err != nil {
+			return err
+		}
+	} else if r.payload.TargetID != "" && r.payload.TargetID != source.Directory.ID {
 		info, err := drive.SourceInfo(ctx, r.session, r.payload.TargetID)
 		if err != nil {
 			return err
@@ -143,7 +152,10 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 			}
 		}
 	}
-	seen := map[string]bool{dirs[0].ID: true}
+	seen := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		seen[dir.ID] = true
+	}
 	var failed []error
 	r.payload.Scan = domain.ScanProgress{Stage: "scanning"}
 	for len(dirs) > 0 {
@@ -161,6 +173,10 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 		}
 		if err != nil {
 			return err
+		}
+		r.rememberFolder(dir.ID, filepath.ToSlash(filepath.Join(source.Directory.Path, dir.Path)))
+		if dir.Shallow {
+			entries = changedEntries(entries, r.payload.Changes.Folders[dir.ID].Files)
 		}
 		var videos, sidecars []pan.File
 
@@ -222,6 +238,9 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 			rel := filepath.Join(dir.Path, entry.Name)
 			mark, err := r.downloadSidecar(ctx, cfg, filepath.Join(local, entry.Name), entry)
 			if err != nil {
+				if pan.LimitDelay(err) > 0 {
+					return err
+				}
 				failed = append(failed, fmt.Errorf("网盘侧车下载失败 %s: %w", rel, err))
 				continue
 			}
@@ -273,6 +292,9 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 	}
 	if len(failed) > 0 {
 		r.payload.DirectoryRetried = true
+	}
+	if r.payload.Changes != nil {
+		retainUnchanged(old, currentFiles, r.payload.Changes)
 	}
 	if err := r.finishImport(ctx, cfg, base, key, old, currentFiles); err != nil {
 		return err

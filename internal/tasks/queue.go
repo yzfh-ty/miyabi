@@ -119,17 +119,24 @@ func (q *Queue) Claim(ctx context.Context, kinds []Kind) (*Job, error) {
 		if err != nil {
 			return nil, fmt.Errorf("find queued task: %w", err)
 		}
-		claimed, err := q.database.Task.Update().Where(
-			task.IDEQ(record.ID), task.StatusEQ(task.StatusQueued),
+		if delayed, err := q.deferDuringCooldown(ctx, record); err != nil {
+			return nil, err
+		} else if delayed {
+			continue
+		}
+		// An event poll can merge more targets after the SELECT. Use the payload
+		// returned by the conditional claim, not the stale pre-merge record.
+		claimed, err := q.database.Task.UpdateOneID(record.ID).Where(
+			task.StatusEQ(task.StatusQueued), task.Or(task.RetryAtIsNil(), task.RetryAtLTE(time.Now())),
 		).SetStatus(task.StatusRunning).ClearRetryAt().ClearError().Save(ctx)
+		if ent.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("claim task %d: %w", record.ID, err)
 		}
-		if claimed == 0 {
-			continue
-		}
 		q.bus.NotifyUI()
-		return jobOf(record), nil
+		return jobOf(claimed), nil
 	}
 }
 

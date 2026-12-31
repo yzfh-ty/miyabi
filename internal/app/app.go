@@ -157,7 +157,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	sourceSvc.SetSyncScheduler(libSvc)
 	lifeClient := pan.NewLifeClient()
 	cleanup = append(cleanup, lifeClient.Close)
-	lifeEvents := life.New(store.Client, lifeClient, logger, sourceSvc.LibrarySources, driveSvc.OpenSource, libSvc.EnqueueTargetedScan)
+	lifeEvents := life.New(store.Client, lifeClient, logger, sourceSvc.LibrarySources, driveSvc.OpenSource, libSvc.EnqueueEventScan)
 	// Watch history follows the same visible library sources as the browse lists.
 	playSvc.SetFileScope(libSvc.FileScope)
 	var pendingMagnets []func()

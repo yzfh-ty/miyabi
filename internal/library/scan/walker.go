@@ -119,6 +119,7 @@ type scanRun struct {
 	payload         *domain.ScanPayload
 	directories     []Directory
 	seenDirectories map[string]bool
+	folderPaths     map[string]string
 	seenVideos      map[string]bool
 	movieIDs        map[int]struct{}
 	catalog         *catalogIndex
@@ -394,7 +395,15 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 	r.seenVideos = make(map[string]bool)
 	r.directories = directories
 	if len(r.directories) == 0 {
-		r.directories = []Directory{start}
+		if r.payload.Changes != nil {
+			r.directories, err = r.eventDirectories(ctx)
+			if err != nil {
+				return err
+			}
+			r.payload.Scan.DirectoriesDiscovered = len(r.directories)
+		} else {
+			r.directories = []Directory{start}
+		}
 	}
 	for _, d := range r.directories {
 		r.seenDirectories[d.ID] = true
@@ -471,6 +480,12 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 }
 
 func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error {
+	if directory.Shallow {
+		handled, err := r.indexSingleChange(ctx, directory)
+		if handled || err != nil {
+			return err
+		}
+	}
 	seenOtherFiles := make(map[string]bool)
 	var pending []catalogFolderEntry
 	var directoryVideos []Video
@@ -494,6 +509,9 @@ func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error
 	}, func(page pan.FilePage) (bool, error) {
 		for _, entry := range page.Files {
 			if entry.IsDirectory {
+				if directory.Shallow {
+					continue
+				}
 				if err := r.discoverDirectory(ctx, directory, entry, &pending); err != nil {
 					return false, err
 				}
@@ -525,6 +543,7 @@ func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error
 	if err != nil {
 		return fmt.Errorf("scan %s: %w", directory.Path, err)
 	}
+	r.rememberFolder(directory.ID, directory.Path)
 	r.payload.Scan.DirectoriesScanned++
 	if err := r.saveCatalogFolders(ctx, directory.ID, pending); err != nil {
 		return err
@@ -535,9 +554,23 @@ func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error
 	if err := resolveDirectoryParts(ctx, r.scanner.db, r.payload.Source.AccountID, directory.Path, directoryVideos, sidecars); err != nil {
 		return err
 	}
+	if directory.Shallow {
+		changed := r.payload.Changes.Folders[directory.ID].Files
+		// A sidecar change can alter the identity of an existing video.
+		if directoryVideos[0].DirectoryCode == "" && !slices.ContainsFunc(sidecars, func(f pan.File) bool { return changed[f.ID] }) {
+			directoryVideos = slices.DeleteFunc(directoryVideos, func(v Video) bool { return !changed[v.ID] })
+			if len(directoryVideos) == 0 {
+				return nil
+			}
+		}
+	}
+	return r.saveDirectoryVideos(ctx, directory.Path, directoryVideos)
+}
+
+func (r *scanRun) saveDirectoryVideos(ctx context.Context, directoryPath string, directoryVideos []Video) error {
 	for chunk := range slices.Chunk(directoryVideos, 100) {
 		matched := 0
-		if err := r.savePage(ctx, directory.Path, chunk, func(identified []Video) []Video {
+		if err := r.savePage(ctx, directoryPath, chunk, func(identified []Video) []Video {
 			for _, video := range identified {
 				if video.Code != "" {
 					matched++

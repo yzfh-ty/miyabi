@@ -11,6 +11,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/tasks"
 )
 
 // accountSession is a storage account session backed by the account registry, with
@@ -164,20 +165,44 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 	return value, nil
 }
 
+// Report throttling at the provider boundary, including reads made by a
+// scrape job. Metadata websites and playback have separate request policies.
+func readLibrary[T any](ctx context.Context, s *accountSession, request func(string) (T, error)) (T, error) {
+	if s.provider == Provider115 {
+		// A different worker may have hit the limit after this job was claimed.
+		until, err := tasks.AccountCooldown(ctx, s.drive.database, s.accountID)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		if wait := time.Until(until); wait > 0 {
+			var zero T
+			return zero, &domain.RetryError{After: wait, Cause: domain.E(domain.KindRateLimited, "115 已限流，稍后自动重试", nil)}
+		}
+	}
+	value, err := readAccount(ctx, s, request)
+	if wait := pan.LimitDelay(err); wait > 0 && s.provider == Provider115 {
+		if saveErr := tasks.DeferAccount(ctx, s.drive.database, s.accountID, wait); saveErr != nil {
+			return value, errors.Join(err, saveErr)
+		}
+	}
+	return value, err
+}
+
 func (s *accountSession) List(ctx context.Context, dirID string, offset int) (pan.FilePage, error) {
-	return readAccount(ctx, s, func(token string) (pan.FilePage, error) {
+	return readLibrary(ctx, s, func(token string) (pan.FilePage, error) {
 		return s.client.List(ctx, token, dirID, offset, 100)
 	})
 }
 
 func (s *accountSession) Info(ctx context.Context, fileID string) (pan.FileInfo, error) {
-	return readAccount(ctx, s, func(token string) (pan.FileInfo, error) {
+	return readLibrary(ctx, s, func(token string) (pan.FileInfo, error) {
 		return s.client.Info(ctx, token, fileID)
 	})
 }
 
 func (s *accountSession) Read(ctx context.Context, pickCode string, limit int64) ([]byte, error) {
-	return readAccount(ctx, s, func(token string) ([]byte, error) {
+	return readLibrary(ctx, s, func(token string) ([]byte, error) {
 		return s.client.ReadMetadata(ctx, token, pickCode, limit)
 	})
 }

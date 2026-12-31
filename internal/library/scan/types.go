@@ -4,8 +4,9 @@ import "github.com/ppxb/miyabi/internal/pan"
 
 // Directory describes a directory queued during BFS traversal.
 type Directory struct {
-	ID   string
-	Path string
+	Shallow bool `json:",omitempty"`
+	ID      string
+	Path    string
 }
 
 // Video wraps a 115 file with an assigned catalogue code.

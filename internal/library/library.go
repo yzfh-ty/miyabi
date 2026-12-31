@@ -327,20 +327,25 @@ func (s *Service) Finished(_ context.Context, _ *ent.Tx, job tasks.Job, _ error)
 
 // EnqueueTargetedScan creates a targeted scan task inside the caller's transaction.
 func (s *Service) EnqueueTargetedScan(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, targetID string, offlineTaskID int, code string) (int, error) {
-	encoded, err := tasks.EncodePayload(domain.ScanPayload{
+	return s.enqueueTarget(ctx, tx, domain.ScanPayload{
 		Source:        source,
 		Scan:          domain.ScanProgress{Stage: "queued", CurrentPath: source.Directory.Path},
 		TargetID:      targetID,
 		OfflineTaskID: offlineTaskID,
 		Code:          code,
 	})
+}
+
+func (s *Service) enqueueTarget(ctx context.Context, tx *ent.Tx, payload domain.ScanPayload) (int, error) {
+	encoded, err := tasks.EncodePayload(payload)
 	if err != nil {
 		return 0, err
 	}
-	taskRecord, err := tx.Task.Create().
-		SetType(tasks.KindScan.String()).
-		SetPayload(encoded).
-		Save(ctx)
+	create := tx.Task.Create().SetType(tasks.KindScan.String()).SetPayload(encoded)
+	if payload.Changes != nil {
+		create.SetResourceKey("events:" + payload.Source.AccountID + ":" + payload.Source.Directory.ID)
+	}
+	taskRecord, err := create.Save(ctx)
 	if err != nil {
 		return 0, err
 	}

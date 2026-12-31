@@ -144,6 +144,9 @@ func ResolveNFOCodes(ctx context.Context, sess drive.Session, sidecars []pan.Fil
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				if pan.LimitDelay(err) > 0 {
+					return err
+				}
 				// Unreadable optional metadata must not prevent filename scraping.
 				codes[entry.ID] = ""
 				continue

@@ -2,6 +2,7 @@ package domain
 
 // ScanPayload describes the stored JSON payload of a library scan task.
 type ScanPayload struct {
+	Changes          *ScanChanges  `json:"changes,omitempty"`
 	CleanupDeferred  bool          `json:"cleanup_deferred,omitempty"`
 	DirectoryRetried bool          `json:"directory_retried,omitempty"`
 	MovieID          int           `json:"movie_id,omitempty"`
@@ -41,4 +42,34 @@ type ScanPayload struct {
 	// ExportedCodes names exports reconciliation rewrote. It survives a failed
 	// commit, whose retry finds the files complete, until Emby is notified.
 	ExportedCodes []string `json:"exported_codes,omitempty"`
+}
+
+// ScanChanges is a mount-local event batch. An empty batch never means a full scan.
+type ScanChanges struct {
+	Folders        map[string]ChangedFolder `json:"folders,omitempty"`
+	Removed        map[string]string        `json:"removed,omitempty"`
+	RemovedDirs    map[string]string        `json:"removed_dirs,omitempty"`
+	RemovedExports map[string]string        `json:"removed_exports,omitempty"`
+}
+
+// A directory event includes the subtree. A file event only needs siblings
+// in this directory for part detection, sidecars and filename collisions.
+type ChangedFolder struct {
+	Tree  bool            `json:"tree,omitempty"`
+	Files map[string]bool `json:"files,omitempty"`
+}
+
+func (c *ScanChanges) AddFolder(id string, tree bool, fileID string) {
+	if c.Folders == nil {
+		c.Folders = make(map[string]ChangedFolder)
+	}
+	folder := c.Folders[id]
+	folder.Tree = folder.Tree || tree
+	if fileID != "" {
+		if folder.Files == nil {
+			folder.Files = make(map[string]bool)
+		}
+		folder.Files[fileID] = true
+	}
+	c.Folders[id] = folder
 }
