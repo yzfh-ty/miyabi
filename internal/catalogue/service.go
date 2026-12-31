@@ -17,23 +17,22 @@ import (
 	"github.com/ppxb/miyabi/internal/netx"
 )
 
-const tagsCacheTTL = 24 * time.Hour
-
-const javdbDeviceSetting = "javdb.device_uuid"
+const (
+	javdbDeviceSetting     = "javdb.device_uuid"
+	javdbDeviceAuthSetting = "javdb.device_auth"
+	javdbAccountSetting    = javdb.AccountSettingKey
+	javdbSessionSetting    = "javdb.session"
+)
 
 // Service combines JavDB catalogue data with Miyabi's local library and workflow state.
 type Service struct {
-	accountMu     sync.Mutex
-	accountName   string
-	accountClient categoryAccountClient
-	tags          *responseCache[[]domain.TagCategory]
-	database      *ent.Client
-	local         LocalState
-	javdb         JavDBClient
-	javbus        JavBusSource
-	sukebei       magnet.Source
-	extraMagnets  []magnet.Source
-	aggregator    *magnet.Aggregator
+	database     *ent.Client
+	local        LocalState
+	javdb        JavDBClient
+	javbus       JavBusSource
+	sukebei      magnet.Source
+	extraMagnets []magnet.Source
+	aggregator   *magnet.Aggregator
 	// metadata resolves code-based discover details. It is set once during
 	// startup because metadata.Service is constructed after the catalogue.
 	metadata MetadataResolver
@@ -45,6 +44,14 @@ type Service struct {
 	lists   *responseCache[[]domain.Movie]
 	details *responseCache[domain.MovieDetail]
 	magnets *responseCache[[]domain.Magnet]
+	tags    *responseCache[[]domain.TagCategory]
+
+	// The concrete client backs the optional account settings; nil for test stubs.
+	// sessionMu serializes persisted-token writes against logins and 401 clears.
+	sessionMu    sync.Mutex
+	accountMu    sync.RWMutex
+	javdbAccount *javdb.Client
+	javdbConfig  javdb.Config
 }
 
 // New creates the lazy JavDB client and restores/persists its device UUID.
@@ -72,13 +79,29 @@ func New(
 		}
 	}
 
+	account, _, err := database.LoadSetting[javdb.Config](ctx, db, javdbAccountSetting)
+	if err != nil {
+		return nil, err
+	}
+	device, _, err := database.LoadSetting[javdb.DeviceCredentials](ctx, db, javdbDeviceAuthSetting)
+	if err != nil {
+		return nil, err
+	}
 	client, err := javdb.New(javdb.Options{
 		DeviceUUID: deviceUUID,
+		Device:     device,
 		Proxy:      proxy,
 	})
 	if err != nil {
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			client.Close()
+		}
+	}()
+	client.SetCredentials(account.Username, account.Password)
 
 	// Wire the real JavDB client as an opportunistic magnet source. It only
 	// queries when a movie's JavDB id is known and skips silently otherwise.
@@ -86,14 +109,17 @@ func New(
 	magnetSources = append(magnetSources, extraMagnets...)
 	magnetSources = append(magnetSources, javdb.NewMagnetSource(client))
 	service := newService(db, client, supplement, local, sukebei, magnetSources...)
-	service.accountClient = client
-	if err := service.restoreJavDBSession(ctx); err != nil {
-		service.Close()
+	service.javdbAccount = client
+	service.javdbConfig = account
+	client.SetDevicePersister(service.saveJavDBDevice)
+	client.SetSessionInvalidator(service.invalidateJavDBSession)
+	if err := service.restoreJavDBSession(ctx, account, client); err != nil {
 		return nil, err
 	}
 	if err := service.restoreMagnetSettings(ctx); err != nil {
 		return nil, err
 	}
+	ok = true
 	return service, nil
 }
 
@@ -110,6 +136,25 @@ func NewWithClients(
 	extraMagnets ...magnet.Source,
 ) (*Service, error) {
 	service := newService(db, primary, supplement, local, sukebei, extraMagnets...)
+	account, _, err := database.LoadSetting[javdb.Config](ctx, db, javdbAccountSetting)
+	if err != nil {
+		return nil, err
+	}
+	device, _, err := database.LoadSetting[javdb.DeviceCredentials](ctx, db, javdbDeviceAuthSetting)
+	if err != nil {
+		return nil, err
+	}
+	service.javdbConfig = account
+	if accountClient, ok := primary.(*javdb.Client); ok {
+		accountClient.SetCredentials(account.Username, account.Password)
+		accountClient.RestoreDevice(device)
+		accountClient.SetDevicePersister(service.saveJavDBDevice)
+		service.javdbAccount = accountClient
+		accountClient.SetSessionInvalidator(service.invalidateJavDBSession)
+		if err := service.restoreJavDBSession(ctx, account, accountClient); err != nil {
+			return nil, err
+		}
+	}
 	if err := service.restoreMagnetSettings(ctx); err != nil {
 		return nil, err
 	}
@@ -124,6 +169,7 @@ const (
 	listCacheSize, listCacheTTL       = 128, time.Minute
 	detailCacheSize, detailCacheTTL   = 256, 5 * time.Minute
 	magnetsCacheSize, magnetsCacheTTL = 512, 6 * time.Hour
+	tagCacheSize, tagCacheTTL         = 8, 24 * time.Hour
 	magnetsEmptyTTL                   = 5 * time.Minute
 )
 
@@ -144,7 +190,6 @@ func newService(database *ent.Client, primary JavDBClient, supplement JavBusSour
 	}
 	toggled, toggles, magnetSettings := applyMagnetToggles(sources)
 	return &Service{
-		tags:           newResponseCache[[]domain.TagCategory](5, tagsCacheTTL),
 		database:       database,
 		javdb:          primary,
 		javbus:         supplement,
@@ -156,6 +201,7 @@ func newService(database *ent.Client, primary JavDBClient, supplement JavBusSour
 		lists:          newResponseCache[[]domain.Movie](listCacheSize, listCacheTTL),
 		details:        newResponseCache[domain.MovieDetail](detailCacheSize, detailCacheTTL),
 		magnets:        newResponseCache[[]domain.Magnet](magnetsCacheSize, magnetsCacheTTL),
+		tags:           newResponseCache[[]domain.TagCategory](tagCacheSize, tagCacheTTL),
 		local:          local,
 	}
 }
@@ -192,15 +238,42 @@ func (service *Service) Browse(
 	return projectMovies(ctx, movies), nil
 }
 
+// SearchPage returns one account-gated JavDB search page. Like BrowsePage, the
+// upstream response has no total or next-page flag, so a full page reports
+// has_more.
+func (service *Service) SearchPage(ctx context.Context, keyword string, options domain.SearchOptions) (MoviePage, error) {
+	key := fmt.Sprintf("search:%s:%#v", keyword, options)
+	movies, err := service.lists.get(ctx, key, func(ctx context.Context) ([]domain.Movie, time.Duration, error) {
+		movies, err := service.javdb.Search(ctx, keyword, options)
+		return movies, 0, err
+	})
+	if err != nil {
+		return MoviePage{}, fmt.Errorf("search JavDB: %w", err)
+	}
+	projected := projectMovies(ctx, movies)
+	return MoviePage{Movies: projected, HasMore: options.Limit > 0 && len(projected) == options.Limit}, nil
+}
+
+// BrowsePage returns one browse page. The JavDB response consumed here carries
+// no total or next-page flag, so a full page is reported as having more instead
+// of probing the next page: that extra upstream request and rate-limiter wait
+// would delay every full page. Following has_more may therefore land on one
+// empty page when the total is an exact multiple of the page size.
+func (service *Service) BrowsePage(ctx context.Context, options domain.BrowseOptions) (MoviePage, error) {
+	movies, err := service.Browse(ctx, options)
+	if err != nil {
+		return MoviePage{}, err
+	}
+	return MoviePage{Movies: movies, HasMore: options.Limit > 0 && len(movies) == options.Limit}, nil
+}
+
 func (service *Service) CatalogueDetail(ctx context.Context, movieID string) (domain.MovieDetail, error) {
 	return service.details.get(ctx, movieID, func(ctx context.Context) (domain.MovieDetail, time.Duration, error) {
 		detail, err := service.javdb.MovieDetail(ctx, movieID)
 		if err != nil {
 			return domain.MovieDetail{}, 0, err
 		}
-		if err := service.completeMovieTags(ctx, &detail); err != nil {
-			return domain.MovieDetail{}, 0, err
-		}
+		detail.Tags = namedMovieTags(detail.Tags)
 		return detail, 0, nil
 	})
 }
@@ -321,23 +394,4 @@ func projectMovies(
 		}
 	}
 	return result
-}
-
-func (service *Service) Tags(ctx context.Context, zone domain.Zone) ([]domain.TagCategory, error) {
-	categories, err := service.tags.get(ctx, string(zone), func(ctx context.Context) ([]domain.TagCategory, time.Duration, error) {
-		categories, err := service.javdb.Tags(ctx, zone)
-		return categories, 0, err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("get JavDB tags: %w", err)
-	}
-	return categories, nil
-}
-
-// ResolveAuthenticatedMovieID is a fallback for imports without a saved JavDB ID.
-func (s *Service) ResolveAuthenticatedMovieID(ctx context.Context, code string) (string, error) {
-	if c, ok := s.javdb.(*javdb.Client); ok && c.HasAccountSession() {
-		return c.ResolveMovieID(ctx, code)
-	}
-	return "", nil
 }

@@ -1,9 +1,19 @@
-import type { Zone } from '@/api/discover'
-import { parseSearchPage } from '@/lib/search-schema'
-import { DISCOVER_ZONES } from './constants'
+import {
+  isMainCategory,
+  isZone,
+  type BrowseMoviesParams,
+  type MainCategory,
+  type Zone
+} from '@/api/discover'
+import { parseSearchPage, parseSearchText } from '@/lib/search-schema'
 
 export type DiscoverView = 'released' | 'upcoming' | 'category'
-export type CategoryFilters = { zone: Zone; categoryID: string; tagID: string; main: string }
+export type CategoryFilters = {
+  zone: Zone
+  categoryID: string
+  tagID: string
+  main: MainCategory | ''
+}
 export type DiscoverSearch = Partial<CategoryFilters> & {
   view?: DiscoverView
   releasedPage?: number
@@ -11,39 +21,23 @@ export type DiscoverSearch = Partial<CategoryFilters> & {
   categoryPage?: number
 }
 
-export function validateMainSearch(search: Record<string, unknown>): { main?: string } {
+export function validateMainSearch(search: Record<string, unknown>): { main?: MainCategory } {
   const main = search.main
-  if (main === undefined || main === '') return {}
-  if (typeof main !== 'string' || !['p', 'm', 'c', 's', 'i', 'v'].includes(main)) {
-    throw new Error('通用筛选无效')
-  }
-  return { main }
+  return isMainCategory(main) ? { main } : {}
 }
 
 export function validateDiscoverSearch(search: Record<string, unknown>): DiscoverSearch {
   const { view, zone, categoryID, tagID } = search
-  if (view !== undefined && view !== 'released' && view !== 'upcoming' && view !== 'category') {
-    throw new Error('浏览类型无效')
-  }
-  if (zone !== undefined && !DISCOVER_ZONES.some(item => item.value === zone)) {
-    throw new Error('影片分区无效')
-  }
   // The router parses bare numeric query values (for example a year) as numbers.
   const tag = typeof tagID === 'number' && Number.isSafeInteger(tagID) ? String(tagID) : tagID
-  if (
-    (categoryID !== undefined && typeof categoryID !== 'string') ||
-    (tag !== undefined && typeof tag !== 'string')
-  ) {
-    throw new Error('分类筛选无效')
-  }
   return {
     view: view === 'upcoming' || view === 'category' ? view : undefined,
     releasedPage: parseSearchPage(search.releasedPage),
     upcomingPage: parseSearchPage(search.upcomingPage),
     categoryPage: parseSearchPage(search.categoryPage),
-    zone: zone && zone !== 'censored' ? (zone as Zone) : undefined,
-    categoryID: categoryID || undefined,
-    tagID: tag || undefined,
+    zone: isZone(zone) && zone !== 'censored' ? zone : undefined,
+    categoryID: parseSearchText(categoryID),
+    tagID: parseSearchText(tag),
     ...validateMainSearch(search)
   }
 }
@@ -62,4 +56,26 @@ export function updateCategorySearch(
   filters: Partial<CategoryFilters>
 ): DiscoverSearch {
   return validateDiscoverSearch({ ...search, ...filters, categoryPage: undefined })
+}
+
+export function categoryBrowseParams({
+  zone,
+  categoryID,
+  tagID,
+  main
+}: CategoryFilters): BrowseMoviesParams {
+  return {
+    zone,
+    ...(main ? { main: [main] } : {}),
+    ...(tagID ? (categoryID === 'year' ? { year: tagID } : { tagIds: [tagID] }) : {})
+  }
+}
+
+export function viewBrowseParams(
+  view: DiscoverView,
+  page: number
+): BrowseMoviesParams & { page: number } {
+  return view === 'released'
+    ? { page, order: 'desc', main: ['m'], sort: 'update' }
+    : { page, order: 'desc', sort: 'release' }
 }

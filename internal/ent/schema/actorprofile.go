@@ -5,6 +5,7 @@ import (
 	"entgo.io/ent/dialect/entsql"
 	"entgo.io/ent/schema/edge"
 	"entgo.io/ent/schema/field"
+	"entgo.io/ent/schema/index"
 )
 
 // ActorProfile is the project-canonical actor identity, decoupled from any single
@@ -56,6 +57,17 @@ func (ActorProfile) Fields() []ent.Field {
 			Optional().
 			Nillable().
 			Comment("Defers the profile while a provider is cooling down, so the other providers are not asked again."),
+		field.Time("filmography_synced_at").
+			Optional().
+			Nillable().
+			Comment("Set once the actor's external filmography was synchronized into ActorFilm rows."),
+	}
+}
+
+func (ActorProfile) Indexes() []ent.Index {
+	return []ent.Index{
+		// Catalog pages order by name; id keeps the order stable for equal names.
+		index.Fields("name", "id"),
 	}
 }
 
@@ -64,6 +76,7 @@ func (ActorProfile) Edges() []ent.Edge {
 		edge.From("sources", Actor.Type).
 			Ref("profile"),
 		edge.To("aliases", ActorAlias.Type).Annotations(entsql.OnDelete(entsql.Cascade)),
-		edge.To("images", ActorImage.Type),
+		edge.To("images", ActorImage.Type).Annotations(entsql.OnDelete(entsql.Cascade)),
+		edge.To("films", ActorFilm.Type).Annotations(entsql.OnDelete(entsql.Cascade)),
 	}
 }

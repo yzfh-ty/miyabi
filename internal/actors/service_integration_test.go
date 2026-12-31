@@ -1,6 +1,7 @@
 package actors
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/actoralias"
 	"github.com/ppxb/miyabi/internal/ent/actorimage"
 	"github.com/ppxb/miyabi/internal/ent/actorprofile"
+	"github.com/ppxb/miyabi/internal/ent/predicate"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 	"github.com/ppxb/miyabi/internal/gfriends"
 )
@@ -71,13 +74,13 @@ func TestFetchAvatarIgnoresScrapedAndGalleryImages(t *testing.T) {
 	link(t, db, scraped)
 	pid := pidOf(t, db, scraped.ID)
 	db.ActorImage.Create().SetActorID(pid).SetURL("https://img.example/gallery.jpg").
-		SetProvider("av-league").SetRole("gallery").SetPosition(0).SaveX(ctx)
+		SetProvider("avactress").SetRole("gallery").SetPosition(0).SaveX(ctx)
 
-	svc := New(db, nil, "", nil, &fixedProvider{name: "av-league"})
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: false}, {ID: "gfriends", Enabled: false}}); err != nil {
+	svc := New(db, nil, "", nil, &fixedProvider{name: "avactress"})
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "avactress", Enabled: true}, {ID: "minnano-av", Enabled: false}, {ID: "gfriends", Enabled: false}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.FetchAvatar(ctx, pid); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.FetchAvatar(ctx, pid, 0); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("FetchAvatar err = %v, want ErrNotFound", err)
 	}
 }
@@ -123,6 +126,58 @@ func TestLinkProfilesGroupsSpellingsIntoCatalog(t *testing.T) {
 	}
 }
 
+func TestCatalogAndDetailFollowLibraryScope(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	visibleActor := db.Actor.Create().SetProvider("javdb").SetSourceID("s1").SetName("Visible").SaveX(ctx)
+	hiddenActor := db.Actor.Create().SetProvider("javdb").SetSourceID("s2").SetName("Hidden").SaveX(ctx)
+	sharedActor := db.Actor.Create().SetProvider("javdb").SetSourceID("s3").SetName("Shared").SaveX(ctx)
+	visibleMovie := db.Movie.Create().SetCode("VIS-001").AddActors(visibleActor, sharedActor).SaveX(ctx)
+	hiddenMovie := db.Movie.Create().SetCode("HID-001").AddActors(hiddenActor, sharedActor).SaveX(ctx)
+	db.File.Create().SetFileID("f1").SetName("VIS-001.mp4").SetSize(1).
+		SetAccountID("valid").SetRootID("visible-root").SetMovieID(visibleMovie.ID).ExecX(ctx)
+	db.File.Create().SetFileID("f2").SetName("HID-001.mp4").SetSize(1).
+		SetAccountID("invalid").SetRootID("hidden-root").SetMovieID(hiddenMovie.ID).ExecX(ctx)
+	link(t, db, visibleActor, hiddenActor, sharedActor)
+
+	svc := New(db, nil, "", nil)
+	svc.SetFileScope(func(context.Context) (predicate.File, error) {
+		return database.LibraryFiles(domain.LibrarySource{
+			AccountID: "valid",
+			Directory: domain.LibraryDirectory{ID: "visible-root"},
+		}), nil
+	})
+
+	page, err := svc.Catalog(ctx, CatalogFilter{Page: 1, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 2 || len(page.Actors) != 2 {
+		t.Fatalf("catalog = %+v", page)
+	}
+	byName := make(map[string]Summary, len(page.Actors))
+	for _, item := range page.Actors {
+		byName[item.Name] = item
+	}
+	if _, ok := byName["Hidden"]; ok {
+		t.Fatalf("hidden actor listed: %+v", page.Actors)
+	}
+	if byName["Visible"].MovieCount != 1 || byName["Shared"].MovieCount != 1 {
+		t.Fatalf("counts = %+v", page.Actors)
+	}
+
+	if _, err := svc.Detail(ctx, pidOf(t, db, hiddenActor.ID)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hidden detail err = %v, want ErrNotFound", err)
+	}
+	detail, err := svc.Detail(ctx, pidOf(t, db, sharedActor.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.MovieCount != 1 {
+		t.Fatalf("shared detail count = %d, want 1", detail.MovieCount)
+	}
+}
+
 func TestCatalogPagesInSQL(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
@@ -135,12 +190,95 @@ func TestCatalogPagesInSQL(t *testing.T) {
 
 	svc := New(db, nil, "", nil)
 	first, err := svc.Catalog(ctx, CatalogFilter{Page: 1, Limit: 2})
-	if err != nil || first.Total != 3 || !first.HasMore || len(first.Actors) != 2 || first.Actors[0].Name != "a" || first.Actors[1].Name != "b" {
+	if err != nil || first.Total != 3 || first.Limit != 2 || len(first.Actors) != 2 || first.Actors[0].Name != "a" || first.Actors[1].Name != "b" {
 		t.Fatalf("page 1 = %+v, %v", first, err)
 	}
 	second, err := svc.Catalog(ctx, CatalogFilter{Page: 2, Limit: 2})
-	if err != nil || second.HasMore || len(second.Actors) != 1 || second.Actors[0].Name != "c" {
+	if err != nil || second.Limit != 2 || len(second.Actors) != 1 || second.Actors[0].Name != "c" {
 		t.Fatalf("page 2 = %+v, %v", second, err)
+	}
+}
+
+func TestCatalogSortsByLibraryMovieCount(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	m1 := db.Movie.Create().SetCode("SORT-001").SaveX(ctx)
+	m2 := db.Movie.Create().SetCode("SORT-002").SaveX(ctx)
+	m3 := db.Movie.Create().SetCode("SORT-003").SaveX(ctx)
+	alpha := db.Actor.Create().SetProvider("p").SetSourceID("alpha").SetName("Alpha").AddMovieIDs(m1.ID).SaveX(ctx)
+	bravo := db.Actor.Create().SetProvider("p").SetSourceID("bravo").SetName("Bravo").AddMovieIDs(m1.ID, m2.ID).SaveX(ctx)
+	charlie := db.Actor.Create().SetProvider("p").SetSourceID("charlie").SetName("Charlie").AddMovieIDs(m1.ID, m2.ID).SaveX(ctx)
+	deltaA := db.Actor.Create().SetProvider("p").SetSourceID("delta-a").SetName("Delta").AddMovieIDs(m1.ID).SaveX(ctx)
+	deltaB := db.Actor.Create().SetProvider("q").SetSourceID("delta-b").SetName("Delta").AddMovieIDs(m1.ID).SaveX(ctx)
+	link(t, db, alpha, bravo, charlie, deltaA, deltaB)
+	male := db.Actor.Create().SetProvider("p").SetSourceID("male").SetName("Male Actor").SetGender(actor.GenderMale).AddMovieIDs(m1.ID, m2.ID, m3.ID).SaveX(ctx)
+	link(t, db, male)
+	// A male actor on Alpha's profile must not contribute to Alpha's count.
+	db.Actor.UpdateOneID(male.ID).SetProfileID(pidOf(t, db, alpha.ID)).ExecX(ctx)
+
+	svc := New(db, nil, "", nil)
+	first, err := svc.Catalog(ctx, CatalogFilter{Sort: CatalogSortMovieCount, Page: 1, Limit: 2})
+	if err != nil || first.Total != 4 || len(first.Actors) != 2 ||
+		first.Actors[0].Name != "Bravo" || first.Actors[1].Name != "Charlie" {
+		t.Fatalf("page 1 = %+v, %v", first, err)
+	}
+	if first.Actors[0].MovieCount != 2 || first.Actors[1].MovieCount != 2 {
+		t.Fatalf("page 1 counts = %+v", first.Actors)
+	}
+	second, err := svc.Catalog(ctx, CatalogFilter{Sort: CatalogSortMovieCount, Page: 2, Limit: 2})
+	if err != nil || len(second.Actors) != 2 ||
+		second.Actors[0].Name != "Alpha" || second.Actors[1].Name != "Delta" ||
+		second.Actors[0].MovieCount != 1 || second.Actors[1].MovieCount != 1 {
+		t.Fatalf("page 2 = %+v, %v", second, err)
+	}
+
+	// Sorting combines with the name query and follow filter.
+	for _, actorID := range []int{alpha.ID, bravo.ID, charlie.ID} {
+		db.Subscription.Create().SetKind(subscription.KindActor).
+			SetTargetID(strconv.Itoa(pidOf(t, db, actorID))).ExecX(ctx)
+	}
+	following := true
+	filtered, err := svc.Catalog(ctx, CatalogFilter{
+		Query: "a", Following: &following, Sort: CatalogSortMovieCount, Page: 1, Limit: 10,
+	})
+	if err != nil || filtered.Total != 3 || len(filtered.Actors) != 3 ||
+		filtered.Actors[0].Name != "Bravo" || filtered.Actors[1].Name != "Charlie" ||
+		filtered.Actors[2].Name != "Alpha" {
+		t.Fatalf("filtered sorted catalog = %+v, %v", filtered, err)
+	}
+}
+
+func TestCatalogSortsByScopedMovieCount(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	vis1 := db.Movie.Create().SetCode("SCOPE-SORT-1").SaveX(ctx)
+	vis2 := db.Movie.Create().SetCode("SCOPE-SORT-2").SaveX(ctx)
+	hid1 := db.Movie.Create().SetCode("SCOPE-SORT-3").SaveX(ctx)
+	hid2 := db.Movie.Create().SetCode("SCOPE-SORT-4").SaveX(ctx)
+	fast := db.Actor.Create().SetProvider("p").SetSourceID("fast").SetName("Fast").AddMovieIDs(vis1.ID, vis2.ID).SaveX(ctx)
+	slow := db.Actor.Create().SetProvider("p").SetSourceID("slow").SetName("Slow").AddMovieIDs(vis1.ID, hid1.ID, hid2.ID).SaveX(ctx)
+	link(t, db, fast, slow)
+	for i, m := range []*ent.Movie{vis1, vis2} {
+		db.File.Create().SetFileID("visible-" + strconv.Itoa(i)).SetName(m.Code + ".mp4").SetSize(1).
+			SetAccountID("valid").SetRootID("visible-root").SetMovieID(m.ID).ExecX(ctx)
+	}
+	for i, m := range []*ent.Movie{hid1, hid2} {
+		db.File.Create().SetFileID("hidden-" + strconv.Itoa(i)).SetName(m.Code + ".mp4").SetSize(1).
+			SetAccountID("invalid").SetRootID("hidden-root").SetMovieID(m.ID).ExecX(ctx)
+	}
+
+	svc := New(db, nil, "", nil)
+	svc.SetFileScope(func(context.Context) (predicate.File, error) {
+		return database.LibraryFiles(domain.LibrarySource{
+			AccountID: "valid",
+			Directory: domain.LibraryDirectory{ID: "visible-root"},
+		}), nil
+	})
+	page, err := svc.Catalog(ctx, CatalogFilter{Sort: CatalogSortMovieCount, Page: 1, Limit: 10})
+	if err != nil || page.Total != 2 || len(page.Actors) != 2 ||
+		page.Actors[0].Name != "Fast" || page.Actors[0].MovieCount != 2 ||
+		page.Actors[1].Name != "Slow" || page.Actors[1].MovieCount != 1 {
+		t.Fatalf("scoped sorted catalog = %+v, %v", page, err)
 	}
 }
 
@@ -182,7 +320,7 @@ func TestCatalogFollowingWithoutSubscriptions(t *testing.T) {
 
 	following := true
 	page, err := New(db, nil, "", nil).Catalog(ctx, CatalogFilter{Following: &following, Page: 1, Limit: 10})
-	if err != nil || page.Total != 0 || len(page.Actors) != 0 || page.HasMore {
+	if err != nil || page.Total != 0 || len(page.Actors) != 0 || page.Limit != 10 {
 		t.Fatalf("following catalog = %+v, %v", page, err)
 	}
 }
@@ -320,11 +458,8 @@ func (p *countingProvider) Name() string {
 	if p.name != "" {
 		return p.name
 	}
-	return "av-league"
+	return "avactress"
 }
-
-// allProviders lets a test call enrichProfile directly with every provider.
-func allProviders(string) bool { return true }
 
 func (p *countingProvider) Lookup(context.Context, string) (*Profile, error) {
 	p.calls++
@@ -359,6 +494,76 @@ func TestDetailReturnsEmptyAliasesForDuplicateName(t *testing.T) {
 	}
 }
 
+func TestDetailHidesRetiredSourcesAndGallery(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	a := db.Actor.Create().SetProvider("javdb").SetSourceID("x1").SetName("瀬戸環奈").SaveX(ctx)
+	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+	db.Actor.Create().SetProvider("avwikidb").SetSourceID("1044864").SetName("瀬戸環奈").
+		SetProfileID(pid).SaveX(ctx)
+	db.ActorProfile.UpdateOneID(pid).
+		SetSourceURL("https://www.av-league.com/actress/1.html").
+		SetSourceUrls(map[string]string{
+			"av-league":  "https://www.av-league.com/actress/1.html",
+			"avwikidb":   "https://avwikidb.com/actor/1044864/",
+			"minnano-av": "https://www.minnano-av.com/actress2.html",
+		}).ExecX(ctx)
+	db.ActorImage.Create().SetActorID(pid).
+		SetURL("https://www.av-league.com/image/cap.jpg").
+		SetProvider("av-league").SetRole("gallery").SetPosition(0).SaveX(ctx)
+	db.ActorImage.Create().SetActorID(pid).
+		SetURL("https://img.example/avwikidb.jpg").
+		SetProvider("avwikidb").SetRole("gallery").SetPosition(1).SaveX(ctx)
+
+	svc := New(db, nil, "", nil, &fixedProvider{name: "minnano-av"})
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
+		{ID: "avactress", Enabled: false},
+		{ID: "minnano-av", Enabled: true},
+		{ID: "gfriends", Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := svc.Detail(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.SourceURL != "" {
+		t.Fatalf("source url = %q, want retired URL hidden", detail.SourceURL)
+	}
+	want := []SourceLink{{Provider: "minnano-av", URL: "https://www.minnano-av.com/actress2.html"}}
+	if !slices.Equal(detail.SourceLinks, want) {
+		t.Fatalf("source links = %v, want %v", detail.SourceLinks, want)
+	}
+	for _, source := range detail.Sources {
+		if retiredActorSourceProviders[source.Provider] {
+			t.Fatalf("retired source badge exposed: %+v", source)
+		}
+	}
+	if detail.ImageCount != 0 {
+		t.Fatalf("image count = %d, want retired galleries hidden", detail.ImageCount)
+	}
+	if _, err := svc.FetchImage(ctx, pid, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retired gallery image err = %v, want ErrNotFound", err)
+	}
+
+	db.ActorProfile.UpdateOneID(pid).
+		SetSourceURL("https://www.av-league.com/actress/1.html").
+		SetSourceUrls(map[string]string{
+			"av-league": "https://www.av-league.com/actress/1.html",
+			"avwikidb":  "https://avwikidb.com/actor/1044864/",
+		}).
+		ExecX(ctx)
+	detail, err = svc.Detail(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.SourceURL != "" || len(detail.SourceLinks) != 0 {
+		t.Fatalf("retired-only profile exposes source = %q / %v", detail.SourceURL, detail.SourceLinks)
+	}
+}
+
 // The detail page reads stored data only; it never waits on a provider.
 func TestDetailDoesNotCallProviders(t *testing.T) {
 	ctx := t.Context()
@@ -370,15 +575,15 @@ func TestDetailDoesNotCallProviders(t *testing.T) {
 
 	provider := &countingProvider{}
 	svc := New(db, nil, "", nil, provider)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: false}, {ID: "gfriends", Enabled: false}}); err != nil {
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "avactress", Enabled: true}, {ID: "minnano-av", Enabled: false}, {ID: "gfriends", Enabled: false}}); err != nil {
 		t.Fatal(err)
 	}
 	detail, err := svc.Detail(ctx, pid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !detail.Enriching || provider.calls != 0 {
-		t.Fatalf("detail enriching=%v provider calls=%d", detail.Enriching, provider.calls)
+	if !detail.Enriching || detail.Enriched || provider.calls != 0 {
+		t.Fatalf("detail enriching=%v enriched=%v provider calls=%d", detail.Enriching, detail.Enriched, provider.calls)
 	}
 }
 
@@ -395,7 +600,7 @@ func TestEnrichPendingRecordsAttempts(t *testing.T) {
 	provider := &countingProvider{name: "minnano-av", err: errors.New("timeout")}
 	svc := New(db, nil, "", nil, provider)
 	// gfriends is switched off so the test never reaches its remote index.
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: false}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "avactress", Enabled: false}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.EnrichPending(ctx); err != nil {
@@ -419,162 +624,6 @@ func TestEnrichPendingRecordsAttempts(t *testing.T) {
 	}
 }
 
-// A cooling provider is skipped without failing the profile and without marking
-// it enriched, even when the other queue answered, so av-league is retried after
-// the cooldown.
-func TestEnrichKeepsProfilePendingWhileCooling(t *testing.T) {
-	ctx := t.Context()
-	db := openDB(t)
-	a := db.Actor.Create().SetProvider("javdb").SetSourceID("x1").SetName("瀬戸環奈").SaveX(ctx)
-	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
-	link(t, db, a)
-	pid := pidOf(t, db, a.ID)
-
-	cooling := &countingProvider{err: errProviderCoolingDown}
-	other := &countingProvider{name: "minnano-av", notFound: true}
-	svc := New(db, nil, "", nil, cooling, other)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	// The quick round never touches the paced provider.
-	if err := svc.EnrichPending(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if cooling.calls != 0 || other.calls != 1 {
-		t.Fatalf("round calls = av-league:%d minnano:%d, want 0 and 1", cooling.calls, other.calls)
-	}
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if db.ActorProfile.GetX(ctx, pid).EnrichedAt != nil {
-		t.Fatal("a cooling provider marked the profile enriched")
-	}
-	if cooling.calls != 1 || other.calls != 1 {
-		t.Fatalf("provider calls = av-league:%d minnano:%d, want 1 each", cooling.calls, other.calls)
-	}
-}
-
-// Tripping a provider's breaker ends the paced round instead of trying the whole batch.
-func TestEnrichSlowProvidersStopsRoundOnCooldown(t *testing.T) {
-	ctx := t.Context()
-	db := openDB(t)
-	for i, name := range []string{"瀬戸環奈", "相澤麗子"} {
-		a := db.Actor.Create().SetProvider("javdb").SetSourceID("x" + strconv.Itoa(i)).SetName(name).SaveX(ctx)
-		db.Movie.Create().SetCode("TEST-00" + strconv.Itoa(i)).AddActors(a).SaveX(ctx)
-		link(t, db, a)
-	}
-
-	provider := &countingProvider{err: errProviderCooldownStarted}
-	svc := New(db, nil, "", nil, provider)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: false}, {ID: "gfriends", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if provider.calls != 1 {
-		t.Fatalf("provider calls = %d, want 1", provider.calls)
-	}
-}
-
-// Only the trip round aborts; later rounds skip the cooling provider instead of
-// aborting again.
-func TestEnrichSlowProvidersDoesNotAbortWhileCooling(t *testing.T) {
-	ctx := t.Context()
-	db := openDB(t)
-	for i, name := range []string{"瀬戸環奈", "相澤麗子"} {
-		a := db.Actor.Create().SetProvider("javdb").SetSourceID("x" + strconv.Itoa(i)).SetName(name).SaveX(ctx)
-		db.Movie.Create().SetCode("TEST-00" + strconv.Itoa(i)).AddActors(a).SaveX(ctx)
-		link(t, db, a)
-	}
-
-	provider := &countingProvider{errs: []error{errProviderCooldownStarted, errProviderCoolingDown, errProviderCoolingDown}}
-	svc := New(db, nil, "", nil, provider)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: false}, {ID: "gfriends", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if provider.calls != 1 {
-		t.Fatalf("trip round calls = %d, want 1", provider.calls)
-	}
-	// The tripped profile waits for the cooldown; the other one still gets its turn.
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if provider.calls != 2 {
-		t.Fatalf("next round calls = %d, want 2", provider.calls)
-	}
-	// Both profiles are now deferred and are not asked again.
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if provider.calls != 2 {
-		t.Fatalf("deferred round calls = %d, want 2", provider.calls)
-	}
-	if n := db.ActorProfile.Query().Where(actorprofile.EnrichedAtNotNil()).CountX(ctx); n != 0 {
-		t.Fatalf("cooling round marked %d profiles enriched", n)
-	}
-	// Once the deferral expires the provider is asked again.
-	db.ActorProfile.Update().SetEnrichRetryAt(time.Now().Add(-time.Minute)).ExecX(ctx)
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if provider.calls != 4 {
-		t.Fatalf("cooldown retry calls = %d, want 4", provider.calls)
-	}
-}
-
-// A cooling provider must not make the other providers answer the same profile
-// again on every round.
-func TestEnrichDoesNotRepeatAnsweredProvidersWhileCooling(t *testing.T) {
-	ctx := t.Context()
-	db := openDB(t)
-	a := db.Actor.Create().SetProvider("javdb").SetSourceID("x1").SetName("瀬戸環奈").SaveX(ctx)
-	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
-	link(t, db, a)
-	pid := pidOf(t, db, a.ID)
-
-	cooling := &countingProvider{err: errProviderCoolingDown}
-	other := &countingProvider{name: "minnano-av", notFound: true}
-	svc := New(db, nil, "", nil, cooling, other)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.EnrichPending(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if cooling.calls != 1 || other.calls != 1 {
-		t.Fatalf("provider calls = av-league:%d minnano:%d, want 1 each", cooling.calls, other.calls)
-	}
-	p := db.ActorProfile.GetX(ctx, pid)
-	if p.EnrichedProviders != "minnano-av" || p.EnrichRetryAt == nil {
-		t.Fatalf("profile = providers:%q retry:%v, want the answered provider and a deferral", p.EnrichedProviders, p.EnrichRetryAt)
-	}
-	// While the deferral lasts, no provider is asked again.
-	if err := svc.EnrichPending(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if cooling.calls != 1 || other.calls != 1 {
-		t.Fatalf("deferred calls = av-league:%d minnano:%d, want 1 each", cooling.calls, other.calls)
-	}
-	// After the deferral only the paced provider is asked again.
-	db.ActorProfile.Update().SetEnrichRetryAt(time.Now().Add(-time.Minute)).ExecX(ctx)
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if cooling.calls != 2 || other.calls != 1 {
-		t.Fatalf("retry calls = av-league:%d minnano:%d, want 2 and 1", cooling.calls, other.calls)
-	}
-}
-
 // A profile whose remaining provider was switched off only needs the completion
 // mark, and must not stay "enriching" forever.
 func TestEnrichPendingCompletesProfilesWhenTheirProviderIsDisabled(t *testing.T) {
@@ -587,9 +636,8 @@ func TestEnrichPendingCompletesProfilesWhenTheirProviderIsDisabled(t *testing.T)
 	db.ActorProfile.UpdateOneID(pid).SetEnrichedProviders("minnano-av").ExecX(ctx)
 
 	other := &countingProvider{name: "minnano-av", notFound: true}
-	cooling := &countingProvider{name: "av-league", err: errProviderCoolingDown}
-	svc := New(db, nil, "", nil, cooling, other)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: false}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
+	svc := New(db, nil, "", nil, other)
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "avactress", Enabled: false}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.EnrichPending(ctx); err != nil {
@@ -598,59 +646,8 @@ func TestEnrichPendingCompletesProfilesWhenTheirProviderIsDisabled(t *testing.T)
 	if db.ActorProfile.GetX(ctx, pid).EnrichedAt == nil {
 		t.Fatal("a profile with no enabled provider left was not completed")
 	}
-	if cooling.calls != 0 || other.calls != 0 {
-		t.Fatalf("provider calls = av-league:%d minnano:%d, want 0 each", cooling.calls, other.calls)
-	}
-}
-
-// The paced queue's cooldown deferral must not delay the quick providers.
-func TestEnrichPendingIgnoresCooldownDeferral(t *testing.T) {
-	ctx := t.Context()
-	db := openDB(t)
-	a := db.Actor.Create().SetProvider("javdb").SetSourceID("x1").SetName("瀬戸環奈").SaveX(ctx)
-	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
-	link(t, db, a)
-	pid := pidOf(t, db, a.ID)
-	db.ActorProfile.UpdateOneID(pid).SetEnrichRetryAt(time.Now().Add(time.Minute)).ExecX(ctx)
-
-	cooling := &countingProvider{name: "av-league", err: errProviderCoolingDown}
-	other := &countingProvider{name: "minnano-av", notFound: true}
-	svc := New(db, nil, "", nil, cooling, other)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.EnrichPending(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if other.calls != 1 {
-		t.Fatalf("minnano calls = %d, want 1 despite the deferral", other.calls)
-	}
-	if cooling.calls != 0 {
-		t.Fatalf("round called the paced provider %d times", cooling.calls)
-	}
-}
-
-// Results collected before a breaker trip must be stored instead of silently
-// dropped while their providers are recorded as consulted.
-func TestEnrichProfileAppliesResultsBeforePausingOnCooldown(t *testing.T) {
-	ctx := t.Context()
-	db := openDB(t)
-	a := db.Actor.Create().SetProvider("javdb").SetSourceID("x1").SetName("瀬戸環奈").SaveX(ctx)
-	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
-	link(t, db, a)
-	pid := pidOf(t, db, a.ID)
-
-	minnano := &fixedProvider{name: "minnano-av", profile: &Profile{Birthday: "2000-01-01"}}
-	paced := &countingProvider{name: "av-league", err: errProviderCooldownStarted}
-	svc := New(db, nil, "", nil, minnano, paced)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.enrichProfile(ctx, pid, "瀬戸環奈", allProviders); !errors.Is(err, errProviderCooldownStarted) {
-		t.Fatalf("err = %v, want the breaker trip", err)
-	}
-	if got := db.ActorProfile.GetX(ctx, pid); got.Birthday == nil || *got.Birthday != "2000-01-01" {
-		t.Fatalf("birthday = %v, want the result found before the trip", got.Birthday)
+	if other.calls != 0 {
+		t.Fatalf("provider calls = %d, want 0", other.calls)
 	}
 }
 
@@ -664,7 +661,7 @@ func TestEnrichPendingMarksNotFound(t *testing.T) {
 
 	provider := &countingProvider{name: "minnano-av", notFound: true}
 	svc := New(db, nil, "", nil, provider)
-	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: false}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "avactress", Enabled: false}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.EnrichPending(ctx); err != nil {
@@ -696,10 +693,11 @@ func TestPendingProfileIDsFollowsFirstAndCapsBatch(t *testing.T) {
 		followed = profile.ID
 	}
 	enriched := db.ActorProfile.Query().Where(actorprofile.MatchKeyEQ("pending-0")).OnlyIDX(ctx)
-	db.ActorProfile.UpdateOneID(enriched).SetEnrichedAt(time.Now()).ExecX(ctx)
+	db.ActorProfile.UpdateOneID(enriched).SetEnrichedProviders("minnano-av").SetEnrichedAt(time.Now()).ExecX(ctx)
 	db.Subscription.Create().SetKind(subscription.KindActor).SetTargetID(strconv.Itoa(followed)).SaveX(ctx)
 
-	ids, err := New(db, nil, "", nil, &countingProvider{name: "minnano-av"}).pendingProfileIDs(ctx, []int{followed}, allProviders, true)
+	svc := New(db, nil, "", nil, &countingProvider{name: "minnano-av"})
+	ids, err := svc.pendingProfileIDs(ctx, []int{followed})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -727,11 +725,11 @@ func TestPendingProfileIDsRotatesQueue(t *testing.T) {
 	}
 
 	svc := New(db, nil, "", nil, &countingProvider{name: "minnano-av"})
-	first, err := svc.pendingProfileIDs(ctx, nil, allProviders, true)
+	first, err := svc.pendingProfileIDs(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := svc.pendingProfileIDs(ctx, nil, allProviders, true)
+	second, err := svc.pendingProfileIDs(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -750,6 +748,45 @@ func TestPendingProfileIDsRotatesQueue(t *testing.T) {
 	}
 }
 
+// Followed profiles start the batch but must not eat it: the rest of the window
+// still fills to a full batch, and the next round moves past the followed ones
+// until the cycle wraps.
+func TestPendingProfileIDsFollowedDoesNotRepeat(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	m := db.Movie.Create().SetCode("PENDING-FOLLOW").SaveX(ctx)
+	all := make([]int, 0, 50)
+	for i := range 50 {
+		profile := db.ActorProfile.Create().SetMatchKey("follow-" + strconv.Itoa(i)).
+			SetName("Follow " + strconv.Itoa(i)).SaveX(ctx)
+		db.Actor.Create().SetProvider("p").SetSourceID("f" + strconv.Itoa(i)).SetName(profile.Name).
+			SetProfileID(profile.ID).AddMovieIDs(m.ID).SaveX(ctx)
+		all = append(all, profile.ID)
+	}
+	followed := all[:3]
+
+	svc := New(db, nil, "", nil, &countingProvider{name: "minnano-av"})
+	first, err := svc.pendingProfileIDs(ctx, followed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != enrichBatchSize || !slices.Equal(first[:3], followed) {
+		t.Fatalf("first batch = %v, want the followed profiles first and %d entries", first, enrichBatchSize)
+	}
+	second, err := svc.pendingProfileIDs(ctx, followed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != enrichBatchSize {
+		t.Fatalf("second batch size = %d, want %d", len(second), enrichBatchSize)
+	}
+	for _, id := range followed {
+		if slices.Contains(second, id) {
+			t.Fatalf("second batch repeated followed profile %d: %v", id, second)
+		}
+	}
+}
+
 // A profile whose actors have no movies is not in the catalog and is not
 // enriched.
 func TestPendingProfileIDsRequiresMovieActors(t *testing.T) {
@@ -761,7 +798,8 @@ func TestPendingProfileIDsRequiresMovieActors(t *testing.T) {
 	withMovie := db.ActorProfile.Create().SetMatchKey("with-movie").SetName("With Movie").SaveX(ctx)
 	db.Actor.Create().SetProvider("p").SetSourceID("n2").SetName("With Movie").SetProfileID(withMovie.ID).AddMovieIDs(m.ID).SaveX(ctx)
 
-	ids, err := New(db, nil, "", nil, &countingProvider{name: "minnano-av"}).pendingProfileIDs(ctx, nil, allProviders, true)
+	svc := New(db, nil, "", nil, &countingProvider{name: "minnano-av"})
+	ids, err := svc.pendingProfileIDs(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -770,14 +808,41 @@ func TestPendingProfileIDsRequiresMovieActors(t *testing.T) {
 	}
 }
 
+// A slow lookup on one profile must not block another profile, even when the
+// old 64-shard scheme would have placed both in the same shard.
+func TestClaimEnrichmentOnlyBlocksTheSameProfile(t *testing.T) {
+	svc := New(nil, nil, "", nil)
+	release := svc.claimEnrichment(1)
+	if release == nil {
+		t.Fatal("first claim of profile 1 failed")
+	}
+	if svc.claimEnrichment(1) != nil {
+		t.Fatal("profile 1 was claimed twice")
+	}
+	// 1 and 65 shared a shard under the old pid%64 lock.
+	releaseOther := svc.claimEnrichment(65)
+	if releaseOther == nil {
+		t.Fatal("profile 65 was blocked by profile 1")
+	}
+	releaseOther()
+	release()
+	releaseAgain := svc.claimEnrichment(1)
+	if releaseAgain == nil {
+		t.Fatal("released profile 1 could not be claimed again")
+	}
+	releaseAgain()
+}
+
 // Merging folds the Latin profile into the CJK one and deletes it; the Latin
 // name scraped later for another movie joins the merged profile via its alias.
 func TestMergeMovieCrossLanguageAndLaterLatinActor(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
 	m1 := db.Movie.Create().SetCode("MERGE-001").SaveX(ctx)
-	ja := db.Actor.Create().SetProvider("fanza").SetSourceID("j1").SetName("瀬戸環奈").AddMovieIDs(m1.ID).SaveX(ctx)
-	en := db.Actor.Create().SetProvider("javdatabase").SetSourceID("e1").SetName("Kanna Seto").AddMovieIDs(m1.ID).SaveX(ctx)
+	ja := db.Actor.Create().SetProvider("fanza").SetSourceID("j1").SetName("瀬戸環奈").
+		SetGender(actor.GenderFemale).AddMovieIDs(m1.ID).SaveX(ctx)
+	en := db.Actor.Create().SetProvider("javdatabase").SetSourceID("e1").SetName("Kanna Seto").
+		SetGender(actor.GenderFemale).AddMovieIDs(m1.ID).SaveX(ctx)
 	link(t, db, ja, en)
 	enProfile := pidOf(t, db, en.ID)
 
@@ -792,8 +857,8 @@ func TestMergeMovieCrossLanguageAndLaterLatinActor(t *testing.T) {
 	if db.ActorProfile.Query().Where(actorprofile.ID(enProfile)).ExistX(ctx) {
 		t.Fatal("merged profile was not deleted")
 	}
-	if _, err := svc.Detail(ctx, enProfile); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("merged profile page: %v", err)
+	if detail, err := svc.Detail(ctx, enProfile); err != nil || detail.Key != strconv.Itoa(canonical) {
+		t.Fatalf("merged profile page: key=%q, want %d, err=%v", detail.Key, canonical, err)
 	}
 	if n, err := svc.MergeMovieCrossLanguage(ctx, m1.ID, nil); err != nil || n != 0 {
 		t.Fatalf("repeat merge=%d, err=%v", n, err)
@@ -811,8 +876,8 @@ func TestMergeMovieCrossLanguageAndLaterLatinActor(t *testing.T) {
 	}
 }
 
-// Without a confirmed cast, a Latin-named male performer must still never be
-// treated as the other-language profile of an actress.
+// A known male performer is never linked to a profile, so a Latin-named male
+// performer can never be treated as the other-language profile of an actress.
 func TestMergeMovieCrossLanguageSkipsMaleWithoutConfirmedCast(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
@@ -822,7 +887,12 @@ func TestMergeMovieCrossLanguageSkipsMaleWithoutConfirmedCast(t *testing.T) {
 	male := db.Actor.Create().SetProvider("javdb").SetSourceID("e10").SetName("John Doe").
 		SetGender(actor.GenderMale).AddMovieIDs(m.ID).SaveX(ctx)
 	link(t, db, actress, male)
-	maleProfile := pidOf(t, db, male.ID)
+	if pidOf(t, db, male.ID) != 0 {
+		t.Fatal("male performer was linked to a profile")
+	}
+	// Simulate a profile created before male rows were excluded.
+	maleProfile := db.ActorProfile.Create().SetMatchKey("johndoe").SetName("John Doe").SaveX(ctx).ID
+	male.Update().SetProfileID(maleProfile).ExecX(ctx)
 
 	svc := New(db, nil, "", nil)
 	if n, err := svc.MergeMovieCrossLanguage(ctx, m.ID, nil); err != nil || n != 0 {
@@ -831,6 +901,77 @@ func TestMergeMovieCrossLanguageSkipsMaleWithoutConfirmedCast(t *testing.T) {
 	if pidOf(t, db, male.ID) == pidOf(t, db, actress.ID) ||
 		!db.ActorProfile.Query().Where(actorprofile.ID(maleProfile)).ExistX(ctx) {
 		t.Fatal("male performer was merged into the actress profile")
+	}
+}
+
+func TestMergeMovieCrossLanguageRequiresExplicitFemaleWithoutConfirmedCast(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ja, en    actor.Gender
+		wantMerge int
+	}{
+		{"unknown genders", actor.GenderUnknown, actor.GenderUnknown, 0},
+		{"unknown Japanese side", actor.GenderUnknown, actor.GenderFemale, 0},
+		{"unknown Latin side", actor.GenderFemale, actor.GenderUnknown, 0},
+		{"known male Latin side", actor.GenderFemale, actor.GenderMale, 0},
+		{"both explicit female", actor.GenderFemale, actor.GenderFemale, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openDB(t)
+			m := db.Movie.Create().SetCode("MERGE-020").SaveX(ctx)
+			ja := db.Actor.Create().SetProvider("fanza").SetSourceID("j20").SetName("瀬戸環奈").
+				SetGender(tc.ja).AddMovieIDs(m.ID).SaveX(ctx)
+			en := db.Actor.Create().SetProvider("javdatabase").SetSourceID("e20").SetName("Kanna Seto").
+				SetGender(tc.en).AddMovieIDs(m.ID).SaveX(ctx)
+			link(t, db, ja, en)
+			if tc.en == actor.GenderMale && pidOf(t, db, en.ID) == 0 {
+				// Male rows are not linked now; keep a legacy profile so the
+				// merge guard is exercised.
+				p := db.ActorProfile.Create().SetMatchKey("kannaseto").SetName("Kanna Seto").SaveX(ctx)
+				en.Update().SetProfileID(p.ID).ExecX(ctx)
+			}
+			if pidOf(t, db, ja.ID) == pidOf(t, db, en.ID) {
+				t.Fatal("fixture did not create separate profiles")
+			}
+			svc := New(db, nil, "", nil)
+			merged, err := svc.MergeMovieCrossLanguage(ctx, m.ID, nil)
+			if err != nil || merged != tc.wantMerge {
+				t.Fatalf("merged=%d err=%v, want %d", merged, err, tc.wantMerge)
+			}
+			if same := pidOf(t, db, ja.ID) == pidOf(t, db, en.ID); same != (tc.wantMerge == 1) {
+				t.Fatalf("profiles merged=%v, want %d", same, tc.wantMerge)
+			}
+		})
+	}
+}
+
+func TestMergeMovieCrossLanguageSkipsProfileWithKnownMaleRow(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	m := db.Movie.Create().SetCode("MERGE-021").SaveX(ctx)
+	ja := db.Actor.Create().SetProvider("fanza").SetSourceID("j21").SetName("瀬戸環奈").
+		SetGender(actor.GenderFemale).AddMovieIDs(m.ID).SaveX(ctx)
+	male := db.Actor.Create().SetProvider("javdb").SetSourceID("e21").SetName("Kanna Seto").
+		SetGender(actor.GenderMale).AddMovieIDs(m.ID).SaveX(ctx)
+	unknown := db.Actor.Create().SetProvider("javdatabase").SetSourceID("e22").SetName("Kanna Seto").
+		SetGender(actor.GenderUnknown).AddMovieIDs(m.ID).SaveX(ctx)
+	link(t, db, ja, male, unknown)
+	unknownProfile := pidOf(t, db, unknown.ID)
+	if unknownProfile == 0 || pidOf(t, db, ja.ID) == unknownProfile {
+		t.Fatalf("fixture profiles: ja=%d unknown=%d", pidOf(t, db, ja.ID), unknownProfile)
+	}
+	// Simulate a profile created before male rows were excluded.
+	male.Update().SetProfileID(unknownProfile).ExecX(ctx)
+	if pidOf(t, db, male.ID) != pidOf(t, db, unknown.ID) || pidOf(t, db, ja.ID) == pidOf(t, db, male.ID) {
+		t.Fatalf("fixture profiles: ja=%d male=%d unknown=%d", pidOf(t, db, ja.ID), pidOf(t, db, male.ID), pidOf(t, db, unknown.ID))
+	}
+	svc := New(db, nil, "", nil)
+	if merged, err := svc.MergeMovieCrossLanguage(ctx, m.ID, []string{"瀬戸環奈"}); err != nil || merged != 0 {
+		t.Fatalf("merged=%d err=%v, want 0 for a profile with a known-male row", merged, err)
+	}
+	if pidOf(t, db, ja.ID) == pidOf(t, db, male.ID) {
+		t.Fatal("known-male profile was merged into the actress profile")
 	}
 }
 
@@ -901,10 +1042,19 @@ func TestMergeMovieCrossLanguageSkipsKnownMaleLatinActor(t *testing.T) {
 	ja := db.Actor.Create().SetProvider("fanza").SetSourceID("j1").SetName("松永さな").AddMovieIDs(m.ID).SaveX(ctx)
 	male := db.Actor.Create().SetProvider("fanza").SetSourceID("m1").SetName("John Doe").SetGender(actor.GenderMale).AddMovieIDs(m.ID).SaveX(ctx)
 	link(t, db, ja, male)
+	if pidOf(t, db, male.ID) == 0 {
+		// Male rows are not linked now; keep a legacy profile so the merge
+		// guard is exercised.
+		p := db.ActorProfile.Create().SetMatchKey("johndoe").SetName("John Doe").SaveX(ctx)
+		male.Update().SetProfileID(p.ID).ExecX(ctx)
+	}
 
 	svc := New(db, nil, "", nil)
 	if n, err := svc.MergeMovieCrossLanguage(ctx, m.ID, []string{"松永さな"}); err != nil || n != 0 {
 		t.Fatalf("merged=%d, err=%v; want 0 for a known-male Latin co-star", n, err)
+	}
+	if pidOf(t, db, male.ID) == pidOf(t, db, ja.ID) {
+		t.Fatal("known-male Latin co-star was merged into the actress profile")
 	}
 }
 
@@ -1006,6 +1156,109 @@ func (p *fixedProvider) Lookup(context.Context, string) (*Profile, error) {
 	return p.profile, nil
 }
 
+type aliasLookupProvider struct {
+	name     string
+	profiles map[string]*Profile
+	calls    []string
+}
+
+func (p *aliasLookupProvider) Name() string { return p.name }
+
+func (p *aliasLookupProvider) Lookup(_ context.Context, name string) (*Profile, error) {
+	p.calls = append(p.calls, name)
+	if profile, ok := p.profiles[name]; ok {
+		return profile, nil
+	}
+	return nil, ErrProviderNotFound
+}
+
+func TestEnrichPendingConsultsNewProviderOnEnrichedProfile(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	a := db.Actor.Create().SetProvider("fanza").SetSourceID("1044864").SetName("河北彩花").SaveX(ctx)
+	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+	db.ActorProfile.UpdateOneID(pid).
+		SetEnrichedProviders("avactress,av-league").
+		SetEnrichedAt(time.Now()).ExecX(ctx)
+
+	provider := &fixedProvider{name: "minnano-av", profile: &Profile{Name: "河北彩伽", Birthday: "1999-04-24"}}
+	svc := New(db, nil, "", nil, provider)
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
+		{ID: "avactress", Enabled: false},
+		{ID: "minnano-av", Enabled: true},
+		{ID: "gfriends", Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := svc.Detail(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !detail.Enriching || detail.Enriched {
+		t.Fatalf("profile missing a newly enabled provider: enriching=%v enriched=%v", detail.Enriching, detail.Enriched)
+	}
+	if err := svc.EnrichPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls != 1 {
+		t.Fatalf("provider calls = %d, want 1", provider.calls)
+	}
+	p := db.ActorProfile.GetX(ctx, pid)
+	if p.EnrichedAt == nil || !strings.Contains(p.EnrichedProviders, "minnano-av") || deref(p.Birthday) != "1999-04-24" {
+		t.Fatalf("backfilled profile = providers:%q birthday:%q enriched:%v", p.EnrichedProviders, deref(p.Birthday), p.EnrichedAt != nil)
+	}
+	detail, err = svc.Detail(ctx, pid)
+	if err != nil || detail.Enriching || !detail.Enriched {
+		t.Fatalf("detail after backfill enriching=%v enriched=%v err=%v", detail.Enriching, detail.Enriched, err)
+	}
+	if err := svc.EnrichPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls != 1 {
+		t.Fatalf("provider calls after completion = %d, want 1", provider.calls)
+	}
+}
+
+func TestEnrichRetriesMissingProviderWithAliasFromOtherSource(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	a := db.Actor.Create().SetProvider("fanza").SetSourceID("1044864").SetName("河北彩花").SaveX(ctx)
+	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+
+	actress := &fixedProvider{name: "avactress", profile: &Profile{
+		Name: "河北彩花", Aliases: []string{"河北彩伽"},
+		SourceURL: "https://avactress.net/actress/1044864/",
+	}}
+	minnano := &aliasLookupProvider{name: "minnano-av", profiles: map[string]*Profile{
+		"河北彩伽": {Name: "河北彩伽", Birthday: "1999-04-24", SourceURL: "https://www.minnano-av.com/actress2.html"},
+	}}
+	svc := New(db, nil, "", nil, actress, minnano)
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
+		{ID: "avactress", Enabled: true},
+		{ID: "minnano-av", Enabled: true},
+		{ID: "gfriends", Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.enrichProfile(ctx, pid, "河北彩花"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(minnano.calls, []string{"河北彩花", "河北彩伽"}) {
+		t.Fatalf("minnano calls = %v, want the display name then the discovered alias", minnano.calls)
+	}
+	detail, err := svc.Detail(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Birthday != "1999-04-24" || detail.Enriching {
+		t.Fatalf("detail = birthday:%q enriching:%v", detail.Birthday, detail.Enriching)
+	}
+}
+
 // Every enabled provider is consulted once; their profiles merge field by
 // field in provider order. Explicit avatars land as avatar rows and galleries
 // as gallery rows, each keeping its own source.
@@ -1017,10 +1270,10 @@ func TestEnrichMergesProviderFields(t *testing.T) {
 	link(t, db, a)
 	pid := pidOf(t, db, a.ID)
 
-	league := &fixedProvider{name: "av-league", profile: &Profile{
+	league := &fixedProvider{name: "avactress", profile: &Profile{
 		Name: "瀬戸環奈", Birthday: "2000-01-01", Height: 160, CupSize: "D",
 		Measurements: "B:88 / W:58 / H:88",
-		SourceURL:    "https://www.av-league.com/actress/1.html", SourceID: "1",
+		SourceURL:    "https://avactress.net/actress/1/", SourceID: "1",
 		Images: []string{"https://img.example/league.jpg"},
 	}}
 	minnano := &fixedProvider{name: "minnano-av", profile: &Profile{
@@ -1031,14 +1284,14 @@ func TestEnrichMergesProviderFields(t *testing.T) {
 	}}
 	svc := New(db, nil, "", nil, league, minnano)
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: true},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := svc.enrichProfile(ctx, pid, "瀬戸環奈", allProviders); err != nil {
+	if err := svc.enrichProfile(ctx, pid, "瀬戸環奈"); err != nil {
 		t.Fatal(err)
 	}
 	detail, err := svc.Detail(ctx, pid)
@@ -1065,7 +1318,7 @@ func TestEnrichMergesProviderFields(t *testing.T) {
 		roles[image.Provider+"/"+image.Role] = image.URL
 	}
 	want := map[string]string{
-		"av-league/gallery": "https://img.example/league.jpg",
+		"avactress/gallery": "https://img.example/league.jpg",
 		"minnano-av/avatar": "https://img.example/minnano-avatar.jpg",
 	}
 	for key, url := range want {
@@ -1080,7 +1333,7 @@ func TestEnrichMergesProviderFields(t *testing.T) {
 		t.Fatalf("gallery count = %d, want 1", detail.ImageCount)
 	}
 	wantLinks := []SourceLink{
-		{Provider: "av-league", URL: league.profile.SourceURL},
+		{Provider: "avactress", URL: league.profile.SourceURL},
 		{Provider: "minnano-av", URL: minnano.profile.SourceURL},
 	}
 	if !slices.Equal(detail.SourceLinks, wantLinks) {
@@ -1106,17 +1359,17 @@ func TestEnrichKeepsSuccessfulProviderWhenAnotherFails(t *testing.T) {
 	link(t, db, a)
 	pid := pidOf(t, db, a.ID)
 
-	league := &fixedProvider{name: "av-league", profile: &Profile{Birthday: "2000-01-01"}}
+	league := &fixedProvider{name: "avactress", profile: &Profile{Birthday: "2000-01-01"}}
 	svc := New(db, nil, "", nil, league, &failingProvider{name: "minnano-av"})
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: true},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := svc.enrichProfile(ctx, pid, "瀬戸環奈", allProviders); err == nil {
+	if err := svc.enrichProfile(ctx, pid, "瀬戸環奈"); err == nil {
 		t.Fatal("enrichProfile swallowed the provider error")
 	}
 	detail, err := svc.Detail(ctx, pid)
@@ -1149,18 +1402,18 @@ func TestFetchAvatarUsesProviderAvatarWithoutGFriends(t *testing.T) {
 	db.ActorImage.Create().SetActorID(pid).SetURL(server.URL + "/minnano-avatar.jpg").
 		SetProvider("minnano-av").SetRole("avatar").SetPosition(1).SaveX(ctx)
 	db.ActorImage.Create().SetActorID(pid).SetURL(server.URL + "/league-gallery.jpg").
-		SetProvider("av-league").SetRole("gallery").SetPosition(0).SaveX(ctx)
+		SetProvider("avactress").SetRole("gallery").SetPosition(0).SaveX(ctx)
 
-	svc := New(db, nil, "", server.Client(), &fixedProvider{name: "av-league"}, &fixedProvider{name: "minnano-av"})
+	svc := New(db, nil, "", actorTestImageClient(server.Client()), &fixedProvider{name: "avactress"}, &fixedProvider{name: "minnano-av"})
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: true},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// av-league has only a gallery row, so the minnano avatar is used.
-	data, err := svc.FetchAvatar(ctx, pid)
+	// avactress has only a gallery row, so the minnano avatar is used.
+	data, err := svc.FetchAvatar(ctx, pid, 0)
 	if err != nil || string(data) != "/minnano-avatar.jpg" {
 		t.Fatalf("avatar = %q, err = %v", data, err)
 	}
@@ -1198,19 +1451,19 @@ func TestFetchAvatarPrefersGFriendsPortrait(t *testing.T) {
 	db.ActorImage.Create().SetActorID(pid).SetURL("S/avatar.jpg").
 		SetProvider("gfriends").SetRole("portrait").SetPosition(0).SaveX(ctx)
 	db.ActorImage.Create().SetActorID(pid).SetURL("https://img.example/provider-avatar.jpg").
-		SetProvider("av-league").SetRole("avatar").SetPosition(0).SaveX(ctx)
+		SetProvider("avactress").SetRole("avatar").SetPosition(0).SaveX(ctx)
 	db.ActorImage.Create().SetActorID(pid).SetURL("https://img.example/gallery.jpg").
-		SetProvider("av-league").SetRole("gallery").SetPosition(1).SaveX(ctx)
+		SetProvider("avactress").SetRole("gallery").SetPosition(1).SaveX(ctx)
 
-	svc := New(db, gfriends.New(dir, gfHTTP), "", nil, &fixedProvider{name: "av-league"})
+	svc := New(db, gfriends.New(dir, gfHTTP), "", nil, &fixedProvider{name: "avactress"})
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: false},
 		{ID: "gfriends", Enabled: true},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := svc.FetchAvatar(ctx, pid)
+	data, err := svc.FetchAvatar(ctx, pid, 0)
 	if err != nil || string(data) != "gfriends-avatar" {
 		t.Fatalf("avatar = %q, err = %v", data, err)
 	}
@@ -1250,19 +1503,118 @@ func TestFetchAvatarSkipsGFriendsPlaceholder(t *testing.T) {
 	db.ActorImage.Create().SetActorID(pid).SetURL("S/nowprinting.png").
 		SetProvider("gfriends").SetRole("portrait").SetPosition(0).SaveX(ctx)
 	db.ActorImage.Create().SetActorID(pid).SetURL(server.URL + "/provider.jpg").
-		SetProvider("av-league").SetRole("avatar").SetPosition(0).SaveX(ctx)
+		SetProvider("avactress").SetRole("avatar").SetPosition(0).SaveX(ctx)
 
-	svc := New(db, gfriends.New(dir, gfHTTP), "", server.Client(), &fixedProvider{name: "av-league"})
+	svc := New(db, gfriends.New(dir, gfHTTP), "", actorTestImageClient(server.Client()), &fixedProvider{name: "avactress"})
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: false},
 		{ID: "gfriends", Enabled: true},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := svc.FetchAvatar(ctx, pid)
+	data, err := svc.FetchAvatar(ctx, pid, 0)
 	if err != nil || string(data) != "provider-avatar" {
 		t.Fatalf("avatar = %q, err = %v", data, err)
+	}
+}
+
+// avactress can serve DMM's printing.jpg "no printing" placeholder. It must be
+// skipped, including a resize cached before placeholder detection, so the next
+// provider's real portrait wins.
+func TestFetchAvatarSkipsNoPrintingProviderPlaceholder(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	dir := t.TempDir()
+	imageBytes := testAvatarJPEG(t, 400, 200)
+	var placeholderRequests, minnanoRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "printing") {
+			placeholderRequests.Add(1)
+			http.Error(w, "placeholder must not be fetched", http.StatusInternalServerError)
+			return
+		}
+		minnanoRequests.Add(1)
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(imageBytes)
+	}))
+	t.Cleanup(server.Close)
+
+	a := db.Actor.Create().SetProvider("fanza").SetSourceID("x1").SetName("成望るか").SaveX(ctx)
+	db.Movie.Create().SetCode("AVATAR-006").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+	placeholderURL := server.URL + "/mono/actjpgs/printing.jpg"
+	minnanoURL := server.URL + "/p_actress_125_125/021/192120.jpg?newav"
+	db.ActorImage.Create().SetActorID(pid).SetURL(placeholderURL).
+		SetProvider("avactress").SetRole("avatar").SetPosition(1).SaveX(ctx)
+	db.ActorImage.Create().SetActorID(pid).SetURL(minnanoURL).
+		SetProvider("minnano-av").SetRole("avatar").SetPosition(0).SaveX(ctx)
+
+	svc := New(db, nil, dir, actorTestImageClient(server.Client()),
+		&fixedProvider{name: "avactress"}, &fixedProvider{name: "minnano-av"})
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
+		{ID: "avactress", Enabled: true},
+		{ID: "minnano-av", Enabled: true},
+		{ID: "gfriends", Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce the placeholder resize cached before placeholder detection.
+	variantPath := svc.avatarVariantPath(imageSource{provider: "avactress", ref: placeholderURL}, 128)
+	if err := os.MkdirAll(filepath.Dir(variantPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(variantPath, []byte("cached-placeholder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := svc.FetchAvatar(ctx, pid, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 || bytes.Equal(data, []byte("cached-placeholder")) {
+		t.Fatalf("avatar = %q, want the minnano portrait", data)
+	}
+	if placeholderRequests.Load() != 0 {
+		t.Fatalf("placeholder URL fetched %d times", placeholderRequests.Load())
+	}
+	if minnanoRequests.Load() != 1 {
+		t.Fatalf("minnano requests = %d, want 1", minnanoRequests.Load())
+	}
+}
+
+// A provider avatar that is a "no printing" placeholder is not persisted, and
+// without any real source the avatar request reports not found so the UI shows
+// the actor's initial.
+func TestEnrichmentRejectsPlaceholderAvatarAndFetchFallsBack(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	a := db.Actor.Create().SetProvider("javdb").SetSourceID("x1").SetName("瀬戸環奈").SaveX(ctx)
+	db.Movie.Create().SetCode("AVATAR-007").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+
+	league := &fixedProvider{name: "avactress", profile: &Profile{
+		Name: "瀬戸環奈", Avatar: "https://pics.dmm.co.jp/mono/actjpgs/printing.jpg",
+	}}
+	minnano := &fixedProvider{name: "minnano-av", profile: &Profile{Name: "瀬戸環奈"}}
+	svc := New(db, nil, "", nil, league, minnano)
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
+		{ID: "avactress", Enabled: true},
+		{ID: "minnano-av", Enabled: true},
+		{ID: "gfriends", Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.enrichProfile(ctx, pid, "瀬戸環奈"); err != nil {
+		t.Fatal(err)
+	}
+	if rows := db.ActorImage.Query().AllX(ctx); len(rows) != 0 {
+		t.Fatalf("image rows = %+v, want no placeholder avatar stored", rows)
+	}
+	if _, err := svc.FetchAvatar(ctx, pid, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FetchAvatar err = %v, want ErrNotFound", err)
 	}
 }
 
@@ -1276,7 +1628,7 @@ func TestEnrichPendingStoresAvatarAndGallery(t *testing.T) {
 	link(t, db, a)
 	pid := pidOf(t, db, a.ID)
 
-	league := &fixedProvider{name: "av-league", profile: &Profile{
+	league := &fixedProvider{name: "avactress", profile: &Profile{
 		Name: "瀬戸環奈", Images: []string{"https://img.example/g1.jpg"},
 	}}
 	minnano := &fixedProvider{name: "minnano-av", profile: &Profile{
@@ -1284,16 +1636,13 @@ func TestEnrichPendingStoresAvatarAndGallery(t *testing.T) {
 	}}
 	svc := New(db, nil, "", nil, league, minnano)
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: true},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.EnrichPending(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.EnrichSlowProviders(ctx); err != nil {
 		t.Fatal(err)
 	}
 	rows := db.ActorImage.Query().AllX(ctx)
@@ -1330,16 +1679,16 @@ func TestEnrichPromotesJapaneseName(t *testing.T) {
 	link(t, db, a)
 	pid := pidOf(t, db, a.ID)
 
-	provider := &fixedProvider{name: "av-league", profile: &Profile{Name: "瀬戸環奈"}}
+	provider := &fixedProvider{name: "avactress", profile: &Profile{Name: "瀬戸環奈"}}
 	svc := New(db, nil, "", nil, provider)
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: false},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.enrichProfile(ctx, pid, "Kanna Seto", allProviders); err != nil {
+	if err := svc.enrichProfile(ctx, pid, "Kanna Seto"); err != nil {
 		t.Fatal(err)
 	}
 	p := db.ActorProfile.GetX(ctx, pid)
@@ -1550,10 +1899,10 @@ func TestEnrichMergesAliasCollision(t *testing.T) {
 	db.ActorAlias.Create().SetActorID(otherA.ID).SetAlias("shared").SetNormalized("shared").SaveX(ctx)
 	db.ActorAlias.Create().SetActorID(otherB.ID).SetAlias("shared").SetNormalized("shared").SaveX(ctx)
 
-	provider := &fixedProvider{name: "av-league", profile: &Profile{Name: "瀬戸環奈"}}
+	provider := &fixedProvider{name: "avactress", profile: &Profile{Name: "瀬戸環奈"}}
 	svc := New(db, nil, "", nil, provider)
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: false},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
@@ -1562,7 +1911,7 @@ func TestEnrichMergesAliasCollision(t *testing.T) {
 	// The provider name already belongs to another profile and is already an
 	// alias here, so no alias is added; the blocked rename alone must still
 	// fold that profile in, and the survivor takes the Japanese name.
-	if err := svc.enrichProfile(ctx, viewed.ID, "Kanna Seto", allProviders); err != nil {
+	if err := svc.enrichProfile(ctx, viewed.ID, "Kanna Seto"); err != nil {
 		t.Fatal(err)
 	}
 	if db.ActorProfile.Query().Where(actorprofile.ID(matched.ID)).ExistX(ctx) {
@@ -1602,16 +1951,16 @@ func TestEnrichMergesSharedActorIDGroup(t *testing.T) {
 	db.ActorAlias.Create().SetActorID(ja.ID).SetAlias("瀬戸環奈").SetNormalized("瀬戸環奈").SaveX(ctx)
 	db.ActorAlias.Create().SetActorID(en.ID).SetAlias("Nene Tanaka").SetNormalized("nenetanaka").SaveX(ctx)
 
-	provider := &fixedProvider{name: "av-league", profile: &Profile{Name: "瀬戸環奈"}}
+	provider := &fixedProvider{name: "avactress", profile: &Profile{Name: "瀬戸環奈"}}
 	svc := New(db, nil, "", nil, provider)
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: false},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.enrichProfile(ctx, viewed.ID, "Kanna Seto", allProviders); err != nil {
+	if err := svc.enrichProfile(ctx, viewed.ID, "Kanna Seto"); err != nil {
 		t.Fatal(err)
 	}
 	if db.ActorProfile.Query().Where(actorprofile.IDIn(ja.ID, en.ID)).ExistX(ctx) {
@@ -1641,16 +1990,16 @@ func TestDetailRefreshesAfterEnrichMerge(t *testing.T) {
 	db.ActorAlias.Create().SetActorID(viewed.ID).SetAlias("Kanna Seto").SetNormalized("kannaseto").SaveX(ctx)
 	db.ActorAlias.Create().SetActorID(matched.ID).SetAlias("瀬戸環奈").SetNormalized("瀬戸環奈").SaveX(ctx)
 
-	provider := &fixedProvider{name: "av-league", profile: &Profile{Name: "瀬戸環奈", Aliases: []string{"Kanna Seto"}}}
+	provider := &fixedProvider{name: "avactress", profile: &Profile{Name: "瀬戸環奈", Aliases: []string{"Kanna Seto"}}}
 	svc := New(db, nil, "", nil, provider)
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: false},
 		{ID: "gfriends", Enabled: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.enrichProfile(ctx, viewed.ID, "Kanna Seto", allProviders); err != nil {
+	if err := svc.enrichProfile(ctx, viewed.ID, "Kanna Seto"); err != nil {
 		t.Fatal(err)
 	}
 	detail, err := svc.Detail(ctx, viewed.ID)
@@ -1815,7 +2164,8 @@ func TestLinkProfilesCastOnlySeesSameBatchAliases(t *testing.T) {
 	}
 }
 
-// A known male performer is never bridged to an r18.dev actress row.
+// A known male performer is skipped and never bridged to an r18.dev actress
+// row that shares the numeric id.
 func TestLinkProfilesDoesNotBridgeMaleActorID(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
@@ -1827,8 +2177,11 @@ func TestLinkProfilesDoesNotBridgeMaleActorID(t *testing.T) {
 	link(t, db, male)
 	link(t, db, en)
 
-	if n := db.ActorProfile.Query().CountX(ctx); n != 2 {
-		t.Fatalf("profiles = %d, want 2", n)
+	if pidOf(t, db, male.ID) != 0 {
+		t.Fatal("male performer was linked to a profile")
+	}
+	if n := db.ActorProfile.Query().CountX(ctx); n != 1 {
+		t.Fatalf("profiles = %d, want 1", n)
 	}
 }
 
@@ -1837,6 +2190,13 @@ func TestReconcileIdentitiesBridgesSharedActorID(t *testing.T) {
 	db := openDB(t)
 	m := db.Movie.Create().SetCode("DMM-ID-003").SaveX(ctx)
 	jaProfile := db.ActorProfile.Create().SetMatchKey("田中ねね").SetName("田中ねね").SaveX(ctx)
+	// The shared provider ID must bridge profiles in different read batches.
+	others := make([]*ent.ActorProfileCreate, rebuildBatchSize-1)
+	for i := range others {
+		name := "other" + strconv.Itoa(i)
+		others[i] = db.ActorProfile.Create().SetMatchKey(name).SetName(name)
+	}
+	db.ActorProfile.CreateBulk(others...).ExecX(ctx)
 	enProfile := db.ActorProfile.Create().SetMatchKey("nenetanaka").SetName("Nene Tanaka").SaveX(ctx)
 	db.Actor.Create().SetProvider("fanza").SetSourceID("1060480").SetName("田中ねね").
 		SetGender(actor.GenderFemale).SetProfileID(jaProfile.ID).AddMovieIDs(m.ID).SaveX(ctx)
@@ -1867,9 +2227,44 @@ func TestReconcileIdentitiesBridgesSharedActorID(t *testing.T) {
 	}
 }
 
-// profileByNames resolves the survivor when the requested profile was merged
-// away while the request was in flight.
-func TestProfileByNamesFindsMergedProfile(t *testing.T) {
+func TestProfileIdentityKeepsSharedIDsOutOfNameIndex(t *testing.T) {
+	entry := newProfileIdentity(&ent.ActorProfile{ID: 1, Name: "田中ねね", MatchKey: "田中ねね"},
+		map[string]bool{"dmm:1060480": true})
+	if !slices.Equal(entry.ids, []string{"dmm:1060480"}) {
+		t.Fatalf("ids = %v", entry.ids)
+	}
+	if slices.Contains(entry.index, "dmm:1060480") {
+		t.Fatalf("shared id leaked into name index: %v", entry.index)
+	}
+}
+
+func TestReconcileIdentitiesDoesNotTreatSharedIDAsName(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	lookalike := db.ActorProfile.Create().SetMatchKey("dmm:1060480").SetName("dmm:1060480").SaveX(ctx)
+	ja := db.Actor.Create().SetProvider("fanza").SetSourceID("1060480").SetName("田中ねね").
+		SetGender(actor.GenderFemale).SaveX(ctx)
+	link(t, db, ja)
+	jaProfile := pidOf(t, db, ja.ID)
+	if jaProfile == 0 || jaProfile == lookalike.ID {
+		t.Fatalf("fixture profiles: ja=%d lookalike=%d", jaProfile, lookalike.ID)
+	}
+	svc := New(db, nil, "", nil)
+	if merged, err := svc.ReconcileIdentities(ctx); err != nil || merged != 0 {
+		t.Fatalf("merged=%d err=%v", merged, err)
+	}
+	if err := svc.mergeAliasCollisions(ctx, jaProfile); err != nil {
+		t.Fatal(err)
+	}
+	if !db.ActorProfile.Query().Where(actorprofile.ID(lookalike.ID)).ExistX(ctx) {
+		t.Fatal("shared id key merged an unrelated name profile")
+	}
+	if n := db.ActorProfile.Query().CountX(ctx); n != 2 {
+		t.Fatalf("profiles = %d, want 2", n)
+	}
+}
+
+func TestActorDetailAndWorksFollowMergedProfile(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
 	m := db.Movie.Create().SetCode("MERGE-LOOKUP-001").SaveX(ctx)
@@ -1884,12 +2279,24 @@ func TestProfileByNamesFindsMergedProfile(t *testing.T) {
 	if err := svc.mergeProfiles(ctx, matched.ID, viewed.ID); err != nil {
 		t.Fatal(err)
 	}
-	profile, err := svc.profileByNames(ctx, "Kanna Seto", []string{"Kanna Seto"})
-	if err != nil {
+	final := db.ActorProfile.Create().SetMatchKey("final").SetName("Final").SaveX(ctx)
+	if err := svc.mergeProfiles(ctx, final.ID, matched.ID); err != nil {
 		t.Fatal(err)
 	}
-	if profile.ID != matched.ID {
-		t.Fatalf("resolved profile = %d, want %d", profile.ID, matched.ID)
+	svc = New(db, nil, "", nil)
+	detail, err := svc.Detail(ctx, viewed.ID)
+	if err != nil || detail.Key != strconv.Itoa(final.ID) || detail.MovieCount != 1 {
+		t.Fatalf("redirected detail = %+v, err=%v", detail, err)
+	}
+	works, err := svc.Works(ctx, viewed.ID, 1, 8)
+	if err != nil || works.Total != 1 || works.Works[0].LibraryID != m.ID {
+		t.Fatalf("redirected works = %+v, err=%v", works, err)
+	}
+	svc.SetFileScope(func(context.Context) (predicate.File, error) {
+		return database.LibraryFiles(domain.LibrarySource{AccountID: "other", Directory: domain.LibraryDirectory{ID: "other"}}), nil
+	})
+	if _, err := svc.Detail(ctx, viewed.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("out-of-scope redirect err = %v", err)
 	}
 }
 
@@ -1995,6 +2402,49 @@ func TestRebuildIdentitiesFromExistingActors(t *testing.T) {
 	}
 }
 
+// Male performer rows are never linked to a profile or listed in the catalog,
+// and a rebuild removes a stale profile that only a male row pointed at.
+func TestActorLibraryExcludesMalePerformers(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	m := db.Movie.Create().SetCode("MALE-001").SaveX(ctx)
+	female := db.Actor.Create().SetProvider("javdb").SetSourceID("f1").SetName("彩月七緒").
+		SetGender(actor.GenderFemale).AddMovieIDs(m.ID).SaveX(ctx)
+	male := db.Actor.Create().SetProvider("javdb").SetSourceID("m1").SetName("神けんたろう").
+		SetGender(actor.GenderMale).AddMovieIDs(m.ID).SaveX(ctx)
+	link(t, db, female, male)
+	if pidOf(t, db, male.ID) != 0 {
+		t.Fatal("male performer was linked to a profile")
+	}
+	if pidOf(t, db, female.ID) == 0 {
+		t.Fatal("female performer was not linked")
+	}
+	svc := New(db, nil, "", nil)
+	page, err := svc.Catalog(ctx, CatalogFilter{Page: 1, Limit: 10})
+	if err != nil || page.Total != 1 || len(page.Actors) != 1 || page.Actors[0].Name != "彩月七緒" {
+		t.Fatalf("catalog = %+v, err=%v", page, err)
+	}
+
+	// A profile from before the fix is hidden even while it still has a male
+	// source row with a movie, and a rebuild drops it entirely.
+	stale := db.ActorProfile.Create().SetMatchKey("神けんたろう").SetName("神けんたろう").SaveX(ctx)
+	male.Update().SetProfileID(stale.ID).ExecX(ctx)
+	page, err = svc.Catalog(ctx, CatalogFilter{Page: 1, Limit: 10})
+	if err != nil || page.Total != 1 || len(page.Actors) != 1 || page.Actors[0].Name != "彩月七緒" {
+		t.Fatalf("catalog with stale male profile = %+v, err=%v", page, err)
+	}
+	profiles, err := svc.RebuildIdentities(ctx)
+	if err != nil || profiles != 1 {
+		t.Fatalf("rebuild profiles=%d err=%v", profiles, err)
+	}
+	if pidOf(t, db, male.ID) != 0 {
+		t.Fatal("male performer was linked during rebuild")
+	}
+	if n := db.ActorProfile.Query().Where(actorprofile.MatchKeyEQ("神けんたろう")).CountX(ctx); n != 0 {
+		t.Fatalf("stale male profiles = %d, want 0", n)
+	}
+}
+
 // The rebuild folds an identity whose spellings land in different batches.
 func TestRebuildIdentitiesMergesAcrossBatches(t *testing.T) {
 	ctx := t.Context()
@@ -2040,6 +2490,35 @@ func TestRebuildIdentitiesLinksEarlierCastOnlyRow(t *testing.T) {
 	}
 }
 
+func TestRebuildIdentitiesPropagatesReconcileError(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	m := db.Movie.Create().SetCode("REBUILD-005").SaveX(ctx)
+	db.Actor.Create().SetProvider("fanza").SetSourceID("a1").SetName("X").AddMovieIDs(m.ID).SaveX(ctx)
+	db.Actor.Create().SetProvider("javbus").SetSourceID("a2").SetName("Z").AddMovieIDs(m.ID).SaveX(ctx)
+	db.Actor.Create().SetProvider("fanza").SetSourceID("a3").SetName("X（Z）").AddMovieIDs(m.ID).SaveX(ctx)
+
+	injected := errors.New("injected reconcile failure")
+	updates := 0
+	db.ActorProfile.Use(func(next ent.Mutator) ent.Mutator {
+		return ent.MutateFunc(func(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+			if m.Op() == ent.OpUpdateOne {
+				updates++
+				return nil, injected
+			}
+			return next.Mutate(ctx, m)
+		})
+	})
+	svc := New(db, nil, "", nil)
+	profiles, err := svc.rebuildIdentities(ctx, 1)
+	if !errors.Is(err, injected) || profiles != 0 || updates != 1 {
+		t.Fatalf("profiles=%d updates=%d err=%v", profiles, updates, err)
+	}
+	if n := db.ActorProfile.Query().CountX(ctx); n != 2 {
+		t.Fatalf("profiles after failed reconcile = %d, want committed rebuild profiles", n)
+	}
+}
+
 // A cancelled rebuild leaves the old actor identity model untouched.
 func TestRebuildIdentitiesRollsBackOnCancelledContext(t *testing.T) {
 	ctx := t.Context()
@@ -2073,7 +2552,7 @@ func TestActorSettingsCacheRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated := []domain.SourceToggle{
-		{ID: "av-league", Enabled: false},
+		{ID: "avactress", Enabled: false},
 		{ID: "minnano-av", Enabled: true},
 		{ID: "gfriends", Enabled: false},
 	}

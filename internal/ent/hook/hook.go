@@ -33,6 +33,18 @@ func (f ActorAliasFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, 
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ActorAliasMutation", m)
 }
 
+// The ActorFilmFunc type is an adapter to allow the use of ordinary
+// function as ActorFilm mutator.
+type ActorFilmFunc func(context.Context, *ent.ActorFilmMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f ActorFilmFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.ActorFilmMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ActorFilmMutation", m)
+}
+
 // The ActorImageFunc type is an adapter to allow the use of ordinary
 // function as ActorImage mutator.
 type ActorImageFunc func(context.Context, *ent.ActorImageMutation) (ent.Value, error)
@@ -55,6 +67,18 @@ func (f ActorProfileFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value
 		return f(ctx, mv)
 	}
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ActorProfileMutation", m)
+}
+
+// The ActorWorkFunc type is an adapter to allow the use of ordinary
+// function as ActorWork mutator.
+type ActorWorkFunc func(context.Context, *ent.ActorWorkMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f ActorWorkFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.ActorWorkMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ActorWorkMutation", m)
 }
 
 // The EmbyNotificationFunc type is an adapter to allow the use of ordinary
@@ -127,6 +151,30 @@ func (f PanAccountFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, 
 		return f(ctx, mv)
 	}
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.PanAccountMutation", m)
+}
+
+// The PanMountFunc type is an adapter to allow the use of ordinary
+// function as PanMount mutator.
+type PanMountFunc func(context.Context, *ent.PanMountMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f PanMountFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.PanMountMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.PanMountMutation", m)
+}
+
+// The ScanCheckpointFunc type is an adapter to allow the use of ordinary
+// function as ScanCheckpoint mutator.
+type ScanCheckpointFunc func(context.Context, *ent.ScanCheckpointMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f ScanCheckpointFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.ScanCheckpointMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.ScanCheckpointMutation", m)
 }
 
 // The SettingFunc type is an adapter to allow the use of ordinary

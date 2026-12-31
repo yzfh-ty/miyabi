@@ -29,6 +29,13 @@ type Movie struct {
 	ReleaseStatus ReleaseStatus `json:"release_status"`
 }
 
+// MoviePage is one browse page plus whether the full page suggests another
+// one exists.
+type MoviePage struct {
+	Movies  []Movie `json:"movies"`
+	HasMore bool    `json:"has_more"`
+}
+
 // MovieDetail represents a full movie page including recommendations and zone.
 type MovieDetail struct {
 	Movie
@@ -58,8 +65,8 @@ type MovieStateItem struct {
 
 // JavDBClient supplies the JavDB catalogue data used by the application.
 type JavDBClient interface {
-	Tags(context.Context, domain.Zone) ([]domain.TagCategory, error)
 	Close()
+	Search(context.Context, string, domain.SearchOptions) ([]domain.Movie, error)
 	Browse(context.Context, domain.BrowseOptions) ([]domain.Movie, error)
 	MovieDetail(context.Context, string) (domain.MovieDetail, error)
 	FetchMedia(context.Context, string) (domain.Media, error)

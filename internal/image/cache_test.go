@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
 )
@@ -209,7 +210,7 @@ func TestCacheThumbnailCachesResizedImages(t *testing.T) {
 	if fetches != 1 || media.ContentType != "image/jpeg" {
 		t.Fatalf("fetches = %d content type = %q", fetches, media.ContentType)
 	}
-	cached, err := cache.Read(ThumbnailKey(source, 80))
+	cached, err := cache.readThumbnail(ThumbnailKey(source, 80))
 	if err != nil || !bytes.Equal(cached, media.Body) {
 		t.Fatalf("thumbnail not cached: %v", err)
 	}
@@ -223,7 +224,7 @@ func TestCacheThumbnailCachesResizedImages(t *testing.T) {
 	}
 }
 
-func TestCacheThumbnailKeepsNarrowImagesUncached(t *testing.T) {
+func TestCacheThumbnailCachesImagesNarrowerThanRequested(t *testing.T) {
 	ctx := t.Context()
 	cache, err := NewCache(t.TempDir())
 	if err != nil {
@@ -231,14 +232,27 @@ func TestCacheThumbnailKeepsNarrowImagesUncached(t *testing.T) {
 	}
 	source := "https://cdn.example/narrow.png"
 	original := testPNG(t, 80, 40)
-	media, err := cache.Thumbnail(ctx, source, 160, func(context.Context, string) (domain.Media, error) {
+	fetches := 0
+	fetch := func(context.Context, string) (domain.Media, error) {
+		fetches++
 		return domain.Media{Body: original, ContentType: "image/png"}, nil
-	})
+	}
+	media, err := cache.Thumbnail(ctx, source, 160, fetch)
 	if err != nil || media.ContentType != "image/png" || !bytes.Equal(media.Body, original) {
 		t.Fatalf("media = %+v, error = %v", media, err)
 	}
-	if _, err := cache.Read(ThumbnailKey(source, 160)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("narrow image was cached: %v", err)
+	if cached, err := cache.readThumbnail(ThumbnailKey(source, 160)); err != nil || !bytes.Equal(cached, original) {
+		t.Fatalf("narrow image not cached: %v", err)
+	}
+	cached, err := cache.Thumbnail(ctx, source, 160, func(context.Context, string) (domain.Media, error) {
+		t.Fatal("narrow image cache miss")
+		return domain.Media{}, nil
+	})
+	if err != nil || cached.ContentType != "image/png" || !bytes.Equal(cached.Body, original) {
+		t.Fatalf("cached narrow image = %+v, error = %v", cached, err)
+	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1", fetches)
 	}
 }
 
@@ -256,50 +270,200 @@ func TestCacheThumbnailServesResizedImageWhenCacheWriteFails(t *testing.T) {
 	}
 }
 
-func TestCacheThumbnailWithoutWidthFetchesOriginal(t *testing.T) {
+func TestCacheThumbnailCachesOriginalWithoutWidth(t *testing.T) {
 	cache, err := NewCache(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := "https://cdn.example/cover.png"
 	original := testPNG(t, 200, 100)
-	media, err := cache.Thumbnail(t.Context(), source, 0, func(context.Context, string) (domain.Media, error) {
+	fetches := 0
+	fetch := func(context.Context, string) (domain.Media, error) {
+		fetches++
 		return domain.Media{Body: original, ContentType: "image/png"}, nil
-	})
+	}
+	media, err := cache.Thumbnail(t.Context(), source, 0, fetch)
 	if err != nil || media.ContentType != "image/png" || !bytes.Equal(media.Body, original) {
 		t.Fatalf("media = %+v, error = %v", media, err)
 	}
-	if _, err := cache.Read(ThumbnailKey(source, 0)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("width-0 image was cached: %v", err)
+	if cached, err := cache.readThumbnail(ThumbnailKey(source, 0)); err != nil || !bytes.Equal(cached, original) {
+		t.Fatalf("width-0 image not cached: %v", err)
+	}
+	cached, err := cache.Thumbnail(t.Context(), source, 0, func(context.Context, string) (domain.Media, error) {
+		t.Fatal("width-0 image cache miss")
+		return domain.Media{}, nil
+	})
+	if err != nil || cached.ContentType != "image/png" || !bytes.Equal(cached.Body, original) {
+		t.Fatalf("cached width-0 image = %+v, error = %v", cached, err)
+	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1", fetches)
 	}
 
 	failure := errors.New("fetch failed")
-	if _, err := cache.Thumbnail(t.Context(), source, 80, func(context.Context, string) (domain.Media, error) {
+	if _, err := cache.Thumbnail(t.Context(), "https://cdn.example/broken.png", 80, func(context.Context, string) (domain.Media, error) {
 		return domain.Media{}, failure
 	}); !errors.Is(err, failure) {
 		t.Fatalf("fetch error = %v", err)
 	}
 }
 
-func TestWriteCleansTemporaryFileOnPublishFailure(t *testing.T) {
+func TestCacheThumbnailMergesConcurrentFetches(t *testing.T) {
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "https://cdn.example/wide.png"
+	failure := errors.New("fetch failed")
+	var mu sync.Mutex
+	fetches := 0
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	fetch := func(context.Context, string) (domain.Media, error) {
+		mu.Lock()
+		fetches++
+		mu.Unlock()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return domain.Media{}, failure
+	}
+
+	// The fetch fails without caching, so every caller that does not join the
+	// in-flight request must call the provider itself.
+	const callers = 4
+	start := make(chan struct{})
+	var ready, wait sync.WaitGroup
+	ready.Add(callers)
+	errs := make(chan error, callers)
+	for range callers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			ready.Done()
+			<-start
+			_, err := cache.Thumbnail(context.Background(), source, 80, fetch)
+			errs <- err
+		}()
+	}
+	ready.Wait()
+	close(start)
+	<-entered
+	// Let the other callers reach the in-flight request before it can finish.
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wait.Wait()
+	close(errs)
+	for err := range errs {
+		if !errors.Is(err, failure) {
+			t.Fatalf("error = %v", err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1", fetches)
+	}
+}
+
+func TestCacheThumbnailDoesNotCacheUndecodableBodies(t *testing.T) {
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, width := range []int{0, 80} {
+		source := fmt.Sprintf("https://cdn.example/html-%d.jpg", width)
+		fetches := 0
+		fetch := func(context.Context, string) (domain.Media, error) {
+			fetches++
+			return domain.Media{Body: []byte("<html>blocked</html>"), ContentType: "text/html"}, nil
+		}
+		for attempt := 1; attempt <= 2; attempt++ {
+			media, err := cache.Thumbnail(t.Context(), source, width, fetch)
+			if err != nil || media.ContentType != "text/html" {
+				t.Fatalf("width %d attempt %d: media = %+v, error = %v", width, attempt, media, err)
+			}
+		}
+		if fetches != 2 {
+			t.Fatalf("width %d: fetches = %d, want 2", width, fetches)
+		}
+		if _, err := cache.readThumbnail(ThumbnailKey(source, width)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("width %d: undecodable body was cached: %v", width, err)
+		}
+	}
+}
+
+func TestCacheThumbnailNegativeCachesProviderFailures(t *testing.T) {
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, failure := range []error{
+		domain.E(domain.KindNotFound, "missing", nil),
+		domain.E(domain.KindUpstream, "upstream failed", nil),
+	} {
+		source := "https://cdn.example/" + domain.KindOf(failure).String() + ".jpg"
+		fetches := 0
+		fetch := func(context.Context, string) (domain.Media, error) {
+			fetches++
+			return domain.Media{}, failure
+		}
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, err := cache.Thumbnail(t.Context(), source, 80, fetch); !errors.Is(err, failure) {
+				t.Fatalf("%s attempt %d: error = %v", source, attempt, err)
+			}
+		}
+		if fetches != 1 {
+			t.Fatalf("%s fetches = %d, want 1", source, fetches)
+		}
+	}
+}
+
+func TestCacheThumbnailRetriesUnclassifiedErrors(t *testing.T) {
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("dial failed")
+	fetches := 0
+	fetch := func(context.Context, string) (domain.Media, error) {
+		fetches++
+		return domain.Media{}, failure
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := cache.Thumbnail(t.Context(), "https://cdn.example/unstable.png", 80, fetch); !errors.Is(err, failure) {
+			t.Fatalf("attempt %d: error = %v", attempt, err)
+		}
+	}
+	if fetches != 2 {
+		t.Fatalf("unclassified error was cached: fetches = %d, want 2", fetches)
+	}
+}
+
+func TestWritePropagatesMissingParentAndAllowsRetry(t *testing.T) {
 	cache, err := NewCache(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	destination := filepath.Join(cache.directory, "missing", "image.jpg")
-	if err := cache.write(destination, []byte("complete image")); !errors.Is(err, os.ErrNotExist) {
+	body := []byte("complete image")
+	if err := cache.write(destination, body); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing destination parent error was lost: %v", err)
 	}
-	entries, err := os.ReadDir(cache.directory)
-	if err != nil {
+	if err := os.Mkdir(filepath.Dir(destination), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("failed publication left temporary files: %v", entries)
+	if err := cache.write(destination, body); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(destination); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("retry wrote %q, err = %v", got, err)
 	}
 }
 
-func TestPublishImageOnlyAcceptsMatchingCompletedFile(t *testing.T) {
+func TestMatchesImageOnlyAcceptsMatchingCompletedFile(t *testing.T) {
 	body := []byte("complete image")
 	for _, test := range []struct {
 		name      string
@@ -325,19 +489,67 @@ func TestPublishImageOnlyAcceptsMatchingCompletedFile(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// A missing source forces a rename error on every platform, even when
-			// the destination already contains the exact image another writer saved.
-			temporary := filepath.Join(dir, "missing.tmp")
-			err := publishImage(temporary, destination, body)
-			if (err != nil) != test.wantErr {
-				t.Fatalf("publish error=%v, want error=%t", err, test.wantErr)
-			}
-			if test.wantErr {
-				var renameErr *os.LinkError
-				if !errors.As(err, &renameErr) || renameErr.Old != temporary || renameErr.New != destination {
-					t.Fatalf("original rename error was lost: %v", err)
-				}
+			if matched := matchesImage(destination, body); matched == test.wantErr {
+				t.Fatalf("matchesImage = %t, want %t", matched, !test.wantErr)
 			}
 		})
+	}
+}
+
+func TestEmptyArtworkIsRewritten(t *testing.T) {
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := testPNG(t, 24, 12)
+	url, err := cache.saveBytes(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := cache.filePath(strings.TrimPrefix(url, URLPrefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(name, 0); err != nil {
+		t.Fatal(err)
+	}
+	artwork := Artwork{Poster: url, Fanart: url, Thumbnail: url}
+	if hit, err := cache.Exists(artwork); err != nil || hit {
+		t.Fatalf("empty artwork hit=%t, err=%v", hit, err)
+	}
+	if _, err := cache.ReadURL(url); !os.IsNotExist(err) {
+		t.Fatalf("empty artwork read error = %v", err)
+	}
+	if _, err := cache.saveBytes(body); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cache.ReadURL(url); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("failed to restore artwork: %v", err)
+	}
+}
+
+func TestEmptyThumbnailIsRefetched(t *testing.T) {
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const source = "https://cdn.example/thumbnail.png"
+	key := ThumbnailKey(source, 0)
+	name, err := cache.thumbnailPath(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original := testPNG(t, 30, 20)
+	_, err = cache.Thumbnail(t.Context(), source, 0, func(context.Context, string) (domain.Media, error) {
+		return domain.Media{Body: original, ContentType: "image/png"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cache.readThumbnail(key); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("failed to restore thumbnail: %v", err)
 	}
 }

@@ -19,7 +19,7 @@ export function ListPagination({
 }: {
   page: number
   totalPages?: number
-  hasMore: boolean
+  hasMore?: boolean
   disabled: boolean
   scrollToTop?: boolean
   onPageChange: (page: number) => void
@@ -29,11 +29,16 @@ export function ListPagination({
     if (scrollToTop) window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
+  const compactStart = Math.max(1, Math.min(page - 1, (totalPages ?? page) - 2))
+
   function renderPage(item: number) {
     const active = item === page
+    const compact = item >= compactStart && item < compactStart + 3
     return (
-      <PaginationItem key={item}>
+      <PaginationItem key={item} className={compact ? undefined : 'max-sm:hidden'}>
         <PaginationLink
+          size="default"
+          className="min-w-8 px-2 tabular-nums"
           isActive={active}
           disabled={disabled}
           onClick={active ? undefined : () => changePage(item)}
@@ -44,7 +49,9 @@ export function ListPagination({
     )
   }
 
-  const singlePage = page <= 1 && !hasMore && (totalPages === undefined || totalPages <= 1)
+  const totalBased = totalPages !== undefined
+  const lastPage = totalBased ? page >= totalPages : !hasMore
+  const singlePage = page <= 1 && (totalBased ? totalPages <= 1 : !hasMore)
   if (singlePage) return null
 
   const items = totalPages === undefined ? [page] : getPageNumbers(page, totalPages)
@@ -64,7 +71,7 @@ export function ListPagination({
           typeof item === 'number' ? (
             renderPage(item)
           ) : (
-            <PaginationItem key={item}>
+            <PaginationItem key={item} className="max-sm:hidden">
               <PaginationEllipsis />
             </PaginationItem>
           )
@@ -73,7 +80,7 @@ export function ListPagination({
         <PaginationItem>
           <PaginationNext
             text="下一页"
-            disabled={disabled || !hasMore}
+            disabled={disabled || lastPage}
             onClick={() => changePage(page + 1)}
           />
         </PaginationItem>

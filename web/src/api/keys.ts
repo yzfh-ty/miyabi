@@ -3,9 +3,14 @@
 
 export const actorKeys = {
   all: ['actors'] as const,
-  catalog: (q: string, follow: string, page: number) =>
-    ['actors', 'catalog', q, follow, page] as const,
+  catalog: (q: string, follow: string, page: number, sort = '') =>
+    ['actors', 'catalog', q, follow, page, sort] as const,
+  catalogs: ['actors', 'catalog'] as const,
   detail: (key: string) => ['actors', 'detail', key] as const,
+  // Filmography queries live under the detail prefix so card-badge refreshes
+  // (viewed state, subtitles, library admission) invalidate them too.
+  works: (key: string, page = 1, filter: 'all' | 'in_library' | 'not_in_library' = 'all') =>
+    ['actors', 'detail', key, 'works', filter, page] as const,
   // Actor pages embed library cards, so playback and subtitle changes refresh them.
   details: ['actors', 'detail'] as const
 }
@@ -22,10 +27,11 @@ export const browseHistoryKeys = {
 export const discoverKeys = {
   all: ['discover'] as const,
   movies: (params?: unknown) => ['discover', 'movies', params] as const,
+  search: (params: unknown) => ['discover', 'search', params] as const,
+  tags: (zone: string) => ['discover', 'tags', zone] as const,
   movie: (id: string, javdbID?: string) => ['discover', 'movie', id, javdbID ?? ''] as const,
   magnets: (id: string, code?: string, javdbID?: string) =>
-    ['discover', 'movie', id, 'magnets', code ?? '', javdbID ?? ''] as const,
-  tags: (zone: string) => ['discover', 'tags', zone] as const
+    ['discover', 'magnets', id, code ?? '', javdbID ?? ''] as const
 }
 
 export const headerSearchKeys = {
@@ -41,16 +47,14 @@ export const historyKeys = {
 export const libraryKeys = {
   all: ['library'] as const,
   detail: (id: number) => ['library', 'detail', id] as const,
-  movies: (page: number) => ['library', 'movies', page] as const,
   browse: (params: unknown) => ['library', 'browse', params] as const,
-  topRated: (limit: number) => ['library', 'top-rated', limit] as const,
+  topRated: () => ['library', 'top-rated'] as const,
   filterOptions: ['library', 'filter-options'] as const,
   scrapeFailed: ['library', 'scrape-failed'] as const,
   pending: ['library', 'pending'] as const,
   // Lists that render card badges (finished, has_subtitle). Progress and
   // subtitle changes refresh these instead of every library query.
   cards: [
-    ['library', 'movies'],
     ['library', 'browse'],
     ['library', 'top-rated']
   ] as const
@@ -68,14 +72,13 @@ export const offlineKeys = {
 }
 
 export const panKeys = {
-  account: ['pan', 'account'] as const,
+  // Prefix covering the account list, per-account status and directory files.
   accounts: ['pan', 'accounts'] as const,
   accountStatus: (accountID: string) => ['pan', 'accounts', accountID] as const,
   accountFiles: (accountID: string, directoryID: string, page: number) =>
     ['pan', 'accounts', accountID, 'files', directoryID, page] as const,
-  login: (id: string) => ['pan', 'login', id] as const,
-  guangyaLogin: (id: string) => ['pan', 'guangya-login', id] as const,
-  pikpakLogin: (id: string) => ['pan', 'pikpak-login', id] as const
+  login: (provider: '115' | 'guangya' | 'pikpak', id: string) =>
+    ['pan', 'login', provider, id] as const
 }
 
 export const playKeys = {
@@ -93,8 +96,13 @@ export const settingsKeys = {
   sources: ['settings', 'sources'] as const,
   magnetSources: ['settings', 'magnet-sources'] as const,
   emby: ['settings', 'emby'] as const,
+  jellyfin: ['settings', 'jellyfin'] as const,
+  server: ['settings', 'server'] as const,
   network: ['settings', 'network'] as const,
-  subscription: ['settings', 'subscription'] as const
+  subscription: ['settings', 'subscription'] as const,
+  javdb: ['settings', 'javdb'] as const,
+  javdbStatus: ['settings', 'javdb', 'status'] as const,
+  latestRelease: ['settings', 'latest-release'] as const
 }
 
 export const SUBSCRIPTION_PAGE_SIZE = 20
@@ -106,14 +114,17 @@ export const subscriptionKeys = {
   targets: (kind?: SubscriptionKind) => ['subscriptions', 'targets', kind ?? 'all'] as const,
   list: (kind: SubscriptionKind, page = 1, limit = SUBSCRIPTION_PAGE_SIZE) =>
     ['subscriptions', 'list', kind, { page, limit }] as const,
-  feed: (actorID: number | null, page = 1, limit = SUBSCRIPTION_PAGE_SIZE) =>
-    ['subscriptions', 'feed', actorID ?? 'all', { page, limit }] as const
+  lists: ['subscriptions', 'list'] as const,
+  feed: (actorID: number | null, page = 1) =>
+    ['subscriptions', 'feed', actorID ?? 'all', page] as const,
+  feeds: ['subscriptions', 'feed'] as const
 }
 
 export const subtitleKeys = {
   all: ['subtitles'] as const,
   tracks: (movieID: number) => ['subtitles', movieID, 'tracks'] as const,
   search: (movieID: number) => ['subtitles', movieID, 'search'] as const,
+  preview: (movieID: number, url?: string) => ['subtitles', movieID, 'preview', url] as const,
   cues: (movieID: number, trackID: number) => ['subtitles', movieID, 'cues', trackID] as const
 }
 

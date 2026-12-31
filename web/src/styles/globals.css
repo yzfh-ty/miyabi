@@ -2,17 +2,22 @@
 @import 'tw-animate-css';
 @import 'shadcn/tailwind.css';
 @import '@fontsource-variable/geist';
-@import '@fontsource-variable/noto-sans-sc';
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
   --font-heading: var(--font-sans);
-  --font-sans: 'Geist Variable', 'Noto Sans SC Variable', sans-serif;
+  --font-sans: 'Geist Variable', sans-serif;
   --color-success: var(--success);
   --color-success-foreground: var(--success-foreground);
   --color-rating: var(--rating);
   --color-info: var(--info);
+  --color-cover-scrim: var(--cover-scrim);
+  --color-cover-foreground: var(--cover-foreground);
+  --color-cover-muted-foreground: var(--cover-muted-foreground);
+  --color-cover-track: var(--cover-track);
+  --color-cover-play: var(--cover-play);
+  --color-cover-play-foreground: var(--cover-play-foreground);
   --color-library: var(--library);
   --color-library-foreground: var(--library-foreground);
   --color-library-accent: var(--library-accent);
@@ -161,7 +166,7 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: oklch(0.708 0 0);
-  --success: var(--color-emerald-600);
+  --success: var(--color-emerald-700);
   --success-foreground: var(--color-white);
   --library-accent: var(--color-violet-600);
   --library: var(--library-accent);
@@ -173,6 +178,13 @@
   --radius: 0.625rem;
   --scrollbar-thumb: oklch(0.708 0 0 / 55%);
   --scrollbar-thumb-hover: oklch(0.556 0 0 / 72%);
+  /* Cover overlays sit on artwork and stay theme-independent. */
+  --cover-scrim: rgb(0 0 0 / 0.45);
+  --cover-foreground: var(--color-white);
+  --cover-muted-foreground: rgb(255 255 255 / 0.75);
+  --cover-track: rgb(255 255 255 / 0.25);
+  --cover-play: rgb(0 0 0 / 0.8);
+  --cover-play-foreground: var(--color-white);
 }
 
 .dark {
@@ -191,6 +203,7 @@
   --accent: oklch(0.269 0 0);
   --accent-foreground: oklch(0.985 0 0);
   --destructive: oklch(0.704 0.191 22.216);
+  --destructive-foreground: oklch(0.145 0 0);
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.556 0 0);
@@ -202,7 +215,6 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
-  --library: var(--color-violet-500);
   --rating: var(--color-yellow-400);
   --info: var(--color-sky-400);
   --scrollbar-thumb: oklch(0.556 0 0 / 62%);
@@ -221,22 +233,27 @@
 @layer base {
   * {
     @apply border-border outline-ring/50;
+  }
+
+  :where(:not(.media-skin, .media-skin *)) {
     scrollbar-color: var(--scrollbar-thumb) transparent;
     scrollbar-width: thin;
   }
 
-  *::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
-  }
+  @supports not (scrollbar-width: thin) {
+    :where(:not(.media-skin, .media-skin *))::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
 
-  *::-webkit-scrollbar-thumb {
-    background-color: var(--scrollbar-thumb);
-    border-radius: 4px;
-  }
+    :where(:not(.media-skin, .media-skin *))::-webkit-scrollbar-thumb {
+      background-color: var(--scrollbar-thumb);
+      border-radius: 4px;
+    }
 
-  *::-webkit-scrollbar-thumb:hover {
-    background-color: var(--scrollbar-thumb-hover);
+    :where(:not(.media-skin, .media-skin *))::-webkit-scrollbar-thumb:hover {
+      background-color: var(--scrollbar-thumb-hover);
+    }
   }
 
   body {
@@ -270,30 +287,11 @@
 }
 
 @utility font-media {
-  font-family: var(
-    --media-font-family,
-    'Inter Variable',
-    Inter,
-    ui-sans-serif,
-    system-ui,
-    sans-serif
-  );
+  font-family: var(--media-font-family, var(--font-sans));
 }
 
 @custom-variant media-high-contrast {
   @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-    @slot;
-  }
-}
-
-@custom-variant media-5xs {
-  @container media-root (width >= theme(--container-media-5xs)) {
-    @slot;
-  }
-}
-
-@custom-variant media-max-5xs {
-  @container media-root (width < theme(--container-media-5xs)) {
     @slot;
   }
 }
@@ -310,20 +308,8 @@
   }
 }
 
-@custom-variant media-3xs {
-  @container media-root (width >= theme(--container-media-3xs)) {
-    @slot;
-  }
-}
-
 @custom-variant media-max-3xs {
   @container media-root (width < theme(--container-media-3xs)) {
-    @slot;
-  }
-}
-
-@custom-variant media-2xs {
-  @container media-root (width >= theme(--container-media-2xs)) {
     @slot;
   }
 }
@@ -334,32 +320,8 @@
   }
 }
 
-@custom-variant media-xs {
-  @container media-root (width >= theme(--container-media-xs)) {
-    @slot;
-  }
-}
-
-@custom-variant media-max-xs {
-  @container media-root (width < theme(--container-media-xs)) {
-    @slot;
-  }
-}
-
-@custom-variant media-360 {
-  @container media-root (width >= theme(--container-media-360)) {
-    @slot;
-  }
-}
-
 @custom-variant media-max-360 {
   @container media-root (width < theme(--container-media-360)) {
-    @slot;
-  }
-}
-
-@custom-variant media-sm {
-  @container media-root (width >= theme(--container-media-sm)) {
     @slot;
   }
 }
@@ -376,12 +338,6 @@
   }
 }
 
-@custom-variant media-max-md {
-  @container media-root (width < theme(--container-media-md)) {
-    @slot;
-  }
-}
-
 @custom-variant media-lg {
   @container media-root (width >= theme(--container-media-lg)) {
     @slot;
@@ -394,26 +350,8 @@
   }
 }
 
-@custom-variant media-xl {
-  @container media-root (width >= theme(--container-media-xl)) {
-    @slot;
-  }
-}
-
-@custom-variant media-max-xl {
-  @container media-root (width < theme(--container-media-xl)) {
-    @slot;
-  }
-}
-
 @custom-variant media-2xl {
   @container media-root (width >= theme(--container-media-2xl)) {
-    @slot;
-  }
-}
-
-@custom-variant media-max-2xl {
-  @container media-root (width < theme(--container-media-2xl)) {
     @slot;
   }
 }
@@ -474,17 +412,6 @@
 @utility focus-ring-media {
   outline: 2px solid transparent;
   outline-offset: -2px;
-}
-
-@utility mask-media-volume {
-  mask-repeat: no-repeat;
-  mask-position: 100% 0;
-  transition: mask-position var(--media-duration-instant) ease-out;
-}
-
-@utility mask-media-volume-open {
-  mask-image: linear-gradient(to right, transparent 10%, black 25%, black 100%);
-  mask-position: 0 0;
 }
 
 @utility nudge-media {

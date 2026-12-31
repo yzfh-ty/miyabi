@@ -20,14 +20,14 @@ func newPikPakLoginDrive(t *testing.T, handler http.HandlerFunc) *Drive {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	client := pikpak.NewWithBases(server.URL, server.URL)
-	d := &Drive{pikpak: client}
-	d.pikpakLogin.drive = d
+	d := newDrive(nil, map[string]*storageProvider{ProviderPikPak: newPikPakProvider(client)})
+	t.Cleanup(d.Close)
 	return d
 }
 
-func beginPikPakLogin(t *testing.T, d *Drive) PikPakLoginSession {
+func beginPikPakLogin(t *testing.T, d *Drive) LoginSession {
 	t.Helper()
-	session, err := d.BeginPikPakLogin(context.Background())
+	session, err := d.BeginLogin(context.Background(), ProviderPikPak)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestPikPakLoginStatusWaitsForAuthorization(t *testing.T) {
 		}
 	})
 	session := beginPikPakLogin(t, d)
-	status, err := d.PikPakLoginStatus(context.Background(), session.ID)
+	status, err := d.LoginStatus(context.Background(), ProviderPikPak, session.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,9 +79,9 @@ func TestPikPakLoginExpiresStaleSession(t *testing.T) {
 	})
 	session := beginPikPakLogin(t, d)
 	d.mu.Lock()
-	d.pikpakLogin.session.expiresAt = time.Now().Add(-time.Second)
+	d.providers[ProviderPikPak].session.expiresAt = time.Now().Add(-time.Second)
 	d.mu.Unlock()
-	status, err := d.PikPakLoginStatus(context.Background(), session.ID)
+	status, err := d.LoginStatus(context.Background(), ProviderPikPak, session.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestPikPakLoginReplacedSessionIsCanceled(t *testing.T) {
 	})
 	first := beginPikPakLogin(t, d)
 	beginPikPakLogin(t, d)
-	status, err := d.PikPakLoginStatus(context.Background(), first.ID)
+	status, err := d.LoginStatus(context.Background(), ProviderPikPak, first.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,10 +124,10 @@ func TestPikPakLoginStoresAuthorizedAccount(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	d.pikpak = pikpak.NewWithBases(server.URL, server.URL)
+	d.providers[ProviderPikPak] = newPikPakProvider(pikpak.NewWithBases(server.URL, server.URL))
 
 	session := beginPikPakLogin(t, d)
-	status, err := d.PikPakLoginStatus(t.Context(), session.ID)
+	status, err := d.LoginStatus(t.Context(), ProviderPikPak, session.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestPikPakLoginStoresAuthorizedAccount(t *testing.T) {
 	}
 
 	// Repeated polls after success must keep reporting the same account.
-	again, err := d.PikPakLoginStatus(t.Context(), session.ID)
+	again, err := d.LoginStatus(t.Context(), ProviderPikPak, session.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestPikPakLoginUnknownSessionExpires(t *testing.T) {
 	d := newPikPakLoginDrive(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, pikpakDeviceCodeResponse)
 	})
-	status, err := d.PikPakLoginStatus(context.Background(), "missing")
+	status, err := d.LoginStatus(context.Background(), ProviderPikPak, "missing")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,8 +186,7 @@ func TestPikPakSelectDirectoryMountsSource(t *testing.T) {
 		fmt.Fprint(w, `{"files":[]}`)
 	}))
 	t.Cleanup(server.Close)
-	d.pikpak = pikpak.NewWithBases(server.URL, server.URL)
-	d.providers[ProviderPikPak] = d.pikpak
+	d.providers[ProviderPikPak] = newPikPakProvider(pikpak.NewWithBases(server.URL, server.URL))
 	if err := d.saveAccountTokens(t.Context(), "pikpak-user", testTokens("pikpak"), ProviderPikPak); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +205,8 @@ func TestPikPakSelectDirectoryMountsSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if record.Provider != ProviderPikPak || record.Directory.ID != "folder-1" {
-		t.Fatalf("record = %+v", record)
+	source, ok, err := d.MountFor(t.Context(), "pikpak-user", "folder-1")
+	if err != nil || !ok || record.Provider != ProviderPikPak || source.Directory.ID != "folder-1" || source.Provider != ProviderPikPak {
+		t.Fatalf("record = %+v, mount = %+v ok=%t err=%v", record, source, ok, err)
 	}
 }

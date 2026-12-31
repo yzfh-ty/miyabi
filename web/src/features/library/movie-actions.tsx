@@ -1,13 +1,13 @@
-import { CaptionsIcon, InfoIcon, PencilIcon, PlayIcon, RefreshCwIcon } from 'lucide-react'
-import { useContext, useState } from 'react'
-import { toast } from 'sonner'
+import { CaptionsIcon, CopyIcon, InfoIcon, PencilIcon, PlayIcon, RefreshCwIcon, Trash2Icon } from 'lucide-react'
+import { useContext, useEffect, useId, useState } from 'react'
 
 import { describeApiError } from '@/api/client'
 import { useRescrapeLibraryMovie, type LibraryMovie } from '@/api/library'
-import { fetchMpvLink } from '@/api/play'
 import { InlineError } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
+import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { ContextMenuContent, ContextMenuItem } from '@/components/ui/context-menu'
+import { Spinner } from '@/components/ui/spinner'
 import {
   Dialog,
   DialogContent,
@@ -20,29 +20,44 @@ import { Input } from '@/components/ui/input'
 import { SubtitleDialog } from '@/features/library/subtitle-dialog'
 import { MovieDetailDialogContext } from '@/features/movie-detail/dialog-context'
 import { notifyTaskError, useNotifyScanTask } from '@/features/tasks/task-toast'
+import {
+  externalPlayerName,
+  externalPlayerPlayLabel,
+  launchExternalPlayer
+} from '@/lib/external-player'
 
 // Renders the context-menu content and its correction dialog. The ContextMenu
 // root/trigger live in the card so right-clicking the whole card opens it.
-export function LibraryMovieActions({ movie }: { movie: Pick<LibraryMovie, 'id' | 'code'> }) {
+export function LibraryMovieActions({
+  movie,
+  menuOpen,
+  onIdle,
+  onRemoveHistory
+}: {
+  movie: Pick<LibraryMovie, 'id' | 'code'>
+  menuOpen: boolean
+  onIdle: () => void
+  onRemoveHistory?: () => void
+}) {
   const openMovie = useContext(MovieDetailDialogContext)
-  const [correcting, setCorrecting] = useState(false)
-  const [managingSubtitles, setManagingSubtitles] = useState(false)
-  const [code, setCode] = useState(movie.code)
+  const [dialog, setDialog] = useState<'correction' | 'subtitles' | null>(null)
   const scrape = useRescrapeLibraryMovie(movie.id)
   const notifyScan = useNotifyScanTask()
   const busy = scrape.isPending
-  const [launchingMpv, setLaunchingMpv] = useState(false)
+  const [launchingExternal, setLaunchingExternal] = useState(false)
 
-  async function playWithMpv() {
-    if (launchingMpv) return
-    setLaunchingMpv(true)
+  // Menu selection closes the popup before dialogs and mutation callbacks finish.
+  useEffect(() => {
+    if (!menuOpen && !dialog && !busy && !launchingExternal) onIdle()
+  }, [menuOpen, dialog, busy, launchingExternal, onIdle])
+
+  async function playWithExternalPlayer() {
+    if (launchingExternal) return
+    setLaunchingExternal(true)
     try {
-      const { url } = await fetchMpvLink(movie.id)
-      window.location.href = url
-    } catch (error) {
-      toast.error('无法唤起 MPV', { description: describeApiError(error) })
+      await launchExternalPlayer(movie.id, movie.code)
     } finally {
-      setLaunchingMpv(false)
+      setLaunchingExternal(false)
     }
   }
 
@@ -70,77 +85,131 @@ export function LibraryMovieActions({ movie }: { movie: Pick<LibraryMovie, 'id' 
           disabled={busy}
           onClick={() => {
             scrape.reset()
-            setCode(movie.code)
-            setCorrecting(true)
+            setDialog('correction')
           }}
         >
           <PencilIcon />
           纠正番号
         </ContextMenuItem>
-        <ContextMenuItem onClick={() => setManagingSubtitles(true)}>
+        <ContextMenuItem onClick={() => setDialog('subtitles')}>
           <CaptionsIcon />
           字幕下载
         </ContextMenuItem>
-        <ContextMenuItem disabled={launchingMpv} onClick={() => void playWithMpv()}>
-          <PlayIcon />
-          使用 MPV 播放
+        <ContextMenuItem disabled={launchingExternal} onClick={() => void playWithExternalPlayer()}>
+          {externalPlayerName() ? <PlayIcon /> : <CopyIcon />}
+          {externalPlayerPlayLabel()}
         </ContextMenuItem>
-        <ContextMenuItem onClick={() => openMovie?.({ libraryId: movie.id })}>
+        <ContextMenuItem onClick={() => openMovie?.({ libraryId: movie.id, code: movie.code })}>
           <InfoIcon />
           查看详情
         </ContextMenuItem>
+        {onRemoveHistory ? (
+          <ContextMenuItem onClick={onRemoveHistory}>
+            <Trash2Icon />
+            删除观看记录
+          </ContextMenuItem>
+        ) : null}
       </ContextMenuContent>
-      <SubtitleDialog movie={movie} open={managingSubtitles} onOpenChange={setManagingSubtitles} />
-      <Dialog
-        open={correcting}
-        onOpenChange={open => {
-          if (!scrape.isPending) setCorrecting(open)
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>纠正番号</DialogTitle>
-            <DialogDescription>
-              当前番号：{movie.code}。保存后会重新刮削，并在后续同步与重建时沿用纠正结果。
-            </DialogDescription>
-          </DialogHeader>
-          <form
-            className="space-y-6"
-            onSubmit={event => {
-              event.preventDefault()
-              if (busy || !code.trim() || code.trim() === movie.code) return
-              scrape.mutate(code.trim(), {
-                onSuccess: task => {
-                  setCorrecting(false)
-                  notifyScan(task)
-                }
-              })
-            }}
-          >
+      {dialog === 'subtitles' ? (
+        <SubtitleDialog movie={movie} onClosed={() => setDialog(null)} />
+      ) : null}
+      {dialog === 'correction' ? (
+        <CorrectionDialog movie={movie} scrape={scrape} onClosed={() => setDialog(null)} />
+      ) : null}
+    </>
+  )
+}
+
+function CorrectionDialog({
+  movie,
+  scrape,
+  onClosed
+}: {
+  movie: Pick<LibraryMovie, 'id' | 'code'>
+  scrape: ReturnType<typeof useRescrapeLibraryMovie>
+  onClosed: () => void
+}) {
+  const [open, setOpen] = useState(true)
+  const codeId = useId()
+  const [code, setCode] = useState(movie.code)
+  const [codeError, setCodeError] = useState<string | null>(null)
+  const notifyScan = useNotifyScanTask()
+  const busy = scrape.isPending
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={next => {
+        if (!busy) setOpen(next)
+      }}
+      onOpenChangeComplete={next => {
+        if (!next) onClosed()
+      }}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>纠正番号</DialogTitle>
+          <DialogDescription>
+            当前番号：{movie.code}。保存后会重新刮削，并在后续同步与重建时沿用纠正结果。
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          className="space-y-6"
+          onSubmit={event => {
+            event.preventDefault()
+            if (busy) return
+            const trimmed = code.trim()
+            if (!trimmed) {
+              setCodeError('番号不能为空')
+              return
+            }
+            if (trimmed === movie.code) {
+              setCodeError('番号未变化，无需保存')
+              return
+            }
+            setCodeError(null)
+            scrape.mutate(trimmed, {
+              onSuccess: task => {
+                setOpen(false)
+                notifyScan(task)
+              }
+            })
+          }}
+        >
+          <Field data-invalid={Boolean(codeError)}>
+            <FieldLabel htmlFor={codeId}>新番号</FieldLabel>
             <Input
+              id={codeId}
               value={code}
-              onChange={event => setCode(event.target.value)}
+              onChange={event => {
+                setCode(event.target.value)
+                setCodeError(null)
+              }}
               maxLength={120}
               disabled={scrape.isPending}
+              aria-invalid={Boolean(codeError)}
+              aria-describedby={codeError ? `${codeId}-error` : undefined}
               autoFocus
             />
-            {scrape.error ? <InlineError>{describeApiError(scrape.error)}</InlineError> : null}
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={scrape.isPending}
-                onClick={() => setCorrecting(false)}
-              >
-                取消
-              </Button>
-              <Button type="submit" disabled={busy || !code.trim() || code.trim() === movie.code}>
-                {scrape.isPending ? '提交中…' : '保存并重新刮削'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </>
+            {codeError ? <FieldError id={`${codeId}-error`}>{codeError}</FieldError> : null}
+          </Field>
+          {scrape.error ? <InlineError>{describeApiError(scrape.error)}</InlineError> : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={scrape.isPending}
+              onClick={() => setOpen(false)}
+            >
+              取消
+            </Button>
+            <Button type="submit" disabled={busy}>
+              {scrape.isPending ? <Spinner data-icon="inline-start" /> : null}
+              保存并重新刮削
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }

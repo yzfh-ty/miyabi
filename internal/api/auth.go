@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -141,19 +140,8 @@ func extractToken(c *gin.Context) string {
 	return token
 }
 
-func sameOriginMiddleware() gin.HandlerFunc {
-	protection := http.NewCrossOriginProtection()
-	return func(c *gin.Context) {
-		if err := protection.Check(c.Request); err != nil {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "不允许跨来源修改请求", "code": "CROSS_ORIGIN_DENIED"})
-			return
-		}
-		c.Next()
-	}
-}
-
 func setAuthCookie(c *gin.Context, token string, maxAge int) {
-	secure := c.Request.TLS != nil || strings.EqualFold(c.Request.Header.Get("X-Forwarded-Proto"), "https")
+	secure := isHTTPS(c)
 	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(cookieAuthToken, token, maxAge, "/", "", secure, true)
 }

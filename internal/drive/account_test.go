@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -19,33 +18,12 @@ func TestAccountsAndStatus(t *testing.T) {
 	if !accounts[0].Connected || accounts[0].Account == nil || accounts[0].Account.ID != testSource.AccountID {
 		t.Fatalf("account status = %+v", accounts[0])
 	}
-	if accounts[0].Directory == nil || accounts[0].Directory.ID != testSource.Directory.ID {
-		t.Fatalf("account directory = %+v", accounts[0].Directory)
+	if len(accounts[0].Directories) != 1 || accounts[0].Directories[0].ID != testSource.Directory.ID {
+		t.Fatalf("account directories = %+v", accounts[0].Directories)
 	}
 	status, err := d.AccountStatusFor(t.Context(), testSource.AccountID)
 	if err != nil || !status.Connected || status.Account == nil || status.Account.ID != testSource.AccountID {
 		t.Fatalf("status = %+v err=%v", status, err)
-	}
-}
-
-func TestRateLimitedAccountKeepsSavedMountsUntilProfileRecovers(t *testing.T) {
-	d, client := mountedTestDrive(t)
-	ctx := t.Context()
-	staging := domain.LibraryDirectory{ID: "200", Path: "/staging"}
-	if err := d.saveAccountMount(ctx, testSource.AccountID, mountRecord{AccountID: testSource.AccountID, LibraryDirectory: testSource.Directory}, staging); err != nil {
-		t.Fatal(err)
-	}
-	client.account = func(context.Context, string) (pan.Account, error) {
-		return pan.Account{}, domain.E(domain.KindRateLimited, "upstream limit", nil)
-	}
-	status, err := d.AccountStatusFor(ctx, testSource.AccountID)
-	if err != nil || !status.RateLimited || status.Account != nil || status.Directory == nil || *status.Directory != testSource.Directory || status.DownloadDirectory == nil || *status.DownloadDirectory != staging {
-		t.Fatalf("rate-limited status = %+v, err = %v", status, err)
-	}
-	client.account = nil
-	status, err = d.AccountStatusFor(ctx, testSource.AccountID)
-	if err != nil || !status.Connected || status.RateLimited || status.Account == nil {
-		t.Fatalf("recovered status = %+v, err = %v", status, err)
 	}
 }
 
@@ -64,7 +42,7 @@ func TestAccountStatusForCachesProfile(t *testing.T) {
 	d.now = func() time.Time { return base }
 
 	first, err := d.AccountStatusFor(ctx, testSource.AccountID)
-	if err != nil || calls != 1 || first.Directory == nil {
+	if err != nil || calls != 1 || len(first.Directories) != 1 {
 		t.Fatalf("first status = %+v calls=%d err=%v", first, calls, err)
 	}
 	if _, err := d.AccountStatusFor(ctx, testSource.AccountID); err != nil || calls != 1 {
@@ -76,22 +54,38 @@ func TestAccountStatusForCachesProfile(t *testing.T) {
 		t.Fatalf("expired status calls = %d err=%v", calls, err)
 	}
 
-	// Clearing the mount must not leave the old directory in the cached profile.
+	// Mount changes patch the cached profile's directories without refetching
+	// the unchanged account identity and space usage from the provider.
 	if err := d.ClearDirectoryForAccount(ctx, testSource.AccountID); err != nil {
 		t.Fatal(err)
 	}
 	status, err := d.AccountStatusFor(ctx, testSource.AccountID)
-	if err != nil || calls != 3 || status.Directory != nil {
-		t.Fatalf("invalidated status = %+v calls=%d err=%v", status, calls, err)
+	if err != nil || calls != 2 || len(status.Directories) != 0 {
+		t.Fatalf("cleared status = %+v calls=%d err=%v", status, calls, err)
+	}
+	client.list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		return directoryPage(testSource.Directory), nil
+	}
+	if _, err := d.SetMountsForAccount(ctx, testSource.AccountID, []string{testSource.Directory.ID}); err != nil {
+		t.Fatal(err)
+	}
+	status, err = d.AccountStatusFor(ctx, testSource.AccountID)
+	if err != nil || calls != 2 || len(status.Directories) != 1 || status.Directories[0] != testSource.Directory {
+		t.Fatalf("remounted status = %+v calls=%d err=%v", status, calls, err)
 	}
 }
 
-func TestStoreAccountStatusDropsStaleGeneration(t *testing.T) {
+func TestStoreAccountStatusUsesPerAccountGeneration(t *testing.T) {
 	d := newTestDrive(t, &stubClient{})
-	generation := d.accountStatusCacheGeneration()
+	generation := d.accountStatusGeneration("B")
 	d.invalidateAccountStatus("A")
-	d.storeAccountStatus("A", AccountStatus{AccountID: "A", Connected: true}, generation)
-	if _, ok := d.cachedAccountStatus("A"); ok {
+	d.storeAccountStatus("B", AccountStatus{AccountID: "B", Connected: true}, generation)
+	if status, ok := d.cachedAccountStatus("B"); !ok || !status.Connected {
+		t.Fatal("invalidating account A dropped account B's status")
+	}
+	d.invalidateAccountStatus("B")
+	d.storeAccountStatus("B", AccountStatus{AccountID: "B", Connected: true}, generation)
+	if _, ok := d.cachedAccountStatus("B"); ok {
 		t.Fatal("status from before an invalidation was cached")
 	}
 }

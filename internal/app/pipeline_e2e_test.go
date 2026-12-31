@@ -74,7 +74,7 @@ func TestRepeatedScanReusesActiveWorkAndPreservesCompleteExports(t *testing.T) {
 	f.runQueue(t)
 	before := maps.Clone(f.catalogue.calls)
 	stamp := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	dir := filepath.Join(f.embyDir, "Miyabi", "ABP", "ABP-123")
+	dir := filepath.Join(f.embyDir, "ABP", "ABP-123")
 	files := []string{"ABP-123.nfo", "ABP-123.strm", "poster.jpg", "fanart.jpg"}
 	for _, name := range files {
 		if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {
@@ -185,7 +185,8 @@ func (drive *fakeDrive) List(_ context.Context, _ string, directoryID string, of
 	if offset > len(entries) {
 		offset = len(entries)
 	}
-	return pan.FilePage{Files: entries[offset:end], Path: path, Total: len(entries), HasMore: end < len(entries)}, nil
+	hasMore := end < len(entries)
+	return pan.FilePage{Files: entries[offset:end], Path: path, Total: len(entries), HasMore: &hasMore}, nil
 }
 
 func (drive *fakeDrive) Info(_ context.Context, _ string, id string) (pan.FileInfo, error) {
@@ -458,13 +459,13 @@ func TestPipelineScansScrapesAndWritesSidecarsEndToEnd(t *testing.T) {
 	}
 
 	// Sidecars land in the local Emby directory under prefix bucket
-	embyMovieDir := filepath.Join(fixture.embyDir, "Miyabi", "ABP", "ABP-123")
+	embyMovieDir := filepath.Join(fixture.embyDir, "ABP", "ABP-123")
 	strmBytes, err := os.ReadFile(filepath.Join(embyMovieDir, "ABP-123.strm"))
 	if err != nil {
 		t.Fatalf("local strm file not found: %v", err)
 	}
-	if !strings.Contains(string(strmBytes), "/api/strm/play/101") {
-		t.Fatalf("strm content unexpected: %s", string(strmBytes))
+	if export.ParseSTRMFileID(string(strmBytes)) != domain.FileReference(fixture.source.AccountID, video.ID) {
+		t.Fatal("exported STRM did not identify the source account and video")
 	}
 
 	nfoBytes, err := os.ReadFile(filepath.Join(embyMovieDir, "ABP-123.nfo"))
@@ -482,9 +483,9 @@ func TestPipelineScansScrapesAndWritesSidecarsEndToEnd(t *testing.T) {
 		t.Fatalf("nfo references = poster %q fanart %q actors %d tags %d studio %+v", doc.Poster(), doc.Fanart, len(doc.Actors), len(doc.Tags), doc.Studio)
 	}
 	posterBytes, err := os.ReadFile(filepath.Join(embyMovieDir, "poster.jpg"))
-	poster, err2 := fixture.images.ReadURL(artwork.Fanart)
+	poster, err2 := fixture.images.ReadURL(artwork.Poster)
 	if err != nil || err2 != nil || !bytes.Equal(poster, posterBytes) {
-		t.Fatalf("Emby primary image differs from the full cover: %v, %v", err, err2)
+		t.Fatalf("local poster differs from cached poster: %v, %v", err, err2)
 	}
 
 	// The scan workflow reports the metadata chain as complete.
@@ -535,7 +536,7 @@ func TestPipelineScansScrapesAndWritesSidecarsEndToEnd(t *testing.T) {
 	}
 }
 
-func TestPipelineUsesNFOCodeButScrapesCatalogueMetadata(t *testing.T) {
+func TestPipelineScrapesCatalogueMetadataWithoutCloudNFORead(t *testing.T) {
 	fixture := newPipelineFixture(t)
 	ctx := t.Context()
 	fixture.addCatalogueMovie(fixtureDetail())
@@ -578,8 +579,8 @@ func TestPipelineUsesNFOCodeButScrapesCatalogueMetadata(t *testing.T) {
 		t.Fatalf("movie from NFO = %+v actors %d", record, len(record.Edges.Actors))
 	}
 
-	if len(fixture.drive.reads) != 1 || fixture.drive.reads[0] != "pc-104" {
-		t.Fatalf("only the scan should read the NFO; reads = %v", fixture.drive.reads)
+	if len(fixture.drive.reads) != 0 {
+		t.Fatalf("cloud scan must not read NFO contents; reads = %v", fixture.drive.reads)
 	}
 	calls := maps.Clone(fixture.catalogue.calls)
 	doc.Title = "Edited remote title"
@@ -593,8 +594,8 @@ func TestPipelineUsesNFOCodeButScrapesCatalogueMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.runQueue(t)
-	if !maps.Equal(fixture.catalogue.calls, calls) || len(fixture.drive.reads) != 1 {
-		t.Fatalf("rescan of unchanged video caused redundant scraping or NFO read: calls=%v reads=%v", fixture.catalogue.calls, fixture.drive.reads)
+	if !maps.Equal(fixture.catalogue.calls, calls) || len(fixture.drive.reads) != 0 {
+		t.Fatalf("rescan caused redundant scraping or NFO read: calls=%v reads=%v", fixture.catalogue.calls, fixture.drive.reads)
 	}
 }
 
@@ -612,7 +613,7 @@ func TestPipelineMarksMovieFailedWhenCatalogueLacksIt(t *testing.T) {
 		t.Fatalf("executed %v", executed)
 	}
 	scrapes := fixture.tasksOfType(t, "scrape")
-	if len(scrapes) != 1 || scrapes[0].Status != task.StatusFailed || !strings.Contains(domain.ValueOrZero(scrapes[0].Error), "ZZZ-999") {
+	if len(scrapes) != 1 || scrapes[0].Status != task.StatusFailed || domain.ValueOrZero(scrapes[0].Error) != "内部服务错误" {
 		t.Fatalf("scrape task = %+v", scrapes)
 	}
 	record, err := fixture.store.Client.Movie.Query().Where(movie.CodeEQ("ZZZ-999")).Only(ctx)
@@ -663,22 +664,18 @@ func TestPipelineRemovesMovieWhenDeletedFrom115(t *testing.T) {
 		t.Fatalf("initial movie states = %+v", states)
 	}
 
-	// 2. User deletes the file directly from 115
+	// 2. User deletes the movie folder directly from 115
 	fixture.drive.mu.Lock()
+	delete(fixture.drive.dirs, "11")
 	delete(fixture.drive.files, "101")
-	delete(fixture.drive.contents, "101")
 	fixture.drive.mu.Unlock()
 
-	// Three stable full scans confirm a large disappearance before reconciliation.
-	for pass := 1; pass <= 3; pass++ {
-		if _, err := fixture.library.StartScan(ctx); err != nil {
-			t.Fatal(err)
-		}
-		fixture.runQueue(t)
-		if pass < 3 && fixture.store.Client.File.Query().CountX(ctx) != 1 {
-			t.Fatalf("file cleared after only %d scans", pass)
-		}
+	// 3. User clicks "Scan Media Library"
+	if _, err := fixture.library.StartScan(ctx); err != nil {
+		t.Fatal(err)
 	}
+	fixture.runQueue(t)
+
 	// 4. Verify library movies page
 	page, err = fixture.library.Movies(ctx, 1, 20)
 	if err != nil || page.Total != 0 || len(page.Movies) != 0 {
@@ -735,70 +732,15 @@ func (f fixtureMetadata) Fallback(ctx context.Context, ref domain.MovieRef) (dom
 	return f.Resolve(ctx, ref)
 }
 
-func TestPaired115SourcePublishesSTRMBeforeScraping(t *testing.T) {
-	f := newPipelineFixture(t)
-	ctx := t.Context()
-	f.drive.addDirectory("20", "0", "Staging")
-	if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "10", "20"); err != nil {
-		t.Fatal(err)
-	}
-	f.drive.addDirectory("11", "10", "ZZZ-999")
-	f.drive.addFile("101", "11", "ZZZ-999.mp4", 2<<30, []byte("video"))
-	f.runQueue(t)
-	filename := filepath.Join(export.EmbyMovieDir(f.embyDir, "ZZZ-999"), "ZZZ-999.strm")
-	body, err := os.ReadFile(filename)
-	if err != nil || export.ParseSTRMFileID(string(body)) != "101" {
-		t.Fatalf("missing STRM after metadata lookup failed: %v", err)
-	}
-	film := f.store.Client.Movie.Query().Where(movie.CodeEQ("ZZZ-999")).OnlyX(ctx)
-	if film.ScrapeStatus != movie.ScrapeStatusFailed {
-		t.Fatalf("scrape status = %s", film.ScrapeStatus)
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(filename), "ZZZ-999.nfo")); !os.IsNotExist(err) {
-		t.Fatalf("metadata should remain pending after lookup failure: %v", err)
-	}
-	stamp := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	if err := os.Chtimes(filename, stamp, stamp); err != nil {
-		t.Fatal(err)
-	}
-	detail := fixtureDetail()
-	detail.Code = "ZZZ-999"
-	f.addCatalogueMovie(detail)
-	if _, err := f.library.RescrapeMovie(ctx, film.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	f.runQueue(t)
-	if _, err := os.Stat(filepath.Join(filepath.Dir(filename), "ZZZ-999.nfo")); err != nil {
-		t.Fatal(err)
-	}
-	if info, err := os.Stat(filename); err != nil || !info.ModTime().Equal(stamp) {
-		t.Fatalf("successful metadata scrape rewrote the existing STRM: %v", err)
-	}
-}
-
 func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	f := newPipelineFixture(t)
 	ctx := t.Context()
 	lib := library.New(f.store.Client, f.driveService, f.tasks, f.images, library.Options{ExportManager: export.NewManager(export.Config{EmbyDir: f.embyDir, PublicURL: "http://localhost:8080"})})
-	f.drive.addDirectory("20", "0", "Staging")
+
 	f.drive.addDirectory("30", "0", "Imported")
 	f.drive.addDirectory("31", "30", "Film")
 	f.drive.addDirectory("40", "0", "Second")
 	f.drive.addFile("401", "40", "Movie.mp4", 1, []byte("v"))
-	for _, pair := range [][]string{{"30", "31"}, {"31", "30"}, {"30", "30"}} {
-		if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", pair, nil); err == nil {
-			t.Fatal("overlapping import roots accepted", pair)
-		}
-	}
-	for _, id := range []string{"10", "20"} {
-		if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "10", "20", id); err == nil {
-			t.Fatalf("overlap accepted for %s", id)
-		}
-	}
-	if _, err := f.driveService.SelectDirectoryForAccount(ctx, f.source.AccountID, "31", "20", "30"); err == nil {
-		t.Fatal("ancestor accepted")
-	}
-
 	f.drive.addFile("302", "31", "Movie.mkv", 1, []byte("v"))
 	f.drive.addFile("303", "31", "Movie.mp4", 1, []byte("v"))
 	f.drive.addFile("304", "31", "Movie.nfo", 3, []byte("nfo"))
@@ -806,7 +748,10 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	f.drive.mu.Lock()
 	delete(f.drive.contents, "pc-305")
 	f.drive.mu.Unlock()
-	if _, err := f.driveService.BindDirectories(ctx, f.source.AccountID, "10", "20", []string{"30", "40"}, nil); err != nil {
+	if _, err := f.driveService.SetLibraryMounts(ctx, f.source.AccountID, []string{"10", "30"}, "30"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.driveService.SetLibraryMounts(ctx, f.source.AccountID, []string{"10", "30", "40"}, "40"); err != nil {
 		t.Fatal(err)
 	}
 	run := func(wantFailure bool) {
@@ -860,8 +805,30 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	if len(f.tasksOfType(t, "scrape")) != 0 {
 		t.Fatal("pre-scraped import queued online scraping")
 	}
-	if _, _, err = f.driveService.OpenFileSource(ctx, "100", "30"); err != nil {
+	_, source, err := f.driveService.OpenFileSource(ctx, "100", "30")
+	if err != nil {
 		t.Fatal(err)
+	}
+	f.drive.addFile("306", "31", "New.mp4", 1, []byte("v"))
+	f.drive.addFile("307", "31", "New.zh-CN.srt", 3, []byte("new"))
+	if err := ent.WithTx(ctx, f.store.Client, func(tx *ent.Tx) error {
+		_, err := lib.EnqueueTargetedScan(ctx, tx, source, "306", 1, "NEW-001")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := f.tasks.Queue().Claim(ctx, []tasks.Kind{tasks.KindScan})
+	if err != nil || job == nil {
+		t.Fatal("missing targeted scan", err)
+	}
+	if err := lib.Scan(ctx, *job); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.tasks.Queue().Finish(ctx, job.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "New.zh-CN.srt")); err != nil || string(data) != "new" {
+		t.Fatal("missing single-file download subtitle", err)
 	}
 	f.drive.addDirectory("31", "30", "Renamed")
 	run(false)
@@ -876,31 +843,17 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	if _, err := os.Stat(second); err != nil {
 		t.Fatal(err)
 	}
-	legacy := "30"
-	if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", nil, &legacy); err != nil {
-		t.Fatal(err)
+	link, err := os.ReadFile(second)
+	if err != nil || export.ParseSTRMFileID(string(link)) != domain.FileReference("100", "401") {
+		t.Fatal("missing account-scoped STRM", err)
 	}
-	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "40"); err != nil {
-		t.Fatal("legacy save dropped second root", err)
-	}
-	if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", []string{"40"}, nil); err != nil {
+	if _, err := f.driveService.SetMountsForAccount(ctx, "100", []string{"10", "40"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "30"); !errors.Is(err, drive.ErrSourceChanged) {
 		t.Fatal("unbound root remained playable", err)
 	}
-	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "40"); err != nil {
-		t.Fatal(err)
+	if _, source, err := f.driveService.OpenFileSource(ctx, "100", "40"); err != nil || !source.Directory.Prescraped {
+		t.Fatal("resaving mounts dropped import mode", err)
 	}
-	if _, err := f.driveService.BindDirectories(ctx, "100", "10", "20", []string{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := f.driveService.OpenFileSource(ctx, "100", "40"); !errors.Is(err, drive.ErrSourceChanged) {
-		t.Fatal("empty selection retained a root", err)
-	}
-}
-
-func (catalogue *fakeCatalogue) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
-	catalogue.count("tags")
-	return []domain.TagCategory{}, nil
 }

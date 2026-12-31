@@ -8,7 +8,6 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
-	"github.com/ppxb/miyabi/internal/syncx"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -32,12 +31,7 @@ type Library interface {
 	EnqueueTargetedScan(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, targetID string, offlineTaskID int, code string) (int, error)
 }
 
-// EnabledSources supplies the enabled cloud sources for periodic staging
-// organization. It is optional; when nil the service falls back to every
-// mounted account.
-type EnabledSources func(context.Context) ([]domain.LibrarySource, error)
-
-// Service coordinates 115 offline download submissions, remote polling, and indexing transitions.
+// Service coordinates offline download submissions, remote polling, and indexing transitions.
 type Service struct {
 	database  *ent.Client
 	catalogue Catalogue
@@ -52,22 +46,17 @@ type Service struct {
 	now           func() time.Time
 	policy        recoveryPolicy
 	wake          chan struct{}
-	stagingMu     sync.Mutex
-	stagingLocks  map[string]*syncx.ContextLock
-	enabled       EnabledSources
 	// rootCtx bounds background metadata warmups to the service lifetime.
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
+	warmMu     sync.Mutex
+	warming    map[string]bool
 	warmers    sync.WaitGroup
 }
 
 // New creates a new offline download management service. metadata prewarms the
 // scrape cache when a movie is added to the drive; nil disables prewarming.
-func New(database *ent.Client, catalogue Catalogue, drive *drive.Drive, tasks *tasks.Service, library Library, metadata MetadataWarmer, submitTimeout time.Duration, enabled ...EnabledSources) *Service {
-	var enabledSources EnabledSources
-	if len(enabled) > 0 {
-		enabledSources = enabled[0]
-	}
+func New(database *ent.Client, catalogue Catalogue, drive *drive.Drive, tasks *tasks.Service, library Library, metadata MetadataWarmer, submitTimeout time.Duration) *Service {
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Service{
 		database:  database,
@@ -80,10 +69,9 @@ func New(database *ent.Client, catalogue Catalogue, drive *drive.Drive, tasks *t
 		submitTimeout: submitTimeout,
 		now:           time.Now,
 		wake:          make(chan struct{}, 1),
-		stagingLocks:  make(map[string]*syncx.ContextLock),
-		enabled:       enabledSources,
 		rootCtx:       rootCtx,
 		rootCancel:    rootCancel,
+		warming:       make(map[string]bool),
 		policy: recoveryPolicy{
 			zeroProgressTimeout: 15 * time.Minute,
 			stalledTimeout:      30 * time.Minute,
@@ -95,38 +83,15 @@ func New(database *ent.Client, catalogue Catalogue, drive *drive.Drive, tasks *t
 
 // Close cancels in-flight metadata warmups and waits for them to finish.
 func (service *Service) Close() {
+	service.warmMu.Lock()
 	service.rootCancel()
+	service.warmMu.Unlock()
 	service.warmers.Wait()
 }
 
 // Pending signals the periodic sync after a submission or control operation
 // changes remote state, so progress is observed without waiting for the tick.
 func (service *Service) Pending() <-chan struct{} { return service.wake }
-
-// OrganizeStaging is the periodic entry point that organizes manually added
-// videos in every configured 115 staging directory. It is safe to run on an
-// interval and no-ops when no staging directory has new qualifying videos.
-func (service *Service) OrganizeStaging(ctx context.Context) error {
-	return service.organizeStagingSources(ctx)
-}
-
-// lockStaging serializes the periodic staging organizer with the account's
-// offline sync so an in-flight download or its completion cannot race the
-// organizer on the same account. The lock is held across the read of active
-// downloads, the cloud move, and the index write.
-func (service *Service) lockStaging(ctx context.Context, accountID string) (func(), error) {
-	service.stagingMu.Lock()
-	lock := service.stagingLocks[accountID]
-	if lock == nil {
-		lock = &syncx.ContextLock{}
-		service.stagingLocks[accountID] = lock
-	}
-	service.stagingMu.Unlock()
-	if err := lock.Lock(ctx); err != nil {
-		return nil, err
-	}
-	return lock.Unlock, nil
-}
 
 func (service *Service) wakeSync() {
 	select {

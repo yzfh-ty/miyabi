@@ -1,7 +1,11 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -11,7 +15,7 @@ import (
 func bindJSON[T any](c *gin.Context) (T, bool) {
 	var target T
 	if err := c.ShouldBindJSON(&target); err != nil {
-		c.Error(badRequest(err))
+		c.Error(bindingError(err))
 		return target, false
 	}
 	return target, true
@@ -22,7 +26,7 @@ func bindJSON[T any](c *gin.Context) (T, bool) {
 func bindQuery[T any](c *gin.Context) (T, bool) {
 	var target T
 	if err := c.ShouldBindQuery(&target); err != nil {
-		c.Error(badRequest(err))
+		c.Error(bindingError(err))
 		return target, false
 	}
 	return target, true
@@ -33,7 +37,7 @@ func bindQuery[T any](c *gin.Context) (T, bool) {
 func bindURI[T any](c *gin.Context) (T, bool) {
 	var target T
 	if err := c.ShouldBindUri(&target); err != nil {
-		c.Error(badRequest(err))
+		c.Error(bindingError(err))
 		return target, false
 	}
 	return target, true
@@ -69,7 +73,28 @@ func respondWithStatus(c *gin.Context, status int, value any, err error) {
 		c.Writer.WriteHeaderNow()
 		return
 	}
+	if signer := imageSignerFor(c); signer != nil {
+		value = signer.signResponse(value)
+	}
 	c.JSON(status, value)
+}
+
+const imageSignerContextKey = "miyabi.imageSigner"
+
+func imageSigningMiddleware(signer *ImageSigner) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Set(imageSignerContextKey, signer)
+		c.Next()
+	}
+}
+
+func imageSignerFor(c *gin.Context) *ImageSigner {
+	value, ok := c.Get(imageSignerContextKey)
+	if !ok {
+		return nil
+	}
+	signer, _ := value.(*ImageSigner)
+	return signer
 }
 
 // noStore returns a middleware setting Cache-Control: no-store header.
@@ -78,4 +103,31 @@ func noStore() gin.HandlerFunc {
 		c.Header("Cache-Control", "no-store")
 		c.Next()
 	}
+}
+
+// writeCachedImage writes body with a content-hash ETag and a private
+// Cache-Control max-age, answering a matching If-None-Match with 304.
+func writeCachedImage(c *gin.Context, body []byte, contentType string, maxAge int) {
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:]) + `"`
+	c.Header("ETag", etag)
+	c.Header("Cache-Control", "private, max-age="+strconv.Itoa(maxAge))
+	if etagMatches(c.Request.Header.Values("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	c.Data(http.StatusOK, contentType, body)
+}
+
+// etagMatches applies the weak comparison If-None-Match requires.
+func etagMatches(headers []string, etag string) bool {
+	for _, header := range headers {
+		for _, candidate := range strings.Split(header, ",") {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "*" || candidate == etag || strings.TrimPrefix(candidate, "W/") == etag {
+				return true
+			}
+		}
+	}
+	return false
 }

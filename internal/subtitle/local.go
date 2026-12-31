@@ -2,14 +2,12 @@ package subtitle
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
@@ -70,7 +68,7 @@ func (s *Service) exportMovieTargets(code string) []subtitlemeta.Target {
 	}
 	var stems []string
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".strm") {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".strm") || !export.GeneratedExportName(entry.Name(), nfo.FileStem(code)) {
 			continue
 		}
 		stems = append(stems, strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name())))
@@ -89,20 +87,20 @@ func (s *Service) exportMovieTargets(code string) []subtitlemeta.Target {
 	return out
 }
 
-func copySubtitle(source, destination string) error {
-	if source == destination || sameContent(source, destination) {
-		return nil
+// Only a subtitle with an explicit, matching part may accompany a disc.
+func (s *Service) exportTarget(code, name string) (subtitlemeta.Target, bool) {
+	targets := s.exportMovieTargets(code)
+	if len(targets) == 0 {
+		return subtitlemeta.Target{}, false
 	}
-	if _, err := os.Lstat(destination); err == nil {
-		if validSubtitle(destination, subtitlemeta.Format(filepath.Ext(destination))) {
-			return fmt.Errorf("字幕目标已存在，保留原文件: %s", destination)
-		}
-		// Keep invalid files for inspection instead of overwriting user data.
-		if err := os.Rename(destination, destination+".invalid-"+fmt.Sprint(time.Now().UnixNano())); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
+	if !discTargets(targets) {
+		return targets[0], subtitlePartNumber(name, code) == 0
 	}
-	return copyFile(source, destination)
+	part := subtitlePartNumber(name, code)
+	for _, target := range targets {
+		if part != 0 && part == subtitlePartNumber(target.Stem, code) {
+			return target, true
+		}
+	}
+	return subtitlemeta.Target{}, false
 }

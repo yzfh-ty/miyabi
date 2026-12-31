@@ -3,9 +3,12 @@ package scrape
 import (
 	"context"
 
+	actorprofiles "github.com/ppxb/miyabi/internal/actors"
+	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
+	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -25,7 +28,11 @@ func ExportLocalMovie(ctx context.Context, db *ent.Client, embyDir, publicURL, s
 	}
 	videos := make([]pan.File, 0, len(record.Edges.Files))
 	for _, f := range record.Edges.Files {
-		videos = append(videos, pan.File{ID: f.FileID, Name: f.Name, Size: f.Size, PickCode: f.PickCode})
+		id := f.FileID
+		if f.AccountID != domain.LocalAccountID {
+			id = domain.FileReference(f.AccountID, id)
+		}
+		videos = append(videos, pan.File{ID: id, Name: f.Name, Size: f.Size, PickCode: f.PickCode})
 	}
 	var posterBytes, fanartBytes []byte
 	artwork := MovieArtwork(record)
@@ -44,4 +51,15 @@ func ExportLocalMovie(ctx context.Context, db *ent.Client, embyDir, publicURL, s
 		return false, err
 	}
 	return export.WriteMedia(export.Config{EmbyDir: embyDir, PublicURL: publicURL, STRMToken: strmToken}, record.Code, doc, videos, posterBytes, fanartBytes)
+}
+
+// canonicalExportDocument returns an export-only copy of doc; the caller's
+// document (persisted as movie metadata) is never rewritten.
+func canonicalExportDocument(ctx context.Context, db *ent.Client, movieID int, doc nfo.Movie) (nfo.Movie, error) {
+	actors, err := actorprofiles.CanonicalActors(ctx, db, movieID, doc.Actors)
+	if err != nil {
+		return nfo.Movie{}, err
+	}
+	doc.Actors = actors
+	return doc, nil
 }

@@ -6,14 +6,17 @@ import { toast } from 'sonner'
 
 import { ApiError, apiPost, describeApiError, isPanUnauthorized } from '@/api/client'
 import { createAppQueryClient } from '@/api/query-client'
+import { settingsKeys } from '@/api/keys'
 import { panKeys } from '@/api/pan'
 import { libraryKeys } from '@/api/library'
+
+const accountKey = panKeys.accountStatus('fixture')
 
 function clientFixture() {
   const client = createAppQueryClient()
   onTestFinished(() => client.clear())
-  client.setQueryData(panKeys.account, { connected: true })
-  client.setQueryData(libraryKeys.movies(1), [])
+  client.setQueryData(accountKey, { connected: true })
+  client.setQueryData(libraryKeys.browse({ page: 1 }), [])
   return client
 }
 
@@ -57,6 +60,23 @@ test('API errors preserve business codes and distinguish app auth from 115 auth'
   assert.equal(isPanUnauthorized(new ApiError('Unknown 401', 401)), false)
 })
 
+test('JavDB captcha-required errors immediately mark the status unauthenticated', async () => {
+  const client = clientFixture()
+  client.setQueryData(settingsKeys.javdbStatus, { configured: true, authenticated: true })
+  await assert.rejects(
+    client.fetchQuery({
+      queryKey: ['javdb-category-failure'],
+      queryFn: async () => {
+        throw new ApiError('captcha required', 401, 'JAVDB_CAPTCHA_REQUIRED')
+      }
+    })
+  )
+  assert.deepEqual(client.getQueryData(settingsKeys.javdbStatus), {
+    configured: true,
+    authenticated: false
+  })
+})
+
 test('only account and source business errors invalidate related cached state', async () => {
   for (const [code, status, refreshAccount, refreshLibrary] of [
     ['PAN_UNAUTHORIZED', 401, true, true],
@@ -69,8 +89,8 @@ test('only account and source business errors invalidate related cached state', 
   ] as const) {
     const client = clientFixture()
     await assert.rejects(failMutation(client, new ApiError('failure', status, code)))
-    assert.equal(client.getQueryState(panKeys.account)?.isInvalidated, refreshAccount)
-    assert.equal(client.getQueryState(libraryKeys.movies(1))?.isInvalidated, refreshLibrary)
+    assert.equal(client.getQueryState(accountKey)?.isInvalidated, refreshAccount)
+    assert.equal(client.getQueryState(libraryKeys.browse({ page: 1 }))?.isInvalidated, refreshLibrary)
   }
 })
 
@@ -78,7 +98,7 @@ test('a shared failing query refreshes the account once and account failure cann
   const client = clientFixture()
   let accountRequests = 0
   const observer = new QueryObserver(client, {
-    queryKey: panKeys.account,
+    queryKey: panKeys.accountStatus('account'),
     queryFn: async () => {
       accountRequests++
       throw new ApiError('expired', 401, 'PAN_UNAUTHORIZED')
@@ -102,12 +122,35 @@ test('a shared failing query refreshes the account once and account failure cann
   assert.equal(observer.getCurrentResult().fetchStatus, 'idle')
 })
 
+test('two failing account queries invalidate each other once without a refetch loop', async () => {
+  const client = clientFixture()
+  const requests = new Map<string, number>()
+  const observers = ['first', 'second'].map(accountID => {
+    const observer = new QueryObserver(client, {
+      queryKey: panKeys.accountStatus(accountID),
+      queryFn: async () => {
+        requests.set(accountID, (requests.get(accountID) ?? 0) + 1)
+        throw new ApiError('expired', 401, 'PAN_UNAUTHORIZED')
+      }
+    })
+    onTestFinished(observer.subscribe(() => {}))
+    return observer
+  })
+  await setImmediate()
+  await setImmediate()
+  assert.deepEqual([...requests.values()], [1, 1])
+  for (const observer of observers) {
+    assert.equal(observer.getCurrentResult().isError, true)
+    assert.equal(observer.getCurrentResult().fetchStatus, 'idle')
+  }
+})
+
 test('concurrent operation failures reuse an in-flight account refresh', async () => {
   const client = clientFixture()
   const pending = Promise.withResolvers<{ connected: boolean }>()
   let requests = 0
   const observer = new QueryObserver(client, {
-    queryKey: panKeys.account,
+    queryKey: panKeys.accountStatus('account'),
     queryFn: () => {
       requests++
       return pending.promise

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"strings"
 	"testing"
 
@@ -45,6 +46,98 @@ func errorRouter(handler gin.HandlerFunc) *gin.Engine {
 	return router
 }
 
+func TestBindingErrorsHavePublicMessages(t *testing.T) {
+	router := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	for _, test := range []struct{ method, path, body, message string }{
+		{http.MethodGet, "/api/subscriptions?limit=101", "", "请求参数超出允许范围"},
+		{http.MethodGet, "/api/subscriptions?kind=unknown", "", "请求参数值不合法"},
+		{http.MethodGet, "/api/library/movies/abc", "", "请求参数类型不正确"},
+		{http.MethodPost, "/api/subscriptions", `{}`, "缺少必填参数"},
+		{http.MethodPost, "/api/subscriptions", `{"kind":1}`, "请求参数类型不正确"},
+		{http.MethodPost, "/api/subscriptions", `{`, "请求数据格式不正确"},
+	} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(test.method, test.path, strings.NewReader(test.body)))
+		if response.Code != http.StatusBadRequest || response.Body.String() != `{"error":"`+test.message+`"}` {
+			t.Errorf("%s: status=%d body=%s", test.path, response.Code, response.Body)
+		}
+	}
+}
+
+func TestExternalMediaRoutesRequireAccessBeforeBinding(t *testing.T) {
+	router := NewRouter(Dependencies{
+		Access: NewAccessGateService("", ""), STRMToken: t.Name(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	for _, path := range []string{"/api/subtitle-file/invalid", "/api/play-local/123", "/api/strm/play/123/file.mp4"} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusUnauthorized || response.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: status=%d cache=%q", path, response.Code, response.Header().Get("Cache-Control"))
+		}
+	}
+}
+
+func TestRequestBaseRespectsTrustedProxies(t *testing.T) {
+	router := gin.New()
+	router.GET("/", forwardedHTTPS([]string{"192.0.2.1", "2001:db8::/64", "::ffff:198.51.100.0/120"}), func(c *gin.Context) {
+		c.String(http.StatusOK, requestBase(c, c.Query("origin"), c.Query("public")))
+	})
+	for _, test := range []struct{ scheme, peer, proto, want string }{
+		{"http", "192.0.2.1:80", "https", "https"},
+		{"http", "[2001:db8::1]:80", "https", "https"},
+		{"http", "198.51.100.1:80", "https", "https"},
+		{"http", "192.0.2.2:80", "https", "http"},
+		{"http", "192.0.2.1:80", "http", "http"},
+		{"https", "192.0.2.2:80", "http", "https"},
+	} {
+		request := httptest.NewRequest(http.MethodGet, test.scheme+"://example.org/", nil)
+		request.RemoteAddr = test.peer
+		request.Header.Set("X-Forwarded-Proto", test.proto)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Body.String() != test.want+"://example.org" {
+			t.Errorf("%s: got %s, expected %s", test.peer, response.Body, test.want)
+		}
+	}
+}
+
+func TestRequestBaseUsesReachableBaseForLoopbackRequests(t *testing.T) {
+	router := gin.New()
+	router.GET("/", func(c *gin.Context) {
+		c.String(http.StatusOK, requestBase(c, c.Query("origin"), c.Query("public")))
+	})
+	for _, test := range []struct {
+		name, target, origin, public, want string
+	}{
+		{"loopback host uses configured public URL", "http://127.0.0.1:8080/", "", "http://192.168.1.50:8080/", "http://192.168.1.50:8080"},
+		{"browser origin wins behind a rewriting proxy", "http://127.0.0.1:8080/", "https://miyabi.example.com", "http://192.168.1.50:8080", "https://miyabi.example.com"},
+		{"loopback origin falls back to public URL", "http://127.0.0.1:8080/", "http://localhost:8080", "http://192.168.1.50:8080", "http://192.168.1.50:8080"},
+		{"invalid origin is ignored", "http://127.0.0.1:8080/", "javascript:alert(1)", "http://192.168.1.50:8080", "http://192.168.1.50:8080"},
+		{"reachable host keeps the request host", "http://192.168.1.50:8080/", "", "", "http://192.168.1.50:8080"},
+		{"ipv6 loopback falls back to public URL", "http://[::1]:8080/", "", "http://192.168.1.50:8080", "http://192.168.1.50:8080"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			query := neturl.Values{}
+			if test.origin != "" {
+				query.Set("origin", test.origin)
+			}
+			if test.public != "" {
+				query.Set("public", test.public)
+			}
+			target := test.target
+			if encoded := query.Encode(); encoded != "" {
+				target += "?" + encoded
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+			if response.Body.String() != test.want {
+				t.Fatalf("got %q, want %q", response.Body.String(), test.want)
+			}
+		})
+	}
+}
+
 func TestErrorMiddlewareMapsDomainErrorsToStatusAndMessage(t *testing.T) {
 	for _, scenario := range []struct {
 		name    string
@@ -60,7 +153,7 @@ func TestErrorMiddlewareMapsDomainErrorsToStatusAndMessage(t *testing.T) {
 		{name: "magnet not found", err: fmt.Errorf("add: %w", offline.ErrMagnetNotFound), status: http.StatusBadRequest, message: offline.ErrMagnetNotFound.PublicMessage()},
 		{name: "invalid proxy", err: proxyValidationError(), status: http.StatusBadRequest, message: "代理配置无效: 代理地址必须包含协议（如 http://）与主机地址"},
 		{name: "cache busy", err: maintenance.ErrCacheBusy, status: http.StatusConflict, message: maintenance.ErrCacheBusy.PublicMessage()},
-		{name: "file missing", err: fmt.Errorf("影片文件不存在，请重新扫描: %w", fs.ErrNotExist), status: http.StatusNotFound, message: "影片文件不存在，请重新扫描: file does not exist"},
+		{name: "file missing", err: fmt.Errorf("影片文件不存在，请重新扫描: %w", fs.ErrNotExist), status: http.StatusNotFound, message: "资源不存在"},
 		{name: "custom not found message preserved", err: domain.E(domain.KindNotFound, "影片不在当前媒体库中", &ent.NotFoundError{}), status: http.StatusNotFound, message: "影片不在当前媒体库中"},
 		{name: "bare ent not found uses canonical message", err: fmt.Errorf("load movie: %w", &ent.NotFoundError{}), status: http.StatusNotFound, message: "资源不存在"},
 		{name: "pan unauthorized", err: fmt.Errorf("list: %w", pan.ErrUnauthorized), status: http.StatusUnauthorized, message: pan.ErrUnauthorized.PublicMessage(), code: "PAN_UNAUTHORIZED"},
@@ -68,8 +161,9 @@ func TestErrorMiddlewareMapsDomainErrorsToStatusAndMessage(t *testing.T) {
 		{name: "access password", err: ErrAccessPassword, status: http.StatusUnauthorized, message: ErrAccessPassword.PublicMessage()},
 		{name: "upstream gateway error", err: domain.E(domain.KindUpstream, "上游服务异常", errors.New("javdb timeout")), status: http.StatusBadGateway, message: "上游服务异常"},
 
-		{name: "javdb api error", err: fmt.Errorf("get JavDB movie detail: %w", &javdb.APIError{Action: "movie", Message: "not found"}), status: http.StatusBadGateway, message: "JavDB 返回了错误：not found"},
+		{name: "javdb api error", err: fmt.Errorf("get JavDB movie detail: %w", &javdb.APIError{Action: "movie", Message: "not found"}), status: http.StatusBadGateway, message: "JavDB 返回了错误"},
 		{name: "javdb http error", err: fmt.Errorf("search JavDB: %w", &javdb.HTTPError{StatusCode: 503}), status: http.StatusBadGateway, message: "JavDB 服务异常（HTTP 503），请稍后重试"},
+		{name: "javdb captcha required", err: fmt.Errorf("browse JavDB: %w", javdb.ErrCaptchaRequired), status: http.StatusUnauthorized, message: javdb.ErrCaptchaRequired.PublicMessage(), code: "JAVDB_CAPTCHA_REQUIRED"},
 		{name: "public message wins", err: fmt.Errorf("wrapped: %w", &publicError{message: "115 说明文案"}), status: http.StatusInternalServerError, message: "115 说明文案"},
 		{name: "unknown error masked", err: errors.New("UNIQUE constraint failed: movies.code"), status: http.StatusInternalServerError, message: "内部服务错误"},
 	} {

@@ -16,34 +16,55 @@ import (
 )
 
 // embyClient owns HTTP details, while callers supply a configuration snapshot.
-type embyClient struct{ http *http.Client }
+type embyClient struct {
+	http *http.Client
+	warm *http.Client
+	kind string
+}
 
-func newEmbyClient() *embyClient { return &embyClient{http: &http.Client{Timeout: 10 * time.Second}} }
+func newEmbyClient() *embyClient { return newClientFor(TypeEmby) }
+
+func newClientFor(kind string) *embyClient {
+	return &embyClient{
+		http: &http.Client{Timeout: 10 * time.Second},
+		warm: &http.Client{Timeout: warmProbeTimeout},
+		kind: normalizeKind(kind),
+	}
+}
 
 func (c *embyClient) request(ctx context.Context, cfg Config, method, endpoint string, body io.Reader, contentType string, result any) error {
+	return c.requestWith(ctx, c.http, cfg, method, endpoint, body, contentType, result)
+}
+
+func (c *embyClient) requestWith(ctx context.Context, client *http.Client, cfg Config, method, endpoint string, body io.Reader, contentType string, result any) error {
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(cfg.ServerURL, "/")+endpoint, body)
 	if err != nil {
-		return domain.E(domain.KindInvalid, "创建 Emby 请求失败", err)
+		return domain.E(domain.KindInvalid, fmt.Sprintf("创建 %s 请求失败", serverLabel(c.kind)), err)
 	}
-	req.Header.Set("X-Emby-Token", cfg.APIKey)
+	if normalizeKind(c.kind) == TypeJellyfin {
+		req.Header.Set("Authorization", `MediaBrowser Token="`+cfg.APIKey+`"`)
+	} else {
+		req.Header.Set("X-Emby-Token", cfg.APIKey)
+	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return domain.E(domain.KindUpstream, fmt.Sprintf("无法连接到 Emby 服务器: %v", err), err)
+		return domain.E(domain.KindUpstream, fmt.Sprintf("无法连接到 %s 服务器", serverLabel(c.kind)), err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return domain.E(domain.KindUnauthorized, "Emby API Key 无效或权限不足", nil)
+		return domain.E(domain.KindUnauthorized, fmt.Sprintf("%s API Key 无效或权限不足", serverLabel(c.kind)), nil)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		message, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return domain.E(domain.KindUpstream, fmt.Sprintf("Emby 服务器返回错误 (HTTP %d): %s", resp.StatusCode, message), nil)
+		cause := fmt.Errorf("%s 返回了异常状态（HTTP %d）: %s", serverLabel(c.kind), resp.StatusCode, strings.TrimSpace(string(message)))
+		return domain.E(domain.KindUpstream, fmt.Sprintf("%s 服务器返回错误（HTTP %d）", serverLabel(c.kind), resp.StatusCode), cause)
 	}
 	if result != nil {
 		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
-			return domain.E(domain.KindUpstream, "解析 Emby 响应失败", err)
+			return domain.E(domain.KindUpstream, fmt.Sprintf("解析 %s 响应失败", serverLabel(c.kind)), err)
 		}
 	}
 	return nil
@@ -84,41 +105,6 @@ func (c *embyClient) notify(ctx context.Context, cfg Config, updates []mediaUpda
 	return c.request(ctx, cfg, http.MethodPost, "/Library/Media/Updated", bytes.NewReader(body), "application/json", nil)
 }
 
-// refreshSTRM updates an existing entry by exact path. An unindexed STRM
-// will read its NFO when Emby discovers it through the directory notification.
-func (c *embyClient) refreshSTRM(ctx context.Context, cfg Config, mediaPath string) error {
-	lookup := url.Values{"Path": {mediaPath}, "Fields": {"Path"}, "Recursive": {"true"}, "IncludeItemTypes": {"Movie"}}
-	var result struct {
-		Items []struct{ ID, Path string }
-	}
-	if err := c.request(ctx, cfg, http.MethodGet, "/Items?"+lookup.Encode(), nil, "", &result); err != nil {
-		return err
-	}
-	for _, item := range result.Items {
-		if item.ID == "" || !sameMediaPath(item.Path, mediaPath) {
-			continue
-		}
-		// A normal refresh fills missing fields but preserves titles assigned at
-		// first scan from the STRM filename. Reload metadata from the NFO.
-		refresh := url.Values{"MetadataRefreshMode": {"FullRefresh"}, "ReplaceAllMetadata": {"true"}, "ImageRefreshMode": {"Default"}}
-		if err := c.request(ctx, cfg, http.MethodPost, "/Items/"+url.PathEscape(item.ID)+"/Refresh?"+refresh.Encode(), nil, "", nil); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func sameMediaPath(actual, expected string) bool {
-	if actual == expected {
-		return true
-	}
-	expected = strings.ReplaceAll(expected, `\`, "/")
-	if strings.HasPrefix(expected, "//") || (len(expected) > 2 && expected[1:3] == ":/") {
-		return strings.EqualFold(strings.ReplaceAll(actual, `\`, "/"), expected)
-	}
-	return false
-}
-
 type personItem struct {
 	Name            string            `json:"Name"`
 	ID              string            `json:"Id"`
@@ -142,8 +128,15 @@ func (c *embyClient) persons(ctx context.Context, cfg Config) ([]personItem, err
 	return people, nil
 }
 
+func (p personItem) primaryTag() string {
+	if p.PrimaryImageTag != "" {
+		return p.PrimaryImageTag
+	}
+	return p.ImageTags["Primary"]
+}
+
 func (c *embyClient) hasValidAvatar(ctx context.Context, cfg Config, person personItem) (bool, error) {
-	if person.PrimaryImageTag == "" && person.ImageTags["Primary"] == "" {
+	if person.primaryTag() == "" {
 		return false, nil
 	}
 	var images []struct {
@@ -166,6 +159,78 @@ func (c *embyClient) uploadAvatar(ctx context.Context, cfg Config, personID stri
 	if personID == "" || len(image.Body) == 0 {
 		return nil
 	}
+	// Emby's image upload API expects the image bytes as a Base64 string body.
 	body := strings.NewReader(base64.StdEncoding.EncodeToString(image.Body))
 	return c.request(ctx, cfg, http.MethodPost, "/Items/"+url.PathEscape(personID)+"/Images/Primary", body, image.ContentType, nil)
+}
+
+type serverUser struct {
+	ID     string `json:"Id"`
+	Policy struct {
+		IsAdministrator bool `json:"IsAdministrator"`
+	} `json:"Policy"`
+}
+
+func (c *embyClient) adminUserID(ctx context.Context, cfg Config) (string, error) {
+	var users []serverUser
+	if err := c.request(ctx, cfg, http.MethodGet, "/Users", nil, "", &users); err != nil {
+		return "", err
+	}
+	for _, user := range users {
+		if user.ID != "" && user.Policy.IsAdministrator {
+			return user.ID, nil
+		}
+	}
+	for _, user := range users {
+		if user.ID != "" {
+			return user.ID, nil
+		}
+	}
+	return "", domain.E(domain.KindNotFound, fmt.Sprintf("%s 没有可用用户", serverLabel(c.kind)), nil)
+}
+
+type warmItem struct {
+	ID           string            `json:"Id"`
+	Path         string            `json:"Path"`
+	MediaStreams []json.RawMessage `json:"MediaStreams"`
+}
+
+func (c *embyClient) warmItems(ctx context.Context, cfg Config, userID string) ([]warmItem, error) {
+	const pageSize = 200
+	var items []warmItem
+	for start := 0; ; {
+		endpoint := fmt.Sprintf("/Users/%s/Items?Recursive=true&IncludeItemTypes=Movie&Fields=Path,MediaStreams&ImageTypeLimit=0&Limit=%d&StartIndex=%d",
+			url.PathEscape(userID), pageSize, start)
+		var page struct {
+			Items            []warmItem `json:"Items"`
+			TotalRecordCount int        `json:"TotalRecordCount"`
+		}
+		if err := c.request(ctx, cfg, http.MethodGet, endpoint, nil, "", &page); err != nil {
+			return nil, err
+		}
+		if len(page.Items) == 0 {
+			break
+		}
+		items = append(items, page.Items...)
+		start += len(page.Items)
+		if page.TotalRecordCount > 0 {
+			if start >= page.TotalRecordCount {
+				break
+			}
+			continue
+		}
+		if len(page.Items) < pageSize {
+			break
+		}
+	}
+	return items, nil
+}
+
+func (c *embyClient) probeItem(ctx context.Context, cfg Config, userID, itemID string) error {
+	query := url.Values{}
+	query.Set("UserId", userID)
+	query.Set("IsPlayback", "true")
+	query.Set("AutoOpenLiveStream", "true")
+	endpoint := "/Items/" + url.PathEscape(itemID) + "/PlaybackInfo?" + query.Encode()
+	return c.requestWith(ctx, c.warm, cfg, http.MethodPost, endpoint, nil, "", nil)
 }

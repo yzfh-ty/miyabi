@@ -41,7 +41,7 @@ const descriptions: Record<string, string> = {
 }
 
 const actorDescriptions: Record<string, string> = {
-  'av-league': '演员个性化数据来源',
+  avactress: '演员资料与完整出演作品主来源',
   'minnano-av': '演员资料与头像补充来源',
   gfriends: '演员头像来源'
 }
@@ -53,7 +53,7 @@ export function ScrapingSection() {
     <SettingsSection
       icon={<ScanSearchIcon />}
       title="影片刮削"
-      description="以下来源补充图片及缺失资料（需要代理）。"
+      description="以下来源补充图片及缺失资料（需要代理）"
     >
       <SourceToggleList
         query={query}
@@ -73,7 +73,7 @@ export function ActorSourcesSection() {
     <SettingsSection
       icon={<UserRoundIcon />}
       title="演员数据源"
-      description="以下来源补充演员档案与图片（需要代理）。"
+      description="以下来源补充演员档案与图片（需要代理）"
     >
       <SourceToggleList
         query={query}

@@ -21,7 +21,6 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/netx"
-	"golang.org/x/time/rate"
 )
 
 const pacopacomamaDetail = `{
@@ -54,7 +53,7 @@ func testPacopacomama(t *testing.T, handler http.HandlerFunc) *Pacopacomama {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	s := NewPacopacomama(nil)
-	s.base, s.http, s.limiter = server.URL+"/", server.Client(), rate.NewLimiter(rate.Inf, 1)
+	s.base, s.fetch = server.URL+"/", testHTTPClient(server.Client())
 	t.Cleanup(s.Close)
 	return s
 }
@@ -82,7 +81,7 @@ func pacopacomamaFixtureHandler(t *testing.T, calls *atomic.Int32) http.HandlerF
 func TestPacopacomamaFetchesConfirmedMetadataAndPublicOriginals(t *testing.T) {
 	var calls atomic.Int32
 	s := testPacopacomama(t, pacopacomamaFixtureHandler(t, &calls))
-	m, err := s.Fetch(t.Context(), domain.MovieRef{Code: "010126-100"})
+	m, err := s.Fetch(t.Context(), domain.MovieRef{Code: " 010126－100 "})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain/download"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
+	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/magnet"
 	"github.com/ppxb/miyabi/internal/pan"
 )
@@ -36,7 +37,7 @@ func newRecoveryRig(t *testing.T) *recoveryRig {
 	client.addOffline = func(_ context.Context, _, uri, directory string) (string, error) {
 		hash := strings.TrimPrefix(uri, "magnet:?xt=urn:btih:")
 		r.events = append(r.events, "add:"+hash)
-		r.remote[hash] = pan.OfflineTask{Hash: hash, Status: 1, Progress: 21, RawProgress: 21.05, DirectoryID: directory}
+		r.remote[hash] = pan.OfflineTask{Hash: hash, Status: 1, Progress: 21, RawProgress: 21.05, FileID: "download-" + hash, DirectoryID: directory}
 		return hash, nil
 	}
 	client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
@@ -50,6 +51,11 @@ func newRecoveryRig(t *testing.T) *recoveryRig {
 		r.events = append(r.events, "remove:"+hash)
 		delete(r.remote, hash)
 		return nil
+	}
+	// Switches default to a confirmed-absent output; tests override this when
+	// the output should be treated as present.
+	client.info = func(context.Context, string, string) (pan.FileInfo, error) {
+		return pan.FileInfo{}, pan.ErrNotFound
 	}
 	return r
 }
@@ -66,7 +72,7 @@ func (r *recoveryRig) saveConfig(prefs magnet.Preferences) {
 
 func (r *recoveryRig) add(hash string) *ent.OfflineDownload {
 	r.t.Helper()
-	result, err := r.s.AddForAccount(r.t.Context(), "100", "fixture-movie", hash)
+	result, err := r.s.AddForAccount(r.t.Context(), "100", "", "fixture-movie", hash)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -269,38 +275,450 @@ func TestCancelOnlyAffectsSelectedTaskAndIsIdempotent(t *testing.T) {
 func TestCompletionWinsOverCancelAndSwitch(t *testing.T) {
 	for _, cancel := range []bool{true, false} {
 		t.Run(map[bool]string{true: "cancel", false: "switch"}[cancel], func(t *testing.T) {
-			s, client, _, moves := cloudOfflineFixture(t)
-			baseline := s.database.Task.Query().CountX(t.Context())
-			record, err := s.AddForAccount(t.Context(), "100", "ABP-001", offlineHashA)
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			remote := r.remote[offlineHashA]
+			remote.Status = 2
+			remote.FileID = "download-folder"
+			r.remote[offlineHashA] = remote
+			var result domain.OfflineSubmission
+			var err error
+			if cancel {
+				result, err = r.s.Cancel(t.Context(), record.ID)
+			} else {
+				result, err = r.s.TryNext(t.Context(), record.ID)
+			}
+			if err != nil || result.Status != "done" || result.ScanTaskID == 0 || len(r.events) != 1 {
+				t.Fatalf("completion lost: %+v, %v, %v", result, err, r.events)
+			}
+			r.poll(30 * time.Second)
+			if n := r.s.database.Task.Query().Where(task.TypeEQ("scan")).CountX(t.Context()); n != 2 {
+				t.Fatalf("duplicate scans: %d", n)
+			}
+		})
+	}
+}
+
+// A switch must not discard a task whose video already landed just because the
+// provider still reports a failed/running status.
+func TestSwitchCompletesWhenUnfinishedTaskAlreadyHasVideo(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"failed", pan.OfflineStatusFailed},
+		{"running", pan.OfflineStatusRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			remote := r.remote[offlineHashA]
+			remote.Status = tc.status
+			remote.FileID = "download-folder"
+			r.remote[offlineHashA] = remote
+			r.client.info = func(context.Context, string, string) (pan.FileInfo, error) {
+				return pan.FileInfo{
+					File: pan.File{ID: "download-folder", Name: "video.mp4", Size: domain.MinVideoSize},
+					Path: []pan.Directory{{ID: "10", Name: "Movies"}},
+				}, nil
+			}
+
+			result, err := r.s.TryNext(t.Context(), record.ID)
+			if err != nil || result.Status != "done" || result.ScanTaskID == 0 {
+				t.Fatalf("switch should complete task: %+v, %v", result, err)
+			}
+			if !slices.Equal(r.events, []string{"add:" + offlineHashA}) {
+				t.Fatalf("completed task was removed or replaced: %v", r.events)
+			}
+		})
+	}
+}
+
+// When the reported output is confirmed absent, the switch still removes the
+// stale task and submits the next candidate.
+func TestSwitchReplacesTaskWhenRemoteVideoMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		info func(context.Context, string, string) (pan.FileInfo, error)
+	}{
+		{"not found", func(context.Context, string, string) (pan.FileInfo, error) {
+			return pan.FileInfo{}, pan.ErrNotFound
+		}},
+		{"undersized video", func(context.Context, string, string) (pan.FileInfo, error) {
+			return pan.FileInfo{
+				File: pan.File{ID: "gone-video", Name: "preview.mp4", Size: domain.MinVideoSize - 1},
+				Path: []pan.Directory{{ID: "10", Name: "Movies"}},
+			}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			remote := r.remote[offlineHashA]
+			remote.Status = pan.OfflineStatusFailed
+			remote.FileID = "gone-video"
+			r.remote[offlineHashA] = remote
+			r.client.info = tc.info
+
+			result, err := r.s.TryNext(t.Context(), record.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
-				return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{{Hash: offlineHashA, Status: pan.OfflineStatusDone, FileID: "30"}}}, nil
+			if result.Hash != offlineHashB {
+				t.Fatalf("switch did not submit next candidate: %+v", result)
 			}
-			client.removeOffline = func(context.Context, string, string) error {
-				t.Error("completed task was removed")
-				return nil
+			if !slices.Equal(r.events, []string{"add:" + offlineHashA, "remove:" + offlineHashA, "add:" + offlineHashB}) {
+				t.Fatalf("unexpected events: %v", r.events)
 			}
-			client.addOffline = func(context.Context, string, string, string) (string, error) {
-				t.Error("completed task submitted a replacement")
-				return offlineHashB, nil
+		})
+	}
+}
+
+func TestSwitchWithoutOutputLocation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		task pan.OfflineTask
+	}{
+		{"stalled at zero", pan.OfflineTask{Status: pan.OfflineStatusRunning}},
+		{"queued at zero", pan.OfflineTask{Status: pan.OfflineStatusWaiting}},
+		{"queued with unknown progress", pan.OfflineTask{Status: pan.OfflineStatusWaiting, ProgressUnknown: true}},
+		{"failed after partial progress", pan.OfflineTask{Status: pan.OfflineStatusFailed, Progress: 21, RawProgress: 21.05}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			remote := tc.task
+			remote.Hash, remote.DirectoryID = offlineHashA, record.DirectoryID
+			r.remote[offlineHashA] = remote
+			r.client.info = func(context.Context, string, string) (pan.FileInfo, error) {
+				t.Fatal("unexpected output lookup without a file ID")
+				return pan.FileInfo{}, nil
 			}
-			var result domain.OfflineSubmission
-			if cancel {
-				result, err = s.Cancel(t.Context(), record.TaskID)
-			} else {
-				result, err = s.TryNext(t.Context(), record.TaskID)
-			}
-			if err != nil || result.Phase != "organizing" || result.Progress != 100 || result.ScanTaskID != 0 || result.CanSwitch {
-				t.Fatalf("completion lost: %+v, %v", result, err)
-			}
-			if err := s.Sync(t.Context()); err != nil {
+			if remote.Status == pan.OfflineStatusRunning {
+				r.poll(0)
+				r.poll(r.s.policy.zeroProgressTimeout)
+			} else if _, err := r.s.TryNext(t.Context(), record.ID); err != nil {
 				t.Fatal(err)
 			}
-			current := s.database.OfflineDownload.GetX(t.Context(), record.TaskID)
-			if current.Status != offlinedownload.StatusDone || *moves != 3 || s.database.Task.Query().CountX(t.Context()) != baseline+1 {
-				t.Fatalf("completion did not organize independently: %+v moves=%d", current, *moves)
+			if !slices.Equal(r.events, []string{"add:" + offlineHashA, "remove:" + offlineHashA, "add:" + offlineHashB}) {
+				t.Fatalf("unexpected switch events: %v", r.events)
+			}
+		})
+	}
+}
+
+func TestAutoSwitchConfirmsFailureWithUnknownProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fresh      pan.OfflineTask
+		wantHash   string
+		wantStatus offlinedownload.Status
+	}{
+		{"still failed", pan.OfflineTask{Status: pan.OfflineStatusFailed, ProgressUnknown: true}, offlineHashB, offlinedownload.StatusRunning},
+		{"running again", pan.OfflineTask{Status: pan.OfflineStatusRunning}, offlineHashA, offlinedownload.StatusRunning},
+		{"completed", pan.OfflineTask{Status: pan.OfflineStatusDone}, offlineHashA, offlinedownload.StatusDone},
+		{"video appeared", pan.OfflineTask{Status: pan.OfflineStatusFailed, FileID: "video"}, offlineHashA, offlinedownload.StatusDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			calls := 0
+			r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+				calls++
+				remote := pan.OfflineTask{Status: pan.OfflineStatusFailed, ProgressUnknown: true}
+				if calls > 1 {
+					remote = tc.fresh
+				}
+				remote.Hash, remote.DirectoryID = offlineHashA, record.DirectoryID
+				return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{remote}}, nil
+			}
+			r.client.info = func(_ context.Context, _, id string) (pan.FileInfo, error) {
+				return pan.FileInfo{
+					File: pan.File{ID: id, Name: "video.mp4", Size: domain.MinVideoSize},
+					Path: []pan.Directory{{ID: record.DirectoryID, Name: "Movies"}},
+				}, nil
+			}
+			r.poll(0)
+			current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+			if calls != 2 || current.Recovery.Action != "" {
+				t.Fatalf("expected one fresh lookup and no pending action: calls=%d recovery=%+v", calls, current.Recovery)
+			}
+			if currentHash(current) != tc.wantHash || current.Status != tc.wantStatus || tc.wantHash == offlineHashA && len(r.events) != 1 {
+				t.Fatalf("unexpected result: hash=%s status=%s events=%v", currentHash(current), current.Status, r.events)
+			}
+		})
+	}
+}
+
+func TestAutoSwitchRetriesAfterFailedRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wantHash string
+	}{
+		{"running again", offlineHashA},
+		{"gone on second lookup", offlineHashB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			remote := pan.OfflineTask{Hash: offlineHashA, DirectoryID: record.DirectoryID, Status: pan.OfflineStatusFailed}
+			r.remote[offlineHashA] = remote
+			r.client.removeOffline = func(context.Context, string, string) error { return context.DeadlineExceeded }
+			if err := r.s.Sync(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected removal failure, got %v", err)
+			}
+			pending := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+			r.now = pending.Recovery.RetryAt
+			if tc.wantHash == offlineHashA {
+				remote.Status = pan.OfflineStatusRunning
+				r.remote[offlineHashA] = remote
+			} else {
+				remote.ProgressUnknown = true
+				page := pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{remote}}
+				r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+					current := page
+					page.Tasks = nil
+					return current, nil
+				}
+			}
+			r.poll(0)
+			current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+			if currentHash(current) != tc.wantHash || current.Recovery.Action != "" || current.Recovery.RemovalStarted {
+				t.Fatalf("unexpected retry result: %+v", current.Recovery)
+			}
+		})
+	}
+}
+
+func TestDirectoryMatchesTreatsMissingRemoteDirectoryAsUnknown(t *testing.T) {
+	if !directoryMatches("", "0") || !directoryMatches("0", "0") ||
+		!directoryMatches("folder-1", "folder-1") || directoryMatches("other", "0") {
+		t.Fatal("directory ownership comparison lost the unknown-directory rule")
+	}
+}
+
+func TestDuplicateActiveTaskDirectoryValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		directory string
+		rejected  bool
+	}{
+		{"unknown directory", "", false},
+		{"other directory", "other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			sess, err := r.s.drive.OpenSource(t.Context(), firstMountedSource(t, r.s.drive))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.remote[offlineHashA] = pan.OfflineTask{
+				Hash: offlineHashA, Status: pan.OfflineStatusRunning, Progress: 10,
+				DirectoryID: tc.directory,
+			}
+			r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+				return "", pan.ErrOfflineExists
+			}
+			got, err := r.s.submit(t.Context(), sess, offlineHashA, &remoteTaskCache{})
+			if tc.rejected {
+				if !permanentSubmissionRejection(err) {
+					t.Fatalf("mismatched directory error = %v", err)
+				}
+				return
+			}
+			if err != nil || got.Status != pan.OfflineStatusRunning || len(r.events) != 0 {
+				t.Fatalf("unknown directory task was not reused: task=%+v err=%v events=%v",
+					got, err, r.events)
+			}
+		})
+	}
+}
+
+func TestDuplicateTaskRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		task     pan.OfflineTask
+		wantList int
+		rejected bool
+	}{
+		{"failed", pan.OfflineTask{Status: pan.OfflineStatusFailed, Progress: 21}, 0, false},
+		{"unknown failure", pan.OfflineTask{Status: pan.OfflineStatusFailed, ProgressUnknown: true}, 1, false},
+		{"running again", pan.OfflineTask{Status: pan.OfflineStatusRunning}, 1, false},
+		{"done", pan.OfflineTask{Status: pan.OfflineStatusDone}, 0, true},
+		{"other directory", pan.OfflineTask{Status: pan.OfflineStatusFailed, DirectoryID: "other"}, 0, true},
+		{"other directory with missing output", pan.OfflineTask{Status: pan.OfflineStatusFailed, DirectoryID: "other", FileID: "gone"}, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			sess, err := r.s.drive.OpenSource(t.Context(), firstMountedSource(t, r.s.drive))
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote := tc.task
+			remote.Hash = offlineHashA
+			if remote.DirectoryID == "" {
+				remote.DirectoryID = sess.Source().Directory.ID
+			}
+			r.remote[offlineHashA] = remote
+			cache := &remoteTaskCache{complete: true}
+			cached := remote
+			if tc.wantList == 1 {
+				cached.Status, cached.ProgressUnknown = pan.OfflineStatusFailed, true
+			}
+			cache.record(cached)
+			add, list := r.client.addOffline, r.client.offlineTasks
+			r.client.addOffline = func(ctx context.Context, account, uri, directory string) (string, error) {
+				if len(r.remote) != 0 {
+					return "", pan.ErrOfflineExists
+				}
+				return add(ctx, account, uri, directory)
+			}
+			calls := 0
+			r.client.offlineTasks = func(ctx context.Context, account string, page int) (pan.OfflinePage, error) {
+				calls++
+				return list(ctx, account, page)
+			}
+			got, err := r.s.submit(t.Context(), sess, offlineHashA, cache)
+			if calls != tc.wantList {
+				t.Fatalf("unexpected listing count: %d", calls)
+			}
+			if remote.Status == pan.OfflineStatusRunning {
+				if err != nil || got.Status != pan.OfflineStatusRunning || len(r.events) != 0 {
+					t.Fatalf("active task was not reused: err=%v events=%v", err, r.events)
+				}
+			} else if tc.rejected {
+				if !permanentSubmissionRejection(err) || len(r.events) != 0 {
+					t.Fatalf("expected protected history: err=%v events=%v", err, r.events)
+				}
+			} else if err != nil || !slices.Equal(r.events, []string{"remove:" + offlineHashA, "add:" + offlineHashA}) {
+				t.Fatalf("expected clean resubmission: err=%v events=%v", err, r.events)
+			}
+		})
+	}
+}
+
+// Keep an active download with uncertain output, or any task whose output lookup failed.
+func TestSwitchKeepsTaskWhenRemoteOutputUnconfirmed(t *testing.T) {
+	infoFailure := errors.New("fixture info failure")
+	for _, tc := range []struct {
+		name string
+		task pan.OfflineTask
+		info func(context.Context, string, string) (pan.FileInfo, error)
+		want func(error) bool
+	}{
+		{"fractional progress", pan.OfflineTask{Status: pan.OfflineStatusRunning, RawProgress: 0.8}, nil, func(err error) bool { return domain.IsKind(err, domain.KindConflict) }},
+		{"unknown progress", pan.OfflineTask{Status: pan.OfflineStatusRunning, ProgressUnknown: true}, nil, func(err error) bool { return domain.IsKind(err, domain.KindConflict) }},
+		{"info error", pan.OfflineTask{Status: pan.OfflineStatusFailed, FileID: "download-folder"}, func(context.Context, string, string) (pan.FileInfo, error) {
+			return pan.FileInfo{}, infoFailure
+		}, func(err error) bool { return errors.Is(err, infoFailure) }},
+		{"unclassified not found", pan.OfflineTask{Status: pan.OfflineStatusFailed, FileID: "download-folder"}, func(context.Context, string, string) (pan.FileInfo, error) {
+			return pan.FileInfo{}, domain.E(domain.KindNotFound, "parent directory missing", nil)
+		}, func(err error) bool { return domain.IsKind(err, domain.KindNotFound) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			remote := tc.task
+			remote.Hash, remote.DirectoryID = offlineHashA, record.DirectoryID
+			r.remote[offlineHashA] = remote
+			if tc.info != nil {
+				r.client.info = tc.info
+			}
+
+			if _, err := r.s.TryNext(t.Context(), record.ID); err == nil {
+				t.Fatal("expected the switch to abort")
+			} else if !tc.want(err) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(r.remote) != 1 || len(r.events) != 1 {
+				t.Fatalf("task removed without confirming output: remote=%v events=%v", r.remote, r.events)
+			}
+			current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+			if current.Recovery.Action != actionSwitch || current.Recovery.RetryAt.IsZero() {
+				t.Fatalf("switch was not deferred: %+v", current.Recovery)
+			}
+		})
+	}
+}
+
+// A retry after a failed removal must still confirm the output before deleting.
+func TestSwitchRetryCompletesWhenVideoLandedAfterFailedRemoval(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	remote := r.remote[offlineHashA]
+	remote.Status = pan.OfflineStatusFailed
+	remote.FileID = "download-folder"
+	r.remote[offlineHashA] = remote
+	remove := r.client.removeOffline
+	r.client.removeOffline = func(context.Context, string, string) error {
+		return errors.New("fixture removal failed")
+	}
+	if _, err := r.s.TryNext(t.Context(), record.ID); err == nil {
+		t.Fatal("expected removal failure")
+	}
+	if pending := r.s.database.OfflineDownload.GetX(t.Context(), record.ID); !pending.Recovery.RemovalStarted {
+		t.Fatalf("removal checkpoint missing: %+v", pending.Recovery)
+	}
+
+	r.client.removeOffline = remove
+	r.client.info = func(context.Context, string, string) (pan.FileInfo, error) {
+		return pan.FileInfo{
+			File: pan.File{ID: "download-folder", Name: "video.mp4", Size: domain.MinVideoSize},
+			Path: []pan.Directory{{ID: "10", Name: "Movies"}},
+		}, nil
+	}
+	result, err := r.s.TryNext(t.Context(), record.ID)
+	if err != nil || result.Status != "done" || result.ScanTaskID == 0 {
+		t.Fatalf("switch retry should complete task: %+v, %v", result, err)
+	}
+	if !slices.Equal(r.events, []string{"add:" + offlineHashA}) {
+		t.Fatalf("retry removed a task with video: %v", r.events)
+	}
+}
+
+// The directory branch uses the same size threshold as a direct file.
+func TestSwitchChecksVideoSizeInsideRemoteDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+		done bool
+	}{
+		{"video present", domain.MinVideoSize, true},
+		{"undersized video", domain.MinVideoSize - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			record := r.add(offlineHashA)
+			remote := r.remote[offlineHashA]
+			remote.Status = pan.OfflineStatusFailed
+			remote.FileID = "download-folder"
+			r.remote[offlineHashA] = remote
+			r.client.info = func(context.Context, string, string) (pan.FileInfo, error) {
+				return pan.FileInfo{
+					File: pan.File{ID: "download-folder", Name: "folder", IsDirectory: true},
+					Path: []pan.Directory{{ID: "10", Name: "Movies"}},
+				}, nil
+			}
+			r.client.list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+				return pan.FilePage{
+					Path:  []pan.Directory{{ID: "10", Name: "Movies"}},
+					Files: []pan.File{{ID: "video", Name: "video.mp4", Size: tc.size}},
+					Total: 1,
+				}, nil
+			}
+
+			result, err := r.s.TryNext(t.Context(), record.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.done {
+				if result.Status != "done" || result.ScanTaskID == 0 || !slices.Equal(r.events, []string{"add:" + offlineHashA}) {
+					t.Fatalf("directory video should complete task: %+v, %v", result, r.events)
+				}
+				return
+			}
+			if result.Hash != offlineHashB || !slices.Equal(r.events, []string{"add:" + offlineHashA, "remove:" + offlineHashA, "add:" + offlineHashB}) {
+				t.Fatalf("undersized directory video should switch: %+v, %v", result, r.events)
 			}
 		})
 	}
@@ -340,6 +758,241 @@ func TestFailedCancellationNeverSubmitsReplacement(t *testing.T) {
 	}
 }
 
+func TestInvalidMagnetNeverCreatesSubmission(t *testing.T) {
+	r := newRecoveryRig(t)
+	ctx := t.Context()
+	hash := strings.Repeat("x", 40)
+	r.s.catalogue.(*stubCatalogue).magnets["ABP-002"] = []domain.Magnet{{Hash: hash}}
+	_, err := r.s.AddForAccount(ctx, "100", "", "ABP-002", hash)
+	if !domain.IsKind(err, domain.KindInvalid) || len(r.events) != 0 || r.s.database.OfflineDownload.Query().ExistX(ctx) {
+		t.Fatalf("invalid hash reached submission: %v, events=%v", err, r.events)
+	}
+}
+
+func TestRejectedSubmissionStopsAndCancelsLocally(t *testing.T) {
+	for _, cause := range []error{
+		domain.E(domain.KindInvalid, "无效磁力", nil),
+		domain.E(domain.KindConflict, "空间不足", nil),
+		pan.ErrNotFound,
+		pan.ErrOfflineExists,
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			r := newRecoveryRig(t)
+			ctx := t.Context()
+			adds := 0
+			r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+				adds++
+				return "", cause
+			}
+			// A task owned by another directory must survive local controls.
+			r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, DirectoryID: "other"}
+			if _, err := r.s.AddForAccount(ctx, "100", "", "fixture-movie", offlineHashA); err == nil {
+				t.Fatal("expected rejection")
+			}
+			record := r.s.database.OfflineDownload.Query().OnlyX(ctx)
+			state := record.Recovery
+			if record.Status != offlinedownload.StatusFailed || record.Error == nil || state.Action != "" ||
+				state.SubmissionStarted || state.SwitchPending || !state.RetryAt.IsZero() {
+				t.Fatalf("rejected submission still active: %s, %+v", record.Status, state)
+			}
+			r.poll(24 * time.Hour)
+			activity, err := r.s.Activity(ctx)
+			if err != nil || len(activity.Tasks) != 1 || activity.Tasks[0].DownloadState != "" || activity.Tasks[0].CanSwitch {
+				t.Fatalf("rejected submission projection: %+v, %v", activity.Tasks, err)
+			}
+			if _, err := r.s.TryNext(ctx, record.ID); err == nil {
+				t.Fatal("rejected submission unexpectedly switched")
+			}
+			result, err := r.s.Cancel(ctx, record.ID)
+			if err != nil || result.Status != "cancelled" || adds != 1 || len(r.events) != 0 || len(r.remote) != 1 {
+				t.Fatalf("cancel = %+v, %v, adds=%d, events=%v", result, err, adds, r.events)
+			}
+		})
+	}
+}
+
+func TestSubmissionRetryBudgetSurvivesRestart(t *testing.T) {
+	r := newRecoveryRig(t)
+	ctx := t.Context()
+	adds := 0
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		adds++
+		return "", context.DeadlineExceeded
+	}
+	if _, err := r.s.AddForAccount(ctx, "100", "", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	for i, minutes := range []time.Duration{1, 2, 4, 8, 16} {
+		record := r.s.database.OfflineDownload.Query().OnlyX(ctx)
+		if !record.Recovery.RetryAt.Equal(r.now.Add(minutes * time.Minute)) {
+			t.Fatalf("retry %d due at %v", i+1, record.Recovery.RetryAt)
+		}
+		if i == 2 {
+			r.s = New(r.s.database, r.s.catalogue, r.s.drive, r.s.tasks, r.s.library, r.s.metadata, r.s.submitTimeout)
+			r.s.now = func() time.Time { return r.now }
+		}
+		r.now = record.Recovery.RetryAt
+		if err := r.s.Sync(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("retry %d: %v", i+1, err)
+		}
+	}
+	r.poll(24 * time.Hour)
+	record := r.s.database.OfflineDownload.Query().OnlyX(ctx)
+	if adds != 6 || record.Status != offlinedownload.StatusFailed || record.Recovery.Action != "" ||
+		!record.Recovery.RetryAt.IsZero() || !record.Recovery.SubmissionStarted || record.Error == nil {
+		t.Fatalf("budget failed: adds=%d, status=%s, recovery=%+v", adds, record.Status, record.Recovery)
+	}
+	if _, err := r.s.AddForAccount(ctx, "100", "", "fixture-movie", offlineHashA); !domain.IsKind(err, domain.KindConflict) || adds != 6 {
+		t.Fatalf("duplicated unconfirmed submission: %v, adds=%d", err, adds)
+	}
+	r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, DirectoryID: "other"}
+	if _, err := r.s.Cancel(ctx, record.ID); !domain.IsKind(err, domain.KindConflict) {
+		t.Fatalf("timeout lost cancellation guard: %v", err)
+	}
+	r.now = r.now.Add(cancelForceAfter)
+	if result, err := r.s.Cancel(ctx, record.ID); err != nil || result.Status != "cancelled" || len(r.remote) != 1 {
+		t.Fatalf("forced cancel after exhaustion: %+v, %v", result, err)
+	}
+}
+
+func TestLegacySubmissionOverBudgetOnlyChecksRemote(t *testing.T) {
+	r := newRecoveryRig(t)
+	ctx := t.Context()
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		return "", context.DeadlineExceeded
+	}
+	if _, err := r.s.AddForAccount(ctx, "100", "", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	record := r.s.database.OfflineDownload.Query().OnlyX(ctx)
+	record.Recovery.Failures = 20
+	r.s.database.OfflineDownload.UpdateOneID(record.ID).SetRecovery(record.Recovery).ExecX(ctx)
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		t.Fatal("resubmitted an exhausted checkpoint")
+		return "", nil
+	}
+	r.now = record.Recovery.RetryAt
+	if err := r.s.Sync(ctx); !domain.IsKind(err, domain.KindBusy) {
+		t.Fatal(err)
+	}
+	if got := r.s.database.OfflineDownload.GetX(ctx, record.ID); got.Status != offlinedownload.StatusFailed || got.Recovery.Action != "" {
+		t.Fatalf("legacy checkpoint still scheduled: %+v", got.Recovery)
+	}
+}
+
+func TestReplacementRejectionAfterRateLimit(t *testing.T) {
+	r := newRecoveryRig(t)
+	ctx := t.Context()
+	original := r.add(offlineHashA)
+	adds := 0
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		adds++
+		if adds == 1 {
+			return "", pan.NewRateLimitError("")
+		}
+		return "", domain.E(domain.KindInvalid, "无效磁力", nil)
+	}
+	if _, err := r.s.TryNext(ctx, original.ID); !domain.IsKind(err, domain.KindRateLimited) {
+		t.Fatal(err)
+	}
+	r.poll(pan.RateLimitCooldown - time.Second)
+	if adds != 1 {
+		t.Fatal("ignored provider cooldown")
+	}
+	r.now = r.now.Add(time.Second)
+	if err := r.s.Sync(ctx); !domain.IsKind(err, domain.KindInvalid) {
+		t.Fatal(err)
+	}
+	r.poll(24 * time.Hour)
+	current := r.s.database.OfflineDownload.GetX(ctx, original.ID)
+	if current.Status != offlinedownload.StatusFailed || currentHash(current) != offlineHashB ||
+		current.Recovery.SubmissionStarted || len(current.Recovery.Attempts) != 2 || adds != 2 {
+		t.Fatalf("rejected replacement retried: adds=%d, %+v", adds, current.Recovery)
+	}
+}
+
+func TestRejectionAfterTimeoutKeepsEarlierSubmissionGuard(t *testing.T) {
+	r := newRecoveryRig(t)
+	ctx := t.Context()
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		return "", context.DeadlineExceeded
+	}
+	if _, err := r.s.AddForAccount(ctx, "100", "", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		return "", domain.E(domain.KindConflict, "空间不足", nil)
+	}
+	r.now = r.now.Add(time.Minute)
+	if err := r.s.Sync(ctx); !domain.IsKind(err, domain.KindConflict) {
+		t.Fatal(err)
+	}
+	record := r.s.database.OfflineDownload.Query().OnlyX(ctx)
+	if record.Status != offlinedownload.StatusFailed || !record.Recovery.SubmissionStarted || record.Recovery.Action != "" {
+		t.Fatalf("lost earlier submission: %+v", record.Recovery)
+	}
+	if _, err := r.s.Cancel(ctx, record.ID); !domain.IsKind(err, domain.KindConflict) {
+		t.Fatalf("cancel did not wait for late task: %v", err)
+	}
+	r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, DirectoryID: "10"}
+	r.poll(time.Minute)
+	if len(r.remote) != 0 || r.s.database.OfflineDownload.GetX(ctx, record.ID).Status != offlinedownload.StatusCancelled {
+		t.Fatal("late task was left running")
+	}
+}
+
+func TestRateLimitedSubmissionCanCancelLocally(t *testing.T) {
+	r := newRecoveryRig(t)
+	ctx := t.Context()
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		return "", pan.NewRateLimitError("")
+	}
+	if _, err := r.s.AddForAccount(ctx, "100", "", "fixture-movie", offlineHashA); !domain.IsKind(err, domain.KindRateLimited) {
+		t.Fatal(err)
+	}
+	record := r.s.database.OfflineDownload.Query().OnlyX(ctx)
+	r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		t.Fatal("unexpected remote lookup")
+		return pan.OfflinePage{}, nil
+	}
+	if result, err := r.s.Cancel(ctx, record.ID); err != nil || result.Status != "cancelled" {
+		t.Fatalf("cancel: %+v, %v", result, err)
+	}
+}
+
+func TestReceiptSurvivesFailedSubmissionWrite(t *testing.T) {
+	r := newRecoveryRig(t)
+	ctx := t.Context()
+	adds := 0
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		adds++
+		return offlineHashB, nil
+	}
+	// Fail just the first write following the provider response.
+	interrupted := false
+	r.s.database.OfflineDownload.Use(func(next ent.Mutator) ent.Mutator {
+		return ent.MutateFunc(func(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+			if m.Op().Is(ent.OpUpdateOne) && !interrupted {
+				interrupted = true
+				return nil, errors.New("receipt write interrupted")
+			}
+			return next.Mutate(ctx, m)
+		})
+	})
+	if _, err := r.s.AddForAccount(ctx, "100", "", "fixture-movie", offlineHashA); err == nil {
+		t.Fatal("expected local write failure")
+	}
+	record := r.s.database.OfflineDownload.Query().OnlyX(ctx)
+	r.now = record.Recovery.RetryAt
+	if err := r.s.Sync(ctx); !domain.IsKind(err, domain.KindBusy) || adds != 1 {
+		t.Fatalf("missing receipt triggered another submission: %v, adds=%d", err, adds)
+	}
+	r.remote[offlineHashB] = pan.OfflineTask{Hash: offlineHashB, Status: pan.OfflineStatusRunning, DirectoryID: "10"}
+	if result, err := r.s.Cancel(ctx, record.ID); err != nil || result.Status != "cancelled" || len(r.remote) != 0 {
+		t.Fatalf("receipt not used for cancellation: %+v, %v", result, err)
+	}
+}
+
 func TestSubmissionTimeoutRecoversWithoutAnotherAdd(t *testing.T) {
 	r := newRecoveryRig(t)
 	add := r.client.addOffline
@@ -347,7 +1000,7 @@ func TestSubmissionTimeoutRecoversWithoutAnotherAdd(t *testing.T) {
 		_, _ = add(ctx, token, uri, dir)
 		return "", context.DeadlineExceeded
 	}
-	if _, err := r.s.AddForAccount(t.Context(), "100", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := r.s.AddForAccount(t.Context(), "100", "", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 	record := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
@@ -378,12 +1031,139 @@ func TestCancelBetweenSwitchAndSubmissionDoesNotStartNext(t *testing.T) {
 		t.Fatalf("expected submission failure, got %v", err)
 	}
 	r.client.addOffline = add
+	// The replacement submission outcome is unknown, so cancellation waits
+	// instead of assuming the remote task is absent.
+	if _, err := r.s.Cancel(t.Context(), record.ID); err == nil || !domain.IsKind(err, domain.KindConflict) {
+		t.Fatalf("cancel must wait for unconfirmed replacement: %v", err)
+	}
+	r.now = r.now.Add(cancelForceAfter)
 	if _, err := r.s.Cancel(t.Context(), record.ID); err != nil {
 		t.Fatal(err)
 	}
 	r.poll(time.Minute)
 	if len(r.remote) != 0 || !slices.Equal(r.events, []string{"add:" + offlineHashA, "remove:" + offlineHashA}) || r.s.database.OfflineDownload.GetX(t.Context(), record.ID).Status != offlinedownload.StatusCancelled {
 		t.Fatal("cancel started next candidate", r.events)
+	}
+}
+
+// A cancel must not abandon a submission whose remote outcome is still
+// unknown just because the task list has not caught up yet.
+func TestCancelWaitsForUnconfirmedSubmission(t *testing.T) {
+	r := newRecoveryRig(t)
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		return "", context.DeadlineExceeded
+	}
+	if _, err := r.s.AddForAccount(t.Context(), "100", "", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	record := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
+	if !record.Recovery.SubmissionStarted {
+		t.Fatalf("submission intent lost: %+v", record)
+	}
+	if _, err := r.s.Cancel(t.Context(), record.ID); err == nil || !domain.IsKind(err, domain.KindConflict) {
+		t.Fatalf("cancel without remote confirmation: %v", err)
+	}
+	pending := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if pending.Status != offlinedownload.StatusRunning || pending.Recovery.Action != actionCancel || !pending.Recovery.CancellingAt.Equal(r.now) {
+		t.Fatalf("unconfirmed cancel changed state: %+v", pending)
+	}
+	// The next scheduled observation sees the task and removes it before
+	// marking the record cancelled.
+	r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, FileID: "download-a", DirectoryID: "10"}
+	r.now = pending.Recovery.RetryAt
+	r.poll(0)
+	current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if current.Status != offlinedownload.StatusCancelled || len(r.remote) != 0 {
+		t.Fatalf("confirmed task was not cancelled: %+v, %v", current, r.remote)
+	}
+}
+
+func TestExplicitCancelForcesAfterGracePeriod(t *testing.T) {
+	r := newRecoveryRig(t)
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		return "", context.DeadlineExceeded
+	}
+	if _, err := r.s.AddForAccount(t.Context(), "100", "", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	record := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
+	if _, err := r.s.Cancel(t.Context(), record.ID); err == nil || !domain.IsKind(err, domain.KindConflict) {
+		t.Fatalf("first cancel unexpectedly bypassed confirmation: %v", err)
+	}
+	r.now = r.now.Add(cancelForceAfter)
+	result, err := r.s.Cancel(t.Context(), record.ID)
+	if err != nil || result.Status != "cancelled" {
+		t.Fatalf("forced cancel: %+v, %v", result, err)
+	}
+	current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if len(r.remote) != 0 || len(r.events) != 0 || !current.Recovery.CancellingAt.IsZero() || !current.Recovery.RetryAt.IsZero() {
+		t.Fatalf("forced cancel left state behind: %+v, %v, %v", current.Recovery, r.remote, r.events)
+	}
+}
+
+// Automatic recovery must keep an unconfirmed cancellation pending forever;
+// only an explicit user request may force it.
+func TestAutomaticRecoveryNeverForcesCancel(t *testing.T) {
+	r := newRecoveryRig(t)
+	r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+		return "", context.DeadlineExceeded
+	}
+	if _, err := r.s.AddForAccount(t.Context(), "100", "", "fixture-movie", offlineHashA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	record := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
+	if _, err := r.s.Cancel(t.Context(), record.ID); err == nil {
+		t.Fatal("cancel unexpectedly bypassed confirmation")
+	}
+	pending := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	r.now = pending.Recovery.CancellingAt.Add(cancelForceAfter + time.Minute)
+	if err := r.s.Sync(t.Context()); err == nil {
+		t.Fatal("automatic recovery resolved an unconfirmed cancellation")
+	}
+	current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if current.Status != offlinedownload.StatusRunning || current.Recovery.Action != actionCancel {
+		t.Fatalf("automatic recovery forced cancellation: %+v", current)
+	}
+}
+
+// Checkpoints written before CancellingAt existed must still get a grace
+// clock, even when only automatic recovery observes them.
+func TestLegacyPendingCancelStartsGraceClock(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	delete(r.remote, offlineHashA)
+	state := *record.Recovery
+	state.Action, state.NextHash, state.SubmissionStarted = actionCancel, "", true
+	state.CancellingAt, state.RetryAt = time.Time{}, time.Time{}
+	if err := r.s.database.OfflineDownload.UpdateOneID(record.ID).SetRecovery(&state).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Sync(t.Context()); err == nil {
+		t.Fatal("unconfirmed legacy cancellation was resolved")
+	}
+	current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if current.Status != offlinedownload.StatusRunning || current.Recovery.Action != actionCancel || !current.Recovery.CancellingAt.Equal(r.now) {
+		t.Fatalf("legacy cancel clock not started: %+v", current.Recovery)
+	}
+	r.now = current.Recovery.CancellingAt.Add(cancelForceAfter)
+	result, err := r.s.Cancel(t.Context(), record.ID)
+	if err != nil || result.Status != "cancelled" {
+		t.Fatalf("forced legacy cancel: %+v, %v", result, err)
+	}
+}
+
+// A submission confirmed earlier is safe to cancel even when its task has
+// already disappeared from the provider list.
+func TestCancelTreatsMissingConfirmedTaskAsRemoved(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	if record.Recovery.SubmissionStarted {
+		t.Fatalf("confirmed submission still pending: %+v", record)
+	}
+	delete(r.remote, offlineHashA)
+	result, err := r.s.Cancel(t.Context(), record.ID)
+	if err != nil || result.Status != "cancelled" || len(r.events) != 1 {
+		t.Fatalf("cancel confirmed task: %+v, %v, %v", result, err, r.events)
 	}
 }
 
@@ -427,7 +1207,7 @@ func TestSwitchKeepsHistoryVisibleAndDeduplicatesCurrentCandidate(t *testing.T) 
 		t.Fatal("switched task vanished", activity)
 	}
 	for _, hash := range []string{offlineHashA, offlineHashB} {
-		result, err := r.s.AddForAccount(t.Context(), "100", record.Code, hash)
+		result, err := r.s.AddForAccount(t.Context(), "100", "", record.Code, hash)
 		if err != nil || result.TaskID != record.ID {
 			t.Fatalf("candidate created duplicate: %+v, %v", result, err)
 		}
@@ -461,12 +1241,8 @@ func TestRecoveryStopsSwitchingWhenMovieWasIndexed(t *testing.T) {
 	r := newRecoveryRig(t)
 	record := r.add(offlineHashA)
 	film := r.s.database.Movie.Create().SetCode(record.Code).SaveX(t.Context())
-	source, _, err := r.s.drive.Mount(t.Context(), record.AccountID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	r.s.database.File.Create().SetFileID("existing-video").SetName("existing.mp4").SetSize(1).
-		SetAccountID(record.AccountID).SetRootID(source.Directory.ID).SetMovie(film).SaveX(t.Context())
+		SetAccountID(record.AccountID).SetRootID(record.DirectoryID).SetMovie(film).SaveX(t.Context())
 	r.poll(30 * time.Second)
 	r.poll(30 * time.Second)
 	if got := r.s.database.OfflineDownload.GetX(t.Context(), record.ID); !got.Recovery.Exhausted || len(r.events) != 1 {
@@ -494,6 +1270,30 @@ func TestManualSwitchResumesAfterErrorWithAutomationDisabled(t *testing.T) {
 	}
 }
 
+func TestEnablingAutoSwitchDoesNotReplayFailedHistory(t *testing.T) {
+	r := newRecoveryRig(t)
+	r.cfg.AutoSwitch = false
+	r.saveConfig(magnet.DefaultPreferences())
+	record := r.add(offlineHashA)
+	remote := r.remote[offlineHashA]
+	remote.Status = pan.OfflineStatusFailed
+	r.remote[offlineHashA] = remote
+	r.poll(30 * time.Second)
+	r.cfg.AutoSwitch = true
+	r.saveConfig(magnet.DefaultPreferences())
+	r.poll(90 * 24 * time.Hour)
+	got := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if got.Status != offlinedownload.StatusFailed || got.Recovery.SwitchPending || len(r.events) != 1 {
+		t.Fatalf("historical failure restarted: status=%s events=%v", got.Status, r.events)
+	}
+	if _, err := r.s.TryNext(t.Context(), record.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.events) != 3 || currentHash(r.s.database.OfflineDownload.GetX(t.Context(), record.ID)) != offlineHashB {
+		t.Fatalf("manual switch failed: %v", r.events)
+	}
+}
+
 func TestRecoveryReplacesExplicitFailureButDefersListingErrors(t *testing.T) {
 	r := newRecoveryRig(t)
 	record := r.add(offlineHashA)
@@ -516,7 +1316,7 @@ func TestSyncReusesObservedPagesAcrossRecoveryAndDuplicateHistory(t *testing.T) 
 	cat.magnets["ABP-002"] = []domain.Magnet{{Hash: hashC}, {Hash: hashD}}
 
 	first := r.add(offlineHashA)
-	secondRes, err := r.s.AddForAccount(t.Context(), "100", "ABP-002", hashC)
+	secondRes, err := r.s.AddForAccount(t.Context(), "100", "", "ABP-002", hashC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,7 +1390,7 @@ func TestSyncFallsBackWhenPartialListingMissesPendingSubmission(t *testing.T) {
 		_, _ = add(ctx, token, uri, dir)
 		return "", context.DeadlineExceeded
 	}
-	if _, err := r.s.AddForAccount(t.Context(), "100", "ABP-002", hashC); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := r.s.AddForAccount(t.Context(), "100", "", "ABP-002", hashC); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected timeout, got %v", err)
 	}
 	r.client.addOffline = add
@@ -618,6 +1418,97 @@ func TestSyncFallsBackWhenPartialListingMissesPendingSubmission(t *testing.T) {
 	}
 }
 
+// A record with an unknown provider status must not freeze the account's
+// recovery decisions: other tasks still get their stall detection in the same
+// poll, and the record itself stays untouched.
+func TestSyncRunsRecoveryDespiteIndividualSyncErrors(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	r.cfg.AutoSwitch = false
+	r.saveConfig(magnet.DefaultPreferences())
+	ctx := t.Context()
+
+	unknown := createDownload(r.s.database, ent.OfflineDownload{
+		AccountID: record.AccountID, DirectoryID: record.DirectoryID,
+		Code: record.Code, Hash: "unknown-status", InfoHash: "unknown-status",
+	}).SetStatus(offlinedownload.StatusRunning).SaveX(ctx)
+
+	r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{
+			r.remote[offlineHashA],
+			{Hash: unknown.Hash, Status: 99},
+		}}, nil
+	}
+	r.now = r.now.Add(70 * time.Second)
+	if err := r.s.Sync(ctx); err == nil || !strings.Contains(err.Error(), "未知的离线任务状态 99") {
+		t.Fatalf("sync error = %v", err)
+	}
+	if current := r.s.database.OfflineDownload.GetX(ctx, record.ID); !current.Recovery.Stalled {
+		t.Fatalf("stalled task was not reported despite the sync error: %+v", current.Recovery)
+	}
+	if len(r.events) != 1 {
+		t.Fatalf("recovery took an action despite AutoSwitch=false: %v", r.events)
+	}
+	if kept := r.s.database.OfflineDownload.GetX(ctx, unknown.ID); kept.Status != offlinedownload.StatusRunning || kept.Recovery != nil {
+		t.Fatalf("unknown status leaked into its record: %+v", kept)
+	}
+}
+
+// Recovery now runs despite a record's sync error, but a failed update must
+// never let it act on stale state: the provider's unknown status is re-checked
+// before anything is removed.
+func TestSyncRecoveryDefersDestructiveActionOnUnknownStatus(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	ctx := t.Context()
+	sess, err := r.s.drive.OpenSource(ctx, firstMountedSource(t, r.s.drive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := updateTestTask(r.s, ctx, sess, record, pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusFailed}); err != nil {
+		t.Fatal(err)
+	}
+
+	unknown := r.remote[offlineHashA]
+	unknown.Status = 99
+	r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{unknown}}, nil
+	}
+	if err := r.s.Sync(ctx); err == nil || !strings.Contains(err.Error(), "未知的离线任务状态 99") {
+		t.Fatalf("sync error = %v", err)
+	}
+	if !slices.Equal(r.events, []string{"add:" + offlineHashA}) || len(r.remote) != 1 {
+		t.Fatalf("unknown status reached a destructive action: events=%v remote=%v", r.events, r.remote)
+	}
+	current := r.s.database.OfflineDownload.GetX(ctx, record.ID)
+	if current.Hash != offlineHashA || current.Recovery.Action != actionSwitch || current.Recovery.RetryAt.IsZero() {
+		t.Fatalf("switch was not deferred: %+v", current.Recovery)
+	}
+}
+
+// An incomplete listing must keep suppressing recovery: a page error cannot
+// drive stall decisions from the previous observation.
+func TestSyncListingErrorDoesNotDriveRecovery(t *testing.T) {
+	r := newRecoveryRig(t)
+	record := r.add(offlineHashA)
+	r.cfg.AutoSwitch = false
+	r.saveConfig(magnet.DefaultPreferences())
+	ctx := t.Context()
+
+	listingError := errors.New("fixture listing unavailable")
+	r.now = r.now.Add(70 * time.Second)
+	r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
+		return pan.OfflinePage{}, listingError
+	}
+	if err := r.s.Sync(ctx); !errors.Is(err, listingError) {
+		t.Fatalf("sync error = %v", err)
+	}
+	current := r.s.database.OfflineDownload.GetX(ctx, record.ID)
+	if current.Recovery.Stalled || current.Status != offlinedownload.StatusRunning || len(r.events) != 1 {
+		t.Fatalf("listing error drove recovery: %+v events=%v", current.Recovery, r.events)
+	}
+}
+
 func TestRecoveryDoesNotHeadOfLineBlockAcrossMultipleStalledTasks(t *testing.T) {
 	const (
 		hashC = "cccccccccccccccccccccccccccccccccccccccc"
@@ -631,11 +1522,11 @@ func TestRecoveryDoesNotHeadOfLineBlockAcrossMultipleStalledTasks(t *testing.T) 
 	cat.magnets["ABP-003"] = []domain.Magnet{{Hash: hashE}, {Hash: hashF}}
 
 	first := r.add(offlineHashA)
-	res2, err := r.s.AddForAccount(t.Context(), "100", "ABP-002", hashC)
+	res2, err := r.s.AddForAccount(t.Context(), "100", "", "ABP-002", hashC)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res3, err := r.s.AddForAccount(t.Context(), "100", "ABP-003", hashE)
+	res3, err := r.s.AddForAccount(t.Context(), "100", "", "ABP-003", hashE)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,13 +1614,16 @@ func TestRecoveryStopsSourceOnAccountAuthError(t *testing.T) {
 	cat.magnets["ABP-002"] = []domain.Magnet{{Hash: hashC}, {Hash: hashD}}
 
 	_ = r.add(offlineHashA)
-	res2, err := r.s.AddForAccount(t.Context(), "100", "ABP-002", hashC)
+	res2, err := r.s.AddForAccount(t.Context(), "100", "", "ABP-002", hashC)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.poll(0)
 
 	removeCalls := 0
+	r.client.refreshToken = func(context.Context, string) (pan.Tokens, error) {
+		return pan.Tokens{}, pan.ErrUnauthorized
+	}
 	r.client.removeOffline = func(_ context.Context, _, hash string) error {
 		removeCalls++
 		if hash != offlineHashA {
@@ -740,8 +1634,7 @@ func TestRecoveryStopsSourceOnAccountAuthError(t *testing.T) {
 
 	r.poll(30 * time.Second)
 	r.poll(30 * time.Second)
-	// A remote authorization failure does not remove a Cookie account or its mount.
-	// This sync pass must stop before processing the next task.
+
 	if removeCalls != 1 {
 		t.Fatalf("expected recovery to abort source on ErrUnauthorized, got %d remove calls", removeCalls)
 	}
@@ -751,227 +1644,96 @@ func TestRecoveryStopsSourceOnAccountAuthError(t *testing.T) {
 	}
 }
 
-func TestOriginalRestartBudgetSurvivesTimeout(t *testing.T) {
+func TestCancelFailedTaskErrorDoesNotRegressStatusToRunning(t *testing.T) {
 	r := newRecoveryRig(t)
 	record := r.add(offlineHashA)
-	remote := r.remote[offlineHashA]
-	remote.Status = pan.OfflineStatusFailed
-	remote.CanRestart = true
-	r.remote[offlineHashA] = remote
-	calls := 0
-	r.client.restartOffline = func(hash string) error {
-		calls++
-		stored := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
-		if hash != record.InfoHash || stored.Recovery.RestartAttempts != calls {
-			t.Fatal("restart budget was not persisted before request")
-		}
-		return context.DeadlineExceeded
+	r.s.database.OfflineDownload.UpdateOneID(record.ID).SetStatus(offlinedownload.StatusFailed).ExecX(t.Context())
+	r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusFailed, FileID: "download-a", DirectoryID: "10"}
+
+	failure := errors.New("remove failed")
+	r.client.removeOffline = func(context.Context, string, string) error {
+		return failure
 	}
-	r.poll(time.Minute)
-	if calls != 0 {
-		t.Fatal("first observation restarted download")
+	if _, err := r.s.Cancel(t.Context(), record.ID); !errors.Is(err, failure) {
+		t.Fatalf("cancel error = %v, want %v", err, failure)
 	}
-	for i := 1; i <= 3; i++ {
-		r.now = r.now.Add(24 * time.Hour)
-		if err := r.s.Sync(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("restart %d: %v", i, err)
-		}
-		remote.CanRestart = false
-		r.remote[offlineHashA] = remote
-		r.poll(time.Minute)
-		if calls != i || len(r.events) != 1 {
-			t.Fatalf("task repeated or switched during grace period %v", r.events)
-		}
-		remote.CanRestart = true
-		r.remote[offlineHashA] = remote
+	got := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if got.Status != offlinedownload.StatusFailed {
+		t.Fatalf("failed task regressed to status %q on cancel error", got.Status)
 	}
-	r.poll(24 * time.Hour)
-	if calls != 3 {
-		t.Fatal("restart budget exceeded")
+	if got.Recovery == nil || got.Recovery.Action != actionCancel {
+		t.Fatalf("cancel action not persisted: %+v", got.Recovery)
 	}
 }
 
-func TestSyncSkipsCooldownFailedTaskWithoutPagingHistory(t *testing.T) {
+func TestAdvanceRespectsRetryAtUpdatedWhileWaitingForOperationLock(t *testing.T) {
 	r := newRecoveryRig(t)
 	record := r.add(offlineHashA)
-	remote := r.remote[offlineHashA]
-	remote.Status = pan.OfflineStatusFailed
-	remote.CanRestart = true
-	r.remote[offlineHashA] = remote
+	state := recovery(record, r.s.database.OfflineDownload.GetX(t.Context(), record.ID).Recovery.Preferences)
+	state.Action = actionSwitch
+	state.NextHash = offlineHashB
+	r.s.database.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).ExecX(t.Context())
 
-	pageCalls := 0
-	r.client.offlineTasks = func(_ context.Context, _ string, page int) (pan.OfflinePage, error) {
-		pageCalls++
-		if page == 1 {
-			return pan.OfflinePage{PageCount: 3, Tasks: []pan.OfflineTask{r.remote[offlineHashA]}}, nil
-		}
-		return pan.OfflinePage{PageCount: 3}, nil
+	unlockHash, err := r.s.operations.Lock(t.Context(), record.AccountID, offlineHashB)
+	if err != nil {
+		t.Fatal(err)
 	}
-	restarts := 0
-	r.client.restartOffline = func(string) error {
-		restarts++
+	remoteCalls := 0
+	r.client.removeOffline = func(context.Context, string, string) error {
+		remoteCalls++
 		return nil
 	}
 
-	// First failure observation enters 24h cooldown without restarting.
-	r.poll(time.Minute)
-	if restarts != 0 {
-		t.Fatalf("unexpected immediate restart: %d", restarts)
-	}
+	done := make(chan error, 1)
+	go func() {
+		_, advanceErr := r.s.advance(t.Context(), record.ID, "", nil)
+		done <- advanceErr
+	}()
 
-	// During cooldown, Sync must not fetch any offline history pages.
-	pageCalls = 0
-	r.poll(time.Minute)
-	r.poll(time.Hour)
-	if pageCalls != 0 {
-		t.Fatalf("cooldown failed task triggered %d page fetches, want 0", pageCalls)
-	}
+	// Wait briefly so advance acquires lockTask and blocks on operations.Lock(offlineHashB).
+	time.Sleep(30 * time.Millisecond)
+	retryAt := r.now.Add(5 * time.Minute)
+	updated := recovery(r.s.database.OfflineDownload.GetX(t.Context(), record.ID), state.Preferences)
+	updated.RetryAt = retryAt
+	updated.Failures = 3
+	r.s.database.OfflineDownload.UpdateOneID(record.ID).SetRecovery(updated).ExecX(t.Context())
+	unlockHash()
 
-	// Once cooldown elapses, Sync resumes and restarts the task.
-	r.poll(23 * time.Hour)
-	if restarts != 1 || pageCalls != 3 {
-		t.Fatalf("after cooldown expected restart=1 pageCalls=3, got restart=%d pageCalls=%d", restarts, pageCalls)
+	if err := <-done; err != nil {
+		t.Fatalf("advance returned error: %v", err)
 	}
-	stored := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
-	if stored.Status != offlinedownload.StatusRunning || stored.Recovery.RestartAttempts != 1 {
-		t.Fatalf("expected StatusRunning and RestartAttempts=1 after restart, got status=%s recovery=%+v", stored.Status, stored.Recovery)
+	if remoteCalls != 0 {
+		t.Fatalf("advance ignored fresh RetryAt and made %d remote calls", remoteCalls)
 	}
-
-	// Immediately after restart, Sync must keep polling and observe progress
-	// rather than being blinded by the 24h RestartAt cooldown.
-	remote = r.remote[offlineHashA]
-	remote.Status = pan.OfflineStatusRunning
-	remote.Progress = 65
-	remote.RawProgress = 65
-	remote.CanRestart = false
-	r.remote[offlineHashA] = remote
-	pageCalls = 0
-	r.poll(time.Minute)
-	stored = r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
-	if pageCalls == 0 || stored.Progress != 65 {
-		t.Fatalf("restarted task was skipped during cooldown: pageCalls=%d progress=%d", pageCalls, stored.Progress)
+	got := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if got.Recovery == nil || !got.Recovery.RetryAt.Equal(retryAt) || got.Recovery.Failures != 3 {
+		t.Fatalf("advance overwrote fresh backoff state: %+v", got.Recovery)
 	}
 }
 
-func TestDeferActionTerminatesConflictAndExcessiveRetries(t *testing.T) {
-	t.Run("conflict", func(t *testing.T) {
-		r := newRecoveryRig(t)
-		r.client.addOffline = func(context.Context, string, string, string) (string, error) {
-			return "", pan.ErrOfflineExists
-		}
-		r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, DirectoryID: "other-dir"}
-
-		if _, err := r.s.AddForAccount(t.Context(), "100", "fixture-movie", offlineHashA); !domain.IsKind(err, domain.KindConflict) {
-			t.Fatalf("expected conflict error, got %v", err)
-		}
-		rec := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
-		if rec.Status != offlinedownload.StatusFailed || rec.Recovery.Action != "" || !rec.Recovery.Exhausted || !rec.Recovery.RetryAt.IsZero() {
-			t.Fatalf("conflict action was not terminated: %+v %+v", rec, rec.Recovery)
-		}
-		pageCalls := 0
-		r.client.offlineTasks = func(context.Context, string, int) (pan.OfflinePage, error) {
-			pageCalls++
-			return pan.OfflinePage{PageCount: 1}, nil
-		}
-		r.poll(2 * time.Hour)
-		if pageCalls != 0 {
-			t.Fatalf("terminated conflict task kept polling: %d", pageCalls)
-		}
-	})
-
-	t.Run("max_failures", func(t *testing.T) {
-		r := newRecoveryRig(t)
-		transient := errors.New("temporary upstream failure")
-		r.client.addOffline = func(context.Context, string, string, string) (string, error) {
-			return "", transient
-		}
-		if _, err := r.s.AddForAccount(t.Context(), "100", "fixture-movie", offlineHashA); !errors.Is(err, transient) {
-			t.Fatalf("expected transient error, got %v", err)
-		}
-		rec := r.s.database.OfflineDownload.Query().OnlyX(t.Context())
-		for i := 1; i < maxActionFailures; i++ {
-			if rec.Status != offlinedownload.StatusRunning || rec.Recovery.Action != actionSubmit {
-				t.Fatalf("attempt %d terminated early: %+v %+v", i, rec, rec.Recovery)
-			}
-			r.now = rec.Recovery.RetryAt
-			if err := r.s.Sync(t.Context()); !errors.Is(err, transient) {
-				t.Fatalf("attempt %d: %v", i+1, err)
-			}
-			rec = r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
-		}
-		if rec.Status != offlinedownload.StatusFailed || rec.Recovery.Action != "" || !rec.Recovery.Exhausted || !rec.Recovery.RetryAt.IsZero() || rec.Recovery.Failures != 0 {
-			t.Fatalf("task did not terminate cleanly after maxActionFailures: %+v %+v", rec, rec.Recovery)
-		}
-	})
-
-	t.Run("cancel_never_abandoned_and_running_preserved_on_switch_abort", func(t *testing.T) {
-		r := newRecoveryRig(t)
-		rec := r.add(offlineHashA)
-		// Stalled switch failing before removal must keep the running task alive.
-		r.client.removeOffline = func(context.Context, string, string) error {
-			return errors.New("temporary remove error")
-		}
-		delete(r.remote, offlineHashA)
-		// Trigger manual switch against a missing remote task (KindConflict before removal).
-		if _, err := r.s.TryNext(t.Context(), rec.ID); !domain.IsKind(err, domain.KindConflict) {
-			t.Fatalf("expected conflict error, got %v", err)
-		}
-		got := r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
-		if got.Status != offlinedownload.StatusRunning || got.Recovery.Action != "" || !got.Recovery.Exhausted || got.Recovery.Failures != 0 {
-			t.Fatalf("switch abort before removal should preserve running task: %+v %+v", got, got.Recovery)
-		}
-
-		// Explicit Cancel must keep retrying past maxActionFailures rather than dropping intent.
-		r.remote[offlineHashA] = pan.OfflineTask{Hash: offlineHashA, Status: pan.OfflineStatusRunning, Progress: 21, DirectoryID: "10"}
-		if _, err := r.s.Cancel(t.Context(), rec.ID); err == nil {
-			t.Fatal("expected cancel failure")
-		}
-		got = r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
-		for i := 1; i <= maxActionFailures; i++ {
-			r.now = got.Recovery.RetryAt
-			_ = r.s.Sync(t.Context())
-			got = r.s.database.OfflineDownload.GetX(t.Context(), rec.ID)
-			if got.Recovery.Action != actionCancel {
-				t.Fatalf("cancel action dropped at failure %d: %+v", i, got.Recovery)
-			}
-		}
-	})
-}
-
-func TestOriginalRestartBusyErrorRestoresBudgetAndUsesShortBackoff(t *testing.T) {
+func TestRecordSubmissionPersistsCompletionWithoutScanAfterMountChange(t *testing.T) {
 	r := newRecoveryRig(t)
 	record := r.add(offlineHashA)
-	remote := r.remote[offlineHashA]
-	remote.Status = pan.OfflineStatusFailed
-	remote.CanRestart = true
-	r.remote[offlineHashA] = remote
 
-	busy := domain.E(domain.KindBusy, "115 rate limited", nil)
-	calls := 0
-	r.client.restartOffline = func(string) error {
-		calls++
-		if calls == 1 {
-			return busy
-		}
-		return nil
+	// Simulate mount directory change after remote submission succeeded.
+	r.client.list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		return pan.FilePage{Path: []pan.Directory{{ID: "0", Name: "root"}, {ID: "20", Name: "NewDir"}}}, nil
+	}
+	if _, err := r.s.drive.SelectDirectoryForAccount(t.Context(), record.AccountID, "20"); err != nil {
+		t.Fatal(err)
 	}
 
-	r.poll(time.Minute)
-	r.now = r.now.Add(24 * time.Hour)
-	if err := r.s.Sync(t.Context()); !errors.Is(err, busy) {
-		t.Fatalf("expected busy error, got %v", err)
+	state := recovery(record, r.s.database.OfflineDownload.GetX(t.Context(), record.ID).Recovery.Preferences)
+	err := r.s.recordSubmission(t.Context(), record, state, pan.OfflineTask{
+		Hash:   offlineHashB,
+		Status: pan.OfflineStatusDone,
+		FileID: "download-b",
+	})
+	if err != nil {
+		t.Fatalf("recordSubmission error = %v", err)
 	}
-	stored := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
-	if stored.Recovery.RestartAttempts != 0 {
-		t.Fatalf("busy error consumed restart budget: %+v", stored.Recovery)
-	}
-	if !stored.Recovery.RestartAt.Equal(r.now.Add(5 * time.Minute)) {
-		t.Fatalf("expected 5m short backoff, got %v (now=%v)", stored.Recovery.RestartAt, r.now)
-	}
-
-	r.poll(5 * time.Minute)
-	stored = r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
-	if calls != 2 || stored.Recovery.RestartAttempts != 1 {
-		t.Fatalf("short backoff retry did not succeed: calls=%d recovery=%+v", calls, stored.Recovery)
+	got := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
+	if got.Status != offlinedownload.StatusDone || got.FileID != "download-b" || got.ScanTaskID != 0 {
+		t.Fatalf("expected completion persisted without targeted scan after mount change: %+v", got)
 	}
 }

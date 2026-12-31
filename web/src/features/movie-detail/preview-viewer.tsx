@@ -6,7 +6,6 @@ import { MediaImage } from '@/components/media-image'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { cn } from 'cn'
-import { createPreviewFrame } from './preview-frame'
 import {
   DOUBLE_TAP_SCALE,
   FIT_SCALE,
@@ -14,6 +13,7 @@ import {
   PINCH_ZOOM_STEP,
   WHEEL_ZOOM_STEP,
   canPan,
+  createPreviewFrame,
   panBy,
   previewBase,
   stepIndex,
@@ -58,7 +58,7 @@ export function MoviePreviewViewer({
   // Keep the active thumbnail in view without scrollIntoView, which would move the page as well.
   useEffect(() => {
     const strip = stripRef.current
-    const active = strip?.querySelector<HTMLElement>('[data-active="true"]')
+    const active = strip?.querySelector<HTMLElement>('[aria-current="true"]')
     if (!strip || !active) return
     const stripRect = strip.getBoundingClientRect()
     const activeRect = active.getBoundingClientRect()
@@ -116,7 +116,8 @@ export function MoviePreviewViewer({
               <button
                 key={`${image.original}:${itemIndex}`}
                 type="button"
-                data-active={itemIndex === activeIndex ? 'true' : undefined}
+                aria-label={`查看预览图 ${itemIndex + 1}`}
+                aria-current={itemIndex === activeIndex ? 'true' : undefined}
                 onClick={() => onIndexChange(itemIndex)}
                 className={cn(
                   'group shrink-0 cursor-pointer rounded-xl p-1 transition-colors',
@@ -129,7 +130,7 @@ export function MoviePreviewViewer({
                     itemIndex === activeIndex ? 'opacity-100' : 'opacity-50 group-hover:opacity-100'
                   )}
                 >
-                  <MediaImage source={image.thumbnail || image.original} className="object-cover" />
+                  <MediaImage source={image.thumbnail || image.original} width={320} className="object-cover" />
                 </span>
               </button>
             ))}

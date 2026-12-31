@@ -2,6 +2,8 @@ package monitor
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 	"github.com/ppxb/miyabi/internal/magnet"
+	"github.com/ppxb/miyabi/internal/settings"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -18,6 +21,13 @@ type mockDiscoverer struct {
 	mu          sync.Mutex
 	actorMovies map[string][]domain.Movie
 	browseErr   error
+	// paginate slices actorMovies by Page/Limit; backfill tests need it to
+	// observe real page advancement.
+	paginate  bool
+	lastPage  int
+	actorPage int
+	// emptyMorePage returns an empty page that still advertises another page.
+	emptyMorePage int
 }
 
 func newMockDiscoverer() *mockDiscoverer {
@@ -30,13 +40,69 @@ func (f fixture) addMovie(ctx context.Context, movieID string, opts AddMovieOpti
 		Cover: "https://example.com/cover.jpg", ReleaseDate: "2026-10-01"}, opts)
 }
 
-func (m *mockDiscoverer) BrowseMovies(_ context.Context, options domain.BrowseOptions) ([]domain.Movie, error) {
+func (m *mockDiscoverer) ActorWorksPage(_ context.Context, actorID string, page int) ([]domain.Movie, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.actorPage++
 	if m.browseErr != nil {
-		return nil, m.browseErr
+		return nil, false, m.browseErr
 	}
-	return m.actorMovies[options.EntityID], nil
+	m.lastPage = page
+	if m.emptyMorePage == page {
+		return nil, true, nil
+	}
+	movies := m.actorMovies[actorID]
+	if !m.paginate {
+		return movies, false, nil
+	}
+	start := (page - 1) * actorFeedPageSize
+	if start >= len(movies) {
+		return nil, false, nil
+	}
+	end := start + actorFeedPageSize
+	if end > len(movies) {
+		end = len(movies)
+	}
+	return movies[start:end], end < len(movies), nil
+}
+
+// mockResolver stands in for the optional JavDB account.
+type mockResolver struct {
+	mu        sync.Mutex
+	available bool
+	ids       map[string]string
+	calls     int
+}
+
+func (m *mockResolver) JavdbAvailable(context.Context) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.available
+}
+
+func (m *mockResolver) ResolveActorID(_ context.Context, names []string) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if !m.available {
+		return "", false, nil
+	}
+	for _, name := range names {
+		if id := m.ids[compactActorName(name)]; id != "" {
+			return id, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (m *mockResolver) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
+}
+
+func compactActorName(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(name), ""))
 }
 
 // mockFANZA knows the actresses in ids by name and lists works by actress id.
@@ -45,6 +111,7 @@ type mockFANZA struct {
 	ids        map[string]string
 	works      map[string][]domain.Movie
 	resolveErr error
+	worksErr   error
 }
 
 func (m *mockFANZA) ResolveActress(_ context.Context, names []string) (string, error) {
@@ -64,13 +131,34 @@ func (m *mockFANZA) ResolveActress(_ context.Context, names []string) (string, e
 func (m *mockFANZA) ActressWorks(_ context.Context, id string) ([]domain.Movie, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.worksErr != nil {
+		return nil, m.worksErr
+	}
 	return m.works[id], nil
+}
+
+func (m *mockFANZA) ActressWorksPage(_ context.Context, id string, offset int) ([]domain.Movie, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.worksErr != nil {
+		return nil, false, m.worksErr
+	}
+	works := m.works[id]
+	if offset >= len(works) {
+		return nil, false, nil
+	}
+	end := offset + actorFeedPageSize
+	if end > len(works) {
+		end = len(works)
+	}
+	return works[offset:end], end < len(works), nil
 }
 
 type fixture struct {
 	service  *Service
 	discover *mockDiscoverer
 	fanza    *mockFANZA
+	resolver *mockResolver
 	// identities overrides the default library actor, named by its key and
 	// browsed on JavDB under the same id.
 	identities map[string]ActorIdentity
@@ -88,8 +176,9 @@ func newFixture(t *testing.T) fixture {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	f := fixture{discover: newMockDiscoverer(), identities: map[string]ActorIdentity{}, lookupErrors: map[string]error{},
-		fanza: &mockFANZA{ids: map[string]string{}, works: map[string][]domain.Movie{}},
-		tasks: tasks.NewService(store.Client, tasks.NewRegistry()), client: store.Client}
+		fanza:    &mockFANZA{ids: map[string]string{}, works: map[string][]domain.Movie{}},
+		resolver: &mockResolver{available: true, ids: map[string]string{}},
+		tasks:    tasks.NewService(store.Client, tasks.NewRegistry()), client: store.Client}
 	lookup := func(_ context.Context, key string) (ActorIdentity, error) {
 		if lookupErr := f.lookupErrors[key]; lookupErr != nil {
 			return ActorIdentity{}, lookupErr
@@ -102,8 +191,38 @@ func newFixture(t *testing.T) fixture {
 		}
 		return ActorIdentity{Key: key, Name: key, Names: []string{key}, JavdbID: key}, nil
 	}
-	f.service = New(store.Client, f.discover, f.fanza, lookup, f.tasks)
+	filmography := func(ctx context.Context, _ string, fanzaID string, _ time.Time) ([]domain.Movie, error) {
+		if fanzaID == "" {
+			return nil, nil
+		}
+		return f.fanza.ActressWorks(ctx, fanzaID)
+	}
+	f.service = New(store.Client, f.discover, f.fanza, lookup, filmography, f.tasks)
+	f.service.SetActorIDResolver(f.resolver)
 	return f
+}
+
+func (service *Service) ActorFeed(ctx context.Context, actorSubscriptionID, page, limit int) ([]Item, error) {
+	result, err := service.ActorFeedPage(ctx, actorSubscriptionID, page, limit)
+	return result.Items, err
+}
+
+func TestEmptyUpdateLeavesSubscriptionAndNotificationsUntouched(t *testing.T) {
+	f, ctx := newFixture(t), t.Context()
+	item, err := f.addMovie(ctx, "m1", AddMovieOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.client.Subscription.GetX(ctx, item.ID)
+	version := f.tasks.Version()
+	got, err := f.service.Update(ctx, item.ID, UpdateOptions{})
+	if err != nil || got.ID != item.ID || !got.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("empty update returned %+v, %v", got, err)
+	}
+	after := f.client.Subscription.GetX(ctx, item.ID)
+	if !after.UpdatedAt.Equal(before.UpdatedAt) || f.tasks.Version() != version {
+		t.Fatal("empty update wrote or published a change")
+	}
 }
 
 func TestMovieSubscriptionLifecycle(t *testing.T) {
@@ -157,32 +276,57 @@ func TestRemovingActorDropsOnlyItsOwnWorks(t *testing.T) {
 
 func TestSubscriptionSettings(t *testing.T) {
 	f, ctx := newFixture(t), t.Context()
-	cfg, err := f.service.Config(ctx)
-	if err != nil || cfg.CheckTime != "00:00" || cfg.Preferences != magnet.DefaultPreferences() {
-		t.Fatalf("default config mismatch: %#v %v", cfg, err)
+	store := settings.NewStore(f.client)
+	cfg, err := store.Subscription(ctx)
+	if err != nil || cfg.CheckTime != "00:00" || cfg.Preferences != magnet.DefaultPreferences() || cfg.AutoDownload.Mode != settings.AutoDownloadOff {
+		t.Fatalf("default settings mismatch: %#v %v", cfg, err)
 	}
 	cfg.CheckTime, cfg.Preferences.Subtitle = "05:30", magnet.PreferenceRequired
 	cfg.Download.AutoSwitch = false
-	if _, err := f.service.UpdateConfig(ctx, cfg); err != nil {
+	if _, err := store.UpdateSubscription(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if saved, err := f.service.Config(ctx); err != nil || saved != cfg {
+	if saved, err := store.Subscription(ctx); err != nil || saved != cfg {
 		t.Fatalf("round trip mismatch: %#v %v", saved, err)
 	}
-	normalized, err := f.service.UpdateConfig(ctx, Config{CheckTime: ""})
-	if err != nil || normalized.CheckTime != "00:00" {
-		t.Fatalf("expected normalized check_time 00:00, got %#v %v", normalized, err)
+	normalized, err := store.UpdateSubscription(ctx, settings.Subscription{CheckTime: ""})
+	if err != nil || normalized.CheckTime != "00:00" || normalized.AutoDownload.Mode != settings.AutoDownloadOff {
+		t.Fatalf("expected normalized defaults, got %#v %v", normalized, err)
 	}
-	for name, mutate := range map[string]func(*Config){
-		"hour out of range": func(c *Config) { c.CheckTime = "25:00" },
-		"missing minutes":   func(c *Config) { c.CheckTime = "4" },
-		"unknown level":     func(c *Config) { c.Preferences.HD = "sometimes" },
+	for name, mutate := range map[string]func(*settings.Subscription){
+		"hour out of range": func(c *settings.Subscription) { c.CheckTime = "25:00" },
+		"missing minutes":   func(c *settings.Subscription) { c.CheckTime = "4" },
+		"unknown level":     func(c *settings.Subscription) { c.Preferences.HD = "sometimes" },
+		"unknown auto mode": func(c *settings.Subscription) { c.AutoDownload.Mode = "everything" },
+		"missing account":   func(c *settings.Subscription) { c.AutoDownload = settings.AutoDownload{Mode: settings.AutoDownloadNew} },
 	} {
 		bad := cfg
 		mutate(&bad)
-		if _, err := f.service.UpdateConfig(ctx, bad); !domain.IsKind(err, domain.KindInvalid) {
+		if _, err := store.UpdateSubscription(ctx, bad); !domain.IsKind(err, domain.KindInvalid) {
 			t.Errorf("%s: expected KindInvalid, got %v", name, err)
 		}
+	}
+	cfg.AutoDownload = settings.AutoDownload{Mode: settings.AutoDownloadAll, AccountID: "account-1"}
+	if saved, err := store.UpdateSubscription(ctx, cfg); err != nil || saved.AutoDownload != cfg.AutoDownload {
+		t.Fatalf("auto download round trip: %#v %v", saved, err)
+	}
+}
+
+func TestActorTargetsIncludeAllAvatarsNewestFirst(t *testing.T) {
+	f, ctx := newFixture(t), t.Context()
+	var actors []*ent.SubscriptionCreate
+	for i := range 101 {
+		key := strconv.Itoa(i)
+		actors = append(actors, f.client.Subscription.Create().SetKind(subscription.KindActor).
+			SetTargetID(key).SetTitle("Actor "+key).SetCover("avatar-"+key).SetStatus(subscription.StatusActive))
+	}
+	f.client.Subscription.CreateBulk(actors...).ExecX(ctx)
+	targets, err := f.service.Targets(ctx, "actor")
+	if err != nil || len(targets) != 101 {
+		t.Fatalf("actor count=%d err=%v", len(targets), err)
+	}
+	if targets[0].Title != "Actor 100" || targets[0].Cover != "avatar-100" || targets[100].TargetID != "0" {
+		t.Fatalf("first=%+v last=%+v", targets[0], targets[100])
 	}
 }
 
@@ -224,7 +368,7 @@ func TestSubscriptionTargetsAndPagination(t *testing.T) {
 	}
 
 	// Pagination test
-	page1, err := f.service.List(ctx, "movie", 1, 2)
+	page1, err := f.service.List(ctx, "movie", -1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +402,42 @@ func TestSubscriptionTargetsAndPagination(t *testing.T) {
 
 	_ = m1
 	_ = m2
+}
+
+func TestActorFeedPageReportsTotalWithoutOverlappingPages(t *testing.T) {
+	f, ctx := newFixture(t), t.Context()
+	f.discover.actorMovies["act1"] = []domain.Movie{
+		{ID: "m-one", Code: "ONE-001", Title: "One", ReleaseDate: "2099-11-02"},
+		{ID: "m-two", Code: "TWO-001", Title: "Two", ReleaseDate: "2099-11-01"},
+	}
+	actor, err := f.service.AddActor(ctx, "act1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := f.service.ActorFeedPage(ctx, actor.ID, 0, 1)
+	if first.Page != 1 {
+		t.Fatalf("non-positive page was not normalized: %d", first.Page)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.service.ActorFeedPage(ctx, actor.ID, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Items) != 1 || first.Total != 2 || first.Limit != 1 {
+		t.Fatalf("first page = %#v, want one item and total 2", first)
+	}
+	if len(second.Items) != 1 || second.Total != 2 || second.Limit != 1 {
+		t.Fatalf("second page = %#v, want one item and total 2", second)
+	}
+	if first.Items[0].TargetID == second.Items[0].TargetID {
+		t.Fatalf("pages overlap at %q", first.Items[0].TargetID)
+	}
 }
 
 func TestMovieSubscription_ConstraintErrorRecoversWithoutRecursion(t *testing.T) {

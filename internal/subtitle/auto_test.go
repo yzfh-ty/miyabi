@@ -267,3 +267,26 @@ func TestAutoChineseSupportsCloudExportedSTRMDirectory(t *testing.T) {
 		t.Fatal("Chinese subtitle not exported beside cloud .strm")
 	}
 }
+
+func TestPartTrackCannotReplaceSingleMovieSubtitle(t *testing.T) {
+	f := newSubtitleFixture(t, map[string]string{"/cn.srt": simplifiedSRT})
+	dir := exportFixture(t, f, "ABP-123.strm", "Unrelated.strm")
+	ctx := t.Context()
+	name := filepath.Join(dir, "ABP-123.zh-CN.srt")
+	if err := os.WriteFile(name, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	track, err := f.service.Save(ctx, f.movieID, Offer{Provider: "test", Name: "ABP-123-cd2", URL: publicHost + "/cn.srt", Format: "srt", Language: "zh-CN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.SyncExport(ctx, f.movieID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.Delete(ctx, f.movieID, track.ID); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(name); err != nil || string(data) != "original" {
+		t.Fatal("part track touched single movie subtitle", err)
+	}
+}

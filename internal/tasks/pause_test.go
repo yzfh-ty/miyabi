@@ -134,15 +134,21 @@ func TestServiceCheckpointUsesCachedPauseState(t *testing.T) {
 	if err := svc.Checkpoint(ctx); err != nil {
 		t.Fatalf("checkpoint reread the setting: %v", err)
 	}
+	if paused, err := svc.LibraryPaused(ctx); err != nil || paused {
+		t.Fatalf("workflow reread the setting: paused=%v err=%v", paused, err)
+	}
 	if err := svc.SetLibraryPaused(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.Checkpoint(ctx); !errors.Is(err, ErrPaused) {
 		t.Fatalf("checkpoint ignored cached pause: %v", err)
 	}
+	if paused, err := svc.LibraryPaused(ctx); err != nil || !paused {
+		t.Fatalf("workflow missed pause: paused=%v err=%v", paused, err)
+	}
 }
 
-func TestPauseToggleWakesBothLibraryPools(t *testing.T) {
+func TestOnlyResumeWakesBothLibraryPools(t *testing.T) {
 	ctx := t.Context()
 	store, err := database.Open(ctx, t.TempDir())
 	if err != nil {
@@ -155,6 +161,12 @@ func TestPauseToggleWakesBothLibraryPools(t *testing.T) {
 	scrape, stopScrape := svc.SubscribePool(KindScrape)
 	defer stopScrape()
 
+	if err := svc.SetLibraryPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(scan) != 0 || len(scrape) != 0 {
+		t.Fatal("pausing woke idle workers")
+	}
 	if err := svc.SetLibraryPaused(ctx, false); err != nil {
 		t.Fatal(err)
 	}

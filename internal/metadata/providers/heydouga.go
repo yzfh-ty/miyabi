@@ -7,6 +7,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/htmlx"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/netx"
 	"golang.org/x/net/html"
@@ -23,25 +24,27 @@ func NewHeydouga(proxy *netx.ProxyManager) *Heydouga {
 
 func (*Heydouga) ID() string { return "heydouga" }
 
+func heydougaParts(code string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(strings.ToUpper(code), "HEYDOUGA-")
+	first, second, split := strings.Cut(rest, "-")
+	return first, second, ok && split && len(first) == 4 && isAllDigits(first) && isAllDigits(second)
+}
+
 func (*Heydouga) Supports(code string) bool {
-	return strings.HasPrefix(strings.ToUpper(code), "HEYDOUGA-")
+	_, _, ok := heydougaParts(code)
+	return ok
 }
 
 func (s *Heydouga) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	code := codeid.Normalize(ref.Code)
-	if code == "" || !s.Supports(code) {
+	first, second, ok := heydougaParts(codeid.Normalize(ref.Code))
+	if !ok {
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
-	rest := strings.TrimPrefix(strings.ToUpper(code), "HEYDOUGA-")
-	parts := strings.SplitN(rest, "-", 2)
-	if len(parts) != 2 || !isAllDigits(parts[0]) || !isAllDigits(parts[1]) {
-		return domain.MovieMetadata{}, metadata.ErrNotFound
-	}
-	body, err := s.get(ctx, s.base+"moviepages/"+url.PathEscape(parts[0])+"/"+url.PathEscape(parts[1])+"/index.html")
+	body, err := s.get(ctx, s.base+"moviepages/"+url.PathEscape(first)+"/"+url.PathEscape(second)+"/index.html")
 	if err != nil {
 		return domain.MovieMetadata{}, err
 	}
-	return parseHeydouga(string(body), s.base, parts[0], parts[1])
+	return parseHeydouga(string(body), s.base, first, second)
 }
 
 func parseHeydouga(body, base, part1, part2 string) (domain.MovieMetadata, error) {
@@ -54,7 +57,7 @@ func parseHeydouga(body, base, part1, part2 string) (domain.MovieMetadata, error
 	wantPath := "/moviepages/" + part1 + "/" + part2 + "/index.html"
 	confirmed := false
 	if ref := firstNonEmpty(metaContent(doc, "og:url"), canonicalHref(doc)); ref != "" {
-		if u, err := url.Parse(absolute(base, ref)); err == nil && heydougaHost(u.Hostname()) && u.Path == wantPath {
+		if u, err := url.Parse(htmlx.Absolute(base, ref)); err == nil && heydougaHost(u.Hostname()) && u.Path == wantPath {
 			confirmed = true
 		} else {
 			return domain.MovieMetadata{}, metadata.ErrNotFound
@@ -62,9 +65,9 @@ func parseHeydouga(body, base, part1, part2 string) (domain.MovieMetadata, error
 	}
 
 	title := ""
-	if titleBg := elementByID(doc, "title-bg"); titleBg != nil {
-		if h1 := tag(titleBg, "h1"); h1 != nil {
-			title = strings.TrimSpace(text(h1))
+	if titleBg := htmlx.ElementByID(doc, "title-bg"); titleBg != nil {
+		if h1 := htmlx.Tag(titleBg, "h1"); h1 != nil {
+			title = strings.TrimSpace(htmlx.TextSkippingHidden(h1))
 		}
 	}
 	if !confirmed || title == "" {
@@ -76,22 +79,22 @@ func parseHeydouga(body, base, part1, part2 string) (domain.MovieMetadata, error
 		Code: "HEYDOUGA-" + id, Title: title, OriginTitle: title,
 		Sources: []domain.SourceID{{Provider: "heydouga", ID: id}},
 	}
-	if desc := elementByID(doc, "movie-description"); desc != nil {
-		m.Plot = text(desc)
+	if desc := htmlx.ElementByID(doc, "movie-description"); desc != nil {
+		m.Plot = htmlx.TextSkippingHidden(desc)
 	}
 
 	seenActor := make(map[string]bool)
-	for _, li := range nodes(doc, func(n *html.Node) bool { return n.Data == "li" }) {
-		spans := nodes(li, func(n *html.Node) bool { return n.Data == "span" })
+	for _, li := range htmlx.Nodes(doc, func(n *html.Node) bool { return n.Data == "li" }) {
+		spans := htmlx.Nodes(li, func(n *html.Node) bool { return n.Data == "span" })
 		if len(spans) == 0 {
 			continue
 		}
-		label := strings.TrimRight(text(spans[0]), "：: ")
+		label := strings.TrimRight(htmlx.TextSkippingHidden(spans[0]), "：: ")
 		var value string
 		if len(spans) >= 2 {
-			value = strings.TrimSpace(text(spans[1]))
+			value = strings.TrimSpace(htmlx.TextSkippingHidden(spans[1]))
 		} else {
-			value = strings.TrimSpace(strings.TrimPrefix(text(li), text(spans[0])))
+			value = strings.TrimSpace(strings.TrimPrefix(htmlx.TextSkippingHidden(li), htmlx.TextSkippingHidden(spans[0])))
 		}
 		value = strings.TrimSpace(strings.TrimLeft(value, "：: "))
 		switch label {
@@ -140,11 +143,7 @@ func firstNonEmpty(values ...string) string {
 }
 
 func canonicalHref(doc *html.Node) string {
-	return attr(first(doc, func(n *html.Node) bool { return n.Data == "link" && attr(n, "rel") == "canonical" }), "href")
-}
-
-func metaContent(doc *html.Node, property string) string {
-	return attr(first(doc, func(n *html.Node) bool { return n.Data == "meta" && attr(n, "property") == property }), "content")
+	return htmlx.Attr(htmlx.First(doc, func(n *html.Node) bool { return n.Data == "link" && htmlx.Attr(n, "rel") == "canonical" }), "href")
 }
 
 func cleanMaker(v string) string {
@@ -167,16 +166,9 @@ func isAllDigits(s string) bool {
 }
 
 func heydougaHost(host string) bool {
-	return host == "heydouga.com" || strings.HasSuffix(host, ".heydouga.com")
+	return hostMatches(host, "heydouga.com")
 }
 
 func heydougaImage(base, ref string) string {
-	if ref == "" {
-		return ""
-	}
-	u, err := url.Parse(absolute(base, ref))
-	if err != nil || u.Scheme != "https" || u.User != nil || !heydougaHost(u.Hostname()) {
-		return ""
-	}
-	return u.String()
+	return mediaURLString(base, ref, heydougaHost)
 }

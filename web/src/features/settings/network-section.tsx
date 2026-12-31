@@ -22,7 +22,6 @@ function configToFormData(config: NetworkConfig): NetworkFormData {
 
 export function NetworkSection() {
   const network = useNetworkConfig()
-  const [resetToken, setResetToken] = useState(0)
 
   return (
     <SettingsSection icon={<GlobeIcon />} title="网络代理">
@@ -31,65 +30,48 @@ export function NetworkSection() {
           后端服务暂不可用，无法读取网络设置。请检查后端服务状态后刷新重试。
         </InlineError>
       ) : null}
-      {network.isPending ? <SettingsLoading /> : null}
-      {network.data ? (
-        <NetworkForm
-          key={resetToken}
-          config={network.data}
-          onSaved={() => setResetToken(token => token + 1)}
-        />
-      ) : null}
+      {network.isPending ? <SettingsLoading rows={2} /> : null}
+      {network.data ? <NetworkForm config={network.data} /> : null}
     </SettingsSection>
   )
 }
 
-function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () => void }) {
+function NetworkForm({ config }: { config: NetworkConfig }) {
   const updateConfig = useUpdateNetworkConfig()
   const inputRef = useRef<HTMLInputElement>(null)
 
-  const { initial, form, setForm, isDirty, updateField } = useSettingsForm(config, configToFormData)
+  const { initial, form, isDirty, updateFields, resetFields, reset } = useSettingsForm(
+    config,
+    configToFormData
+  )
+  const [urlError, setUrlError] = useState<string | null>(null)
 
   const disabled = updateConfig.isPending
 
   function handleToggle(checked: boolean) {
-    if (checked) {
-      updateField('enabled', true)
-      return
-    }
+    setUrlError(null)
+    if (checked) return updateFields({ enabled: true })
 
-    updateField('enabled', false)
+    resetFields('enabled')
     if (!config.enabled) return
-
-    updateConfig.mutate(
-      { ...config, enabled: false },
-      {
-        onSuccess: () => {
-          toast.success('已关闭网络代理')
-          onSaved()
-        },
-        onError: () => {
-          setForm(initial)
-        }
-      }
-    )
+    updateConfig.mutate({ ...config, enabled: false }, { onSuccess: reset })
   }
 
   function handleSave() {
     const normalized = normalizeProxyInput(form.url)
     if (!normalized) {
-      toast.error('请填写代理地址以开启服务')
+      setUrlError('请填写代理地址以开启服务')
       inputRef.current?.focus()
       return
     }
+    setUrlError(null)
 
     updateConfig.mutate(
       { enabled: form.enabled, url: normalized },
       {
         onSuccess: () => {
-          toast.success(
-            form.enabled ? (config.enabled ? '代理地址已保存' : '已开启网络代理') : '代理设置已保存'
-          )
-          onSaved()
+          toast.success(config.enabled ? '代理地址已保存' : '已开启网络代理')
+          reset()
         }
       }
     )
@@ -97,7 +79,7 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
 
   return (
     <>
-      <SettingRow title="启用代理服务" description="将代理除 115 以外的所有网络请求" inline>
+      <SettingRow title="启用代理服务" description="将代理除 115、光鸭以外的所有网络请求" inline>
         <Switch
           checked={form.enabled}
           disabled={disabled}
@@ -107,29 +89,43 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
       </SettingRow>
 
       {form.enabled ? (
-        <>
-          <SettingRow title="代理地址" description="支持 HTTP、HTTPS 与 SOCKS5 代理协议">
+        <form
+          className="space-y-5"
+          onSubmit={event => {
+            event.preventDefault()
+            if (!disabled && isDirty) handleSave()
+          }}
+        >
+          <SettingRow
+            title="代理地址"
+            description="支持 HTTP、HTTPS 与 SOCKS5 代理协议"
+            error={urlError}
+          >
             <Input
               ref={inputRef}
               autoFocus={!initial.enabled}
               value={form.url}
               placeholder="http://127.0.0.1:7890"
               disabled={disabled}
-              onChange={e => updateField('url', e.target.value)}
+              aria-invalid={Boolean(urlError)}
+              onChange={e => {
+                updateFields({ url: e.target.value })
+                setUrlError(null)
+              }}
             />
           </SettingRow>
 
           <SettingsActions>
-            <Button type="button" disabled={disabled || !isDirty} onClick={handleSave}>
+            <Button type="submit" disabled={disabled || !isDirty}>
               {updateConfig.isPending ? (
                 <Spinner data-icon="inline-start" />
               ) : (
                 <SaveIcon data-icon="inline-start" />
               )}
-              保存
+              {initial.enabled ? '保存' : '保存并启用'}
             </Button>
           </SettingsActions>
-        </>
+        </form>
       ) : null}
     </>
   )

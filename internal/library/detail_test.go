@@ -1,6 +1,7 @@
 package library
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,7 +15,7 @@ func TestDetailSourceRequiresMountedAccount(t *testing.T) {
 	ctx := t.Context()
 	film := lib.database.Movie.Create().SetCode("ABP-777").SaveX(ctx)
 	lib.database.File.Create().SetFileID("detail-local").SetName("ABP-777.mp4").SetSize(1).
-		SetAccountID(domain.LocalAccountID).SetRootID(domain.LocalAccountID).
+		SetAccountID(domain.LocalAccountID).SetRootID(enableTestLocalRoot(t, lib.Service)).
 		SetPath("sub/ABP-777.mp4").SetMovieID(film.ID).ExecX(ctx)
 	lib.database.File.Create().SetFileID("detail-unmounted").SetName("ABP-777-UC.mp4").SetSize(1).
 		SetAccountID("unknown-account").SetRootID("unknown-root").SetMovieID(film.ID).ExecX(ctx)
@@ -23,11 +24,11 @@ func TestDetailSourceRequiresMountedAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if detail.Source != "" {
-		t.Fatalf("unmounted source badge = %q", detail.Source)
+	if detail.Source != "" || len(detail.FileSources) != 0 {
+		t.Fatalf("unmounted source badge = %q, sources = %v", detail.Source, detail.FileSources)
 	}
-	if !detail.HasUncensored {
-		t.Fatal("file flag missing")
+	if detail.HasUncensored || detail.HasSubtitle {
+		t.Fatal("unmounted file contributed display flags")
 	}
 }
 
@@ -76,8 +77,8 @@ func TestSavedDetailNeedsNoJavDBAndKeepsSourceIdentities(t *testing.T) {
 	if detail.Rating != 8.4 || detail.RatingSource != "fanza" || detail.RatingMax != 10 || detail.Actors[0].Provider != "fanza" || detail.Maker.Provider != "fanza" {
 		t.Fatalf("source identity lost: %+v", detail)
 	}
-	if detail.Source != "115" {
-		t.Fatalf("detail source badge = %q", detail.Source)
+	if detail.Source != "115" || !slices.Equal(detail.FileSources, []string{"115"}) {
+		t.Fatalf("detail source badge = %q, sources = %v", detail.Source, detail.FileSources)
 	}
 	if detail.Cover != "/api/library/artwork/full" || len(detail.PreviewImages) != 2 || !strings.Contains(detail.PreviewImages[0].Original, "/previews/0?v=") {
 		t.Fatalf("wrong artwork projection: %+v", detail)

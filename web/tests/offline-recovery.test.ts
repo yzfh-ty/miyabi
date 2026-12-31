@@ -5,7 +5,7 @@ import { isOfflineTaskActive } from '@/api/offline'
 import { offlineSubmission } from './fixtures'
 import { notifyOfflineTask } from '@/features/tasks/task-toast'
 import { downloadStatus } from '@/features/tasks/download-status'
-import { diffTaskNotifications, type DiffContext } from '@/features/tasks/task-notification-diff'
+import { diffOfflineNotifications, type OfflineContext } from '@/features/tasks/task-notification-diff'
 
 vi.mock('sonner', () => ({
   toast: { info: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn() }
@@ -29,31 +29,26 @@ test('switching candidates updates the existing toast even when the integer prog
     progress: 0,
     can_cancel: true
   })
-  const context: DiffContext = {
-    tasks: [],
-    activity: { tasks: [task] },
+  const context: OfflineContext = {
+    tasks: [task],
+    scans: undefined,
     waiting: false,
-    isTasksError: false,
-    isActivityError: false,
     previous: new Map(),
     dismissed: new Set(),
-    announced: new Set(),
-    initialized: true
+    announced: new Set()
   }
-  const first = diffTaskNotifications(context)
-  const second = diffTaskNotifications({
+  const first = diffOfflineNotifications(context)
+  const second = diffOfflineNotifications({
     ...context,
     previous: first.nextEntries,
-    activity: {
-      tasks: [{ ...task, hash: 'replacement', attempt_count: 2, download_state: 'submitting' }]
-    }
+    tasks: [{ ...task, hash: 'replacement', attempt_count: 2, download_state: 'submitting' }]
   })
   assert.equal(second.actions.length, 1)
   assert.equal(second.actions[0]?.id, 'offline:13')
   assert.deepEqual(second.dismissIDs, [])
 })
 
-test('exhausted candidates remain an active download with a compact status', () => {
+test('exhausted candidates remain an active download without a progress toast', () => {
   vi.clearAllMocks()
   const task = offlineSubmission({
     status: 'running',
@@ -64,6 +59,6 @@ test('exhausted candidates remain an active download with a compact status', () 
   assert.equal(downloadStatus(task), '停止换源，继续等待')
   assert.equal(isOfflineTaskActive(task), true)
   notifyOfflineTask(task)
-  assert.equal(vi.mocked(toast.info).mock.calls[0]?.[1]?.duration, Infinity)
+  assert.equal(vi.mocked(toast.info).mock.calls.length, 0)
   assert.equal(vi.mocked(toast.error).mock.calls.length, 0)
 })

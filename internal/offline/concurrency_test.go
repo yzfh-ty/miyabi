@@ -11,120 +11,12 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
-	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/library/scan"
-	"github.com/ppxb/miyabi/internal/magnet"
 	"github.com/ppxb/miyabi/internal/pan"
 )
-
-func TestOfflineSubmissionDoesNotHoldHashWhileWaitingForOrganizer(t *testing.T) {
-	r := newRecoveryRig(t)
-	original := r.add(offlineHashA)
-	r.cfg.AutoSwitch = true
-	r.saveConfig(magnet.DefaultPreferences())
-	remote := r.remote[offlineHashA]
-	remote.Status = pan.OfflineStatusFailed
-	r.remote[offlineHashA] = remote
-	started := make(chan struct{}, 1)
-	hold, release := panTestGate(t)
-	list := r.client.offlineTasks
-	var once atomic.Bool
-	r.client.offlineTasks = func(ctx context.Context, token string, page int) (pan.OfflinePage, error) {
-		if once.CompareAndSwap(false, true) {
-			started <- struct{}{}
-			select {
-			case <-hold:
-			case <-ctx.Done():
-				return pan.OfflinePage{}, ctx.Err()
-			}
-		}
-		return list(ctx, token, page)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	synced := make(chan error, 1)
-	go func() { synced <- r.s.Sync(ctx) }()
-	awaitPan(t, started) // Sync owns the account lock before submission starts.
-	added := asyncOfflineAdd(ctx, r.s, offlineHashB)
-	awaitPanCondition(t, func() bool {
-		r.s.operations.mu.Lock()
-		defer r.s.operations.mu.Unlock()
-		return r.s.operations.entries["100:"+offlineHashB] != nil
-	})
-	release()
-	if err := awaitPan(t, synced); err != nil {
-		t.Fatalf("automatic switch blocked by waiting submission: %v", err)
-	}
-	result := awaitPan(t, added)
-	if result.err != nil || result.submission.TaskID != original.ID || r.s.database.OfflineDownload.Query().CountX(t.Context()) != 1 {
-		t.Fatalf("switch and submission did not deduplicate: %+v", result)
-	}
-}
-
-func TestOfflineControlsAndSubmissionWaitForOrganizer(t *testing.T) {
-	for _, action := range []string{"cancel", "next", "add"} {
-		t.Run(action, func(t *testing.T) {
-			r := newRecoveryRig(t)
-			record := r.add(offlineHashA)
-			unlock, err := r.s.lockStaging(t.Context(), "100")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer unlock()
-			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-			defer cancel()
-			before := len(r.events)
-			switch action {
-			case "cancel":
-				_, err = r.s.Cancel(ctx, record.ID)
-			case "next":
-				_, err = r.s.TryNext(ctx, record.ID)
-			case "add":
-				_, err = r.s.AddForAccount(ctx, "100", "fixture-movie", offlineHashB)
-			}
-			if !errors.Is(err, context.DeadlineExceeded) || len(r.events) != before || r.s.database.OfflineDownload.Query().CountX(t.Context()) != 1 {
-				t.Fatalf("%s bypassed account coordination: %v", action, err)
-			}
-			if len(r.s.operations.entries) != 0 {
-				t.Fatal("canceled account waiter retained operation locks")
-			}
-		})
-	}
-}
-
-func TestOfflineWaitingSubmissionRejectsChangedMountBeforeRecording(t *testing.T) {
-	s, client := offlineAddFixture(t)
-	client.addOffline = func(context.Context, string, string, string) (string, error) {
-		t.Error("stale mount submitted a remote download")
-		return "", nil
-	}
-	unlock, err := s.lockStaging(t.Context(), "100")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
-	result := asyncOfflineAdd(t.Context(), s, offlineHashA)
-	awaitPanCondition(t, func() bool {
-		s.operations.mu.Lock()
-		defer s.operations.mu.Unlock()
-		return s.operations.entries["100:"+offlineHashA] != nil
-	})
-	if err := s.drive.ClearDirectoryForAccount(t.Context(), "100"); err != nil {
-		t.Fatal(err)
-	}
-	unlock()
-	unlock = nil
-	if got := awaitPan(t, result); !errors.Is(got.err, drive.ErrSourceChanged) || s.database.OfflineDownload.Query().CountX(t.Context()) != 0 {
-		t.Fatalf("stale mount recorded download intent: %+v", got)
-	}
-}
 
 type offlineAddResult struct {
 	submission domain.OfflineSubmission
@@ -134,7 +26,7 @@ type offlineAddResult struct {
 func asyncOfflineAdd(ctx context.Context, service *Service, hash string) <-chan offlineAddResult {
 	result := make(chan offlineAddResult, 1)
 	go func() {
-		submission, err := service.AddForAccount(ctx, "100", "fixture-movie", hash)
+		submission, err := service.AddForAccount(ctx, "100", "", "fixture-movie", hash)
 		result <- offlineAddResult{submission, err}
 	}()
 	return result
@@ -147,7 +39,7 @@ func TestOfflineAddRejectsUnknownMagnetBeforeSubmission(t *testing.T) {
 		adds++
 		return "", nil
 	}
-	_, err := service.AddForAccount(t.Context(), "100", "fixture-movie", strings.Repeat("c", 40))
+	_, err := service.AddForAccount(t.Context(), "100", "", "fixture-movie", strings.Repeat("c", 40))
 	if !errors.Is(err, ErrMagnetNotFound) || adds != 0 || service.database.OfflineDownload.Query().CountX(t.Context()) != 0 {
 		t.Fatalf("unknown magnet was submitted or recorded: adds=%d error=%v", adds, err)
 	}
@@ -213,7 +105,7 @@ func TestOfflineStartedSubmissionKeepsOriginalSourceAfterCancellation(t *testing
 			client.addOffline = func(ctx context.Context, _, _, directory string) (string, error) {
 				started <- ctx
 				<-hold
-				if directory != source.OfflineDirectory().ID {
+				if directory != source.Directory.ID {
 					return "", fmt.Errorf("submission changed its target directory")
 				}
 				return offlineHashA, ctx.Err()
@@ -240,7 +132,7 @@ func TestOfflineStartedSubmissionKeepsOriginalSourceAfterCancellation(t *testing
 			}
 			record := service.database.OfflineDownload.GetX(t.Context(), result.submission.TaskID)
 			input := *record
-			if input.AccountID != source.AccountID || input.DirectoryID != source.OfflineDirectory().ID ||
+			if input.AccountID != source.AccountID || input.DirectoryID != source.Directory.ID ||
 				input.InfoHash != offlineHashA || record.Status != offlinedownload.StatusRunning || input.ScanTaskID != 0 {
 				t.Fatalf("started submission was lost or moved: %+v %+v", record, input)
 			}
@@ -366,15 +258,15 @@ func TestOfflineDuplicateHistoryPreservesRedownloadBehavior(t *testing.T) {
 				if !present {
 					return pan.FileInfo{}, pan.ErrNotFound
 				}
-				return pan.FileInfo{File: pan.File{ID: "old-video", ParentID: "10", Name: "ABP-001.mp4"}, Path: []pan.Directory{{ID: "10"}}}, nil
+				return pan.FileInfo{File: pan.File{ID: "old-video", ParentID: "10", Name: "ABP-001.mp4", Size: domain.MinVideoSize}, Path: []pan.Directory{{ID: "10"}}}, nil
 			}
 			client.removeOffline = func(context.Context, string, string) error { removes++; return nil }
-			result, err := service.AddForAccount(t.Context(), "100", "fixture-movie", offlineHashA)
+			result, err := service.AddForAccount(t.Context(), "100", "", "fixture-movie", offlineHashA)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if present {
-				if adds != 1 || removes != 0 || result.Status != string(offlinedownload.StatusRunning) || result.Phase != "organizing" || result.ScanTaskID != 0 {
+				if adds != 1 || removes != 0 || result.Status != string(offlinedownload.StatusDone) || result.ScanTaskID == 0 {
 					t.Fatalf("existing video was resubmitted: adds=%d removes=%d result=%+v", adds, removes, result)
 				}
 			} else if adds != 2 || removes != 1 || result.Status != string(offlinedownload.StatusRunning) || result.ScanTaskID != 0 {
@@ -412,7 +304,7 @@ func TestOfflinePlayableProcessingStillDeduplicatesUntilWorkflowFinishes(t *test
 		adds++
 		return offlineHashA, nil
 	}
-	result, err := service.AddForAccount(ctx, "100", input.Code, input.Hash)
+	result, err := service.AddForAccount(ctx, "100", "", input.Code, input.Hash)
 	if err != nil || result.TaskID != record.ID || result.Phase != "in_library" || !result.Processing || adds != 0 {
 		t.Fatalf("playable processing download was resubmitted: %+v adds=%d err=%v", result, adds, err)
 	}
@@ -420,7 +312,7 @@ func TestOfflinePlayableProcessingStillDeduplicatesUntilWorkflowFinishes(t *test
 		t.Fatal(err)
 	}
 	service.database.File.DeleteOne(video).ExecX(ctx)
-	result, err = service.AddForAccount(ctx, "100", input.Code, input.Hash)
+	result, err = service.AddForAccount(ctx, "100", "", input.Code, input.Hash)
 	if err != nil || result.TaskID == record.ID || result.Phase != "downloading" || adds != 1 {
 		t.Fatalf("deleted video could not be downloaded again: %+v adds=%d err=%v", result, adds, err)
 	}

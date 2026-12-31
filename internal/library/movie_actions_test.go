@@ -58,7 +58,7 @@ func TestMovieRescrapeIsFreshScopedAndDeduplicated(t *testing.T) {
 			t.Fatalf("duplicate workflow: %d != %d", info.ID, id)
 		}
 		id = info.ID
-		if info.MovieID != record.ID || info.Code != record.Code || !info.Rebuild || info.Status != "queued" || info.Scan.MetadataTotal != 1 || !info.Source.Equal(source.Source) {
+		if info.MovieID != record.ID || info.Code != record.Code || !info.Rebuild || info.Status != "queued" || info.Scan.MetadataTotal != 1 || info.Source != source.Source {
 			t.Fatalf("wrong single-movie workflow: %+v", info)
 		}
 	}
@@ -213,12 +213,12 @@ func TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending(t *testing.T) {
 	}
 	local := db.Movie.Create().SetCode("LOC-001").SetScrapeStatus(movie.ScrapeStatusFailed).SaveX(ctx)
 	db.File.Create().SetFileID(domain.LocalFileIDPrefix + "1").SetName("LOC-001.mp4").SetSize(1).
-		SetAccountID(domain.LocalAccountID).SetRootID("local").
+		SetAccountID(domain.LocalAccountID).SetRootID(root).
 		SetPath(filepath.Join(root, "LOC-001.mp4")).SetMovieID(local.ID).ExecX(ctx)
 	// A second local root shares the account but needs its own workflow.
 	localOtherRoot := db.Movie.Create().SetCode("LOC-004").SetScrapeStatus(movie.ScrapeStatusFailed).SaveX(ctx)
 	db.File.Create().SetFileID(domain.LocalFileIDPrefix + "4").SetName("LOC-004.mp4").SetSize(1).
-		SetAccountID(domain.LocalAccountID).SetRootID("local").
+		SetAccountID(domain.LocalAccountID).SetRootID(root2).
 		SetPath(filepath.Join(root2, "LOC-004.mp4")).SetMovieID(localOtherRoot.ID).ExecX(ctx)
 
 	count, err := lib.FailedRescrapeCount(ctx)
@@ -251,10 +251,10 @@ func TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending(t *testing.T) {
 	}
 	jobParent := func(id int) (int, bool) {
 		job, ok := payloads[id]
-		return job.ScanTaskID, ok && !job.Rebuild
+		return job.ScanTaskID, ok && job.Rebuild
 	}
 	cloudJob, ok := payloads[failed.ID]
-	if !ok || cloudJob.Rebuild || !cloudJob.Source.Equal(payload.Source) {
+	if !ok || !cloudJob.Rebuild || cloudJob.Source != payload.Source {
 		t.Fatalf("115 failed movie job = %+v", cloudJob)
 	}
 	cloudParent := parents[cloudJob.Source.AccountID+"\x00"+cloudJob.Source.Directory.ID]
@@ -265,7 +265,7 @@ func TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending(t *testing.T) {
 		t.Fatalf("second 115 job parent = %d, want shared %d", parent, cloudParent)
 	}
 	localJob, ok := payloads[local.ID]
-	if !ok || localJob.Rebuild || localJob.Source.AccountID != domain.LocalAccountID {
+	if !ok || !localJob.Rebuild || localJob.Source.AccountID != domain.LocalAccountID {
 		t.Fatalf("local failed movie job = %+v", localJob)
 	}
 	localParent := parents[localJob.Source.AccountID+"\x00"+localJob.Source.Directory.ID]
@@ -273,7 +273,7 @@ func TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending(t *testing.T) {
 		t.Fatalf("local job parent = %d, want %d", localJob.ScanTaskID, localParent)
 	}
 	otherRootJob, ok := payloads[localOtherRoot.ID]
-	if !ok || otherRootJob.Rebuild || otherRootJob.Source.AccountID != domain.LocalAccountID {
+	if !ok || !otherRootJob.Rebuild || otherRootJob.Source.AccountID != domain.LocalAccountID {
 		t.Fatalf("second local root job = %+v", otherRootJob)
 	}
 	otherRootParent := parents[otherRootJob.Source.AccountID+"\x00"+otherRootJob.Source.Directory.ID]
@@ -319,13 +319,8 @@ func TestRescrapeFailedSkipsUnmappedAndMetadataOnlyMovies(t *testing.T) {
 	ctx := t.Context()
 	db := lib.database
 
-	// The source is configured but has no current mount, so its files stay in
-	// the library scope and must be reported as skipped.
 	lib.sources = func(context.Context) ([]domain.LibrarySource, error) {
-		return []domain.LibrarySource{{
-			AccountID: "999",
-			Directory: domain.LibraryDirectory{ID: "20", Name: "Other", Path: "/Other"},
-		}}, nil
+		return nil, nil
 	}
 	unmounted := db.Movie.Create().SetCode("AAA-001").SetScrapeStatus(movie.ScrapeStatusFailed).SaveX(ctx)
 	db.File.Create().SetFileID("201").SetName("AAA-001.mp4").SetSize(1).
@@ -336,20 +331,23 @@ func TestRescrapeFailedSkipsUnmappedAndMetadataOnlyMovies(t *testing.T) {
 		SetAccountID(domain.LocalAccountID).SetRootID("local").
 		SetPath(filepath.Join(t.TempDir(), "LOC-002.mp4")).SetMovieID(outside.ID).ExecX(ctx)
 
-	root := t.TempDir()
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	lib.localSources = func(context.Context) ([]domain.LocalScanTarget, error) {
 		return []domain.LocalScanTarget{{Path: root, MetadataOnly: true}}, nil
 	}
 	metadataOnly := db.Movie.Create().SetCode("LOC-003").SetScrapeStatus(movie.ScrapeStatusFailed).SaveX(ctx)
 	db.File.Create().SetFileID(domain.LocalFileIDPrefix + "3").SetName("LOC-003.mp4").SetSize(1).
-		SetAccountID(domain.LocalAccountID).SetRootID("local").
+		SetAccountID(domain.LocalAccountID).SetRootID(root).
 		SetPath(filepath.Join(root, "LOC-003.mp4")).SetMovieID(metadataOnly.ID).ExecX(ctx)
 
 	if count, err := lib.FailedRescrapeCount(ctx); err != nil || count != 0 {
 		t.Fatalf("FailedRescrapeCount = %d, %v", count, err)
 	}
 	created, reused, skipped, err := lib.RescrapeFailed(ctx)
-	if err != nil || created != 0 || reused != 0 || skipped != 3 {
+	if err != nil || created != 0 || reused != 0 || skipped != 1 {
 		t.Fatalf("RescrapeFailed = created %d reused %d skipped %d err %v", created, reused, skipped, err)
 	}
 	if count := db.Task.Query().Where(task.TypeEQ("scrape")).CountX(ctx); count != 0 {
@@ -359,6 +357,69 @@ func TestRescrapeFailedSkipsUnmappedAndMetadataOnlyMovies(t *testing.T) {
 		if got := db.Movie.GetX(ctx, id).ScrapeStatus; got != movie.ScrapeStatusFailed {
 			t.Fatalf("skipped movie %d status = %s, want failed", id, got)
 		}
+	}
+}
+
+func TestLocalCorrectionWithoutDrive(t *testing.T) {
+	fixture, _, _ := libraryFixture(t)
+	lib := New(fixture.database, nil, fixture.tasks, nil, Options{})
+	ctx := t.Context()
+	root := enableTestLocalRoot(t, lib)
+	film := lib.database.Movie.Create().SetCode("LOC-001").SaveX(ctx)
+	lib.database.File.Create().SetFileID("local-video").SetName("LOC-001.mp4").SetSize(1).
+		SetAccountID(domain.LocalAccountID).SetRootID(root).SetMovieID(film.ID).ExecX(ctx)
+	info, err := lib.RescrapeMovie(ctx, film.ID, "ipx123")
+	if err != nil || info.Source.AccountID != domain.LocalAccountID || info.Source.Directory.ID != root || info.Code != "IPX-123" {
+		t.Fatalf("local correction = %+v, %v", info, err)
+	}
+	job := scrapePayloadsByMovie(t, fixture)[film.ID]
+	if job.Source != info.Source || !job.Rebuild || job.ManualCode != "IPX-123" {
+		t.Fatalf("local scrape job = %+v", job)
+	}
+}
+
+func TestRescrapeUsesConfiguredCloudProviderAndRoot(t *testing.T) {
+	for _, provider := range []string{"guangya", "pikpak"} {
+		t.Run(provider, func(t *testing.T) {
+			lib, _, payload := libraryFixture(t)
+			ctx := t.Context()
+			source := payload.Source
+			source.AccountID = "account-" + provider
+			source.Provider = provider
+			lib.database.PanAccount.Create().SetAccountID(source.AccountID).SetProvider(provider).
+				SetAccessToken(t.Name()).ExecX(ctx)
+			lib.database.PanMount.Create().SetAccountID(source.AccountID).SetProvider(provider).
+				SetDirectoryID(source.Directory.ID).SetDirectoryName(source.Directory.Name).
+				SetDirectoryPath(source.Directory.Path).ExecX(ctx)
+			record := lib.database.Movie.Create().SetCode("ABP-001").SetScrapeStatus(movie.ScrapeStatusDone).SaveX(ctx)
+			lib.database.File.Create().SetFileID("original").SetName("ABP-001.mp4").SetSize(1).
+				SetAccountID(source.AccountID).SetRootID(source.Directory.ID).SetMovieID(record.ID).ExecX(ctx)
+			registry, err := drive.New(ctx, lib.database, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(registry.Close)
+			lib.Service = New(lib.database, registry, lib.tasks, lib.images, Options{})
+			lib.sources = func(context.Context) ([]domain.LibrarySource, error) {
+				return []domain.LibrarySource{source}, nil
+			}
+			info, err := lib.RescrapeMovie(ctx, record.ID, "")
+			if err != nil || info.Source != source {
+				t.Fatalf("single rescrape = %+v, %v", info, err)
+			}
+			failed := lib.database.Movie.Create().SetCode("ABP-002").SetScrapeStatus(movie.ScrapeStatusFailed).SaveX(ctx)
+			lib.database.File.Create().SetFileID("bad-root").SetName("ABP-002.mp4").SetSize(1).
+				SetAccountID(source.AccountID).SetRootID("disabled").SetMovieID(failed.ID).ExecX(ctx)
+			if count, err := lib.FailedRescrapeCount(ctx); err != nil || count != 0 {
+				t.Fatalf("disabled root count = %d, %v", count, err)
+			}
+			lib.database.File.Create().SetFileID("good-root").SetName("ABP-002.mp4").SetSize(1).
+				SetAccountID(source.AccountID).SetRootID(source.Directory.ID).SetMovieID(failed.ID).ExecX(ctx)
+			created, _, _, err := lib.RescrapeFailed(ctx)
+			if err != nil || created != 1 || scrapePayloadsByMovie(t, lib)[failed.ID].Source != source {
+				t.Fatalf("bulk rescrape = %d, %v", created, err)
+			}
+		})
 	}
 }
 

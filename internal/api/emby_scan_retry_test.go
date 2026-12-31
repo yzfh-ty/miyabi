@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,7 +31,7 @@ func TestManualScansRetryEmbyEvenWhenLibraryScanCannotStart(t *testing.T) {
 				lib.err = domain.E(domain.KindBusy, "扫描暂不可用", nil)
 			}
 			emby := &stubEmbyManager{}
-			router := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Library: lib, Emby: emby, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			router := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Library: lib, MediaServers: emby, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
 			request.Header.Set("Content-Type", "application/json")
 			recorder := httptest.NewRecorder()
@@ -45,5 +46,21 @@ func TestManualScansRetryEmbyEvenWhenLibraryScanCannotStart(t *testing.T) {
 				t.Fatal("scan failure was hidden")
 			}
 		})
+	}
+}
+
+func TestManualScanProceedsWhenRetryPendingFails(t *testing.T) {
+	lib := &notificationScanLibrary{}
+	emby := &stubEmbyManager{err: errors.New("notification store unavailable")}
+	router := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Library: lib, MediaServers: emby, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	request := httptest.NewRequest(http.MethodPost, "/api/library/scan", strings.NewReader("{}"))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	if emby.retryCalls != 1 {
+		t.Fatalf("pending Emby updates were not retried: %d", emby.retryCalls)
+	}
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("scan response = %d: %s", recorder.Code, recorder.Body.String())
 	}
 }

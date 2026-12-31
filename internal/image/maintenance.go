@@ -6,7 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
+)
+
+const (
+	thumbnailDirectoryName = "thumbnails"
+	thumbnailTTL           = 7 * 24 * time.Hour
+	thumbnailMaxBytes      = int64(512 << 20)
+	// ThumbnailSweepInterval paces the background thumbnail reclaim task.
+	ThumbnailSweepInterval = time.Hour
 )
 
 type CacheStats struct {
@@ -22,6 +32,8 @@ type cachedFile struct {
 	size int64
 }
 
+// Stats reports artwork cache usage. URL-derived thumbnails live in a separate
+// namespace and are reclaimed by SweepThumbnails, not by reference tracking.
 func (cache *Cache) Stats(ctx context.Context, retained map[string]bool) (CacheStats, error) {
 	files, err := cache.files(ctx)
 	if err != nil {
@@ -39,8 +51,9 @@ func (cache *Cache) Stats(ctx context.Context, retained map[string]bool) (CacheS
 	return stats, nil
 }
 
-// Prune removes only cache-owned JPEG files. The caller must serialize the
-// reference snapshot and pruning with artwork generation and publication.
+// Prune removes only cache-owned artwork JPEG files. Thumbnails live in a
+// subdirectory and are managed by SweepThumbnails. The caller must serialize
+// the reference snapshot and pruning with artwork generation and publication.
 func (cache *Cache) Prune(ctx context.Context, retained map[string]bool) error {
 	files, err := cache.files(ctx)
 	if err != nil {
@@ -55,6 +68,78 @@ func (cache *Cache) Prune(ctx context.Context, retained map[string]bool) error {
 		}
 		if err := os.Remove(filepath.Join(cache.directory, file.name)); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove unused artwork: %w", err)
+		}
+	}
+	return nil
+}
+
+// SweepThumbnails reclaims expired thumbnails and the oldest entries beyond the
+// size cap. The app runs it periodically so image requests never pay for the
+// directory scan.
+func (cache *Cache) SweepThumbnails(ctx context.Context) error {
+	return cache.pruneThumbnails(ctx, time.Now(), thumbnailTTL, thumbnailMaxBytes)
+}
+
+func (cache *Cache) pruneThumbnails(ctx context.Context, now time.Time, ttl time.Duration, maxBytes int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	directory := cache.thumbnailDir()
+	entries, err := os.ReadDir(directory)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read thumbnail cache: %w", err)
+	}
+	type candidate struct {
+		name    string
+		size    int64
+		modTime time.Time
+	}
+	candidates := make([]candidate, 0, len(entries))
+	var total int64
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key, found := strings.CutSuffix(entry.Name(), ".jpg")
+		if !found || len(key) != 64 || entry.Type()&os.ModeType != 0 {
+			continue
+		}
+		if _, err := hex.DecodeString(key); err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) > ttl {
+			if err := os.Remove(filepath.Join(directory, entry.Name())); err == nil || os.IsNotExist(err) {
+				continue
+			}
+			// A locked or read-only file still occupies space; count it so the
+			// capacity pass can retry it.
+		}
+		candidates = append(candidates, candidate{name: entry.Name(), size: info.Size(), modTime: info.ModTime()})
+		total += info.Size()
+	}
+	if total <= maxBytes {
+		return nil
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].modTime.Before(candidates[j].modTime) })
+	for _, file := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if total <= maxBytes {
+			break
+		}
+		if err := os.Remove(filepath.Join(directory, file.name)); err == nil || os.IsNotExist(err) {
+			total -= file.size
 		}
 	}
 	return nil

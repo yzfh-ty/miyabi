@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import {
   FolderOpenIcon,
   HardDriveIcon,
@@ -10,22 +10,15 @@ import {
   UserRoundIcon
 } from 'lucide-react'
 
-import { useDisconnectPanAccount, usePanAccountStatus, type PanAccount } from '@/api/pan'
 import { isPanUnauthorized } from '@/api/client'
+import { useDisconnectPanAccount, usePanAccountStatus, type PanAccount } from '@/api/pan'
 import { useSaveSources, useSources, type SourceKind, type StorageSource } from '@/api/sources'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { InlineError } from '@/components/error-state'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardAction,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle
-} from '@/components/ui/card'
+import { SpotlightCard } from '@/components/ui/spotlight-card'
 import {
   Dialog,
   DialogContent,
@@ -52,9 +45,9 @@ import {
 import { Progress } from '@/components/ui/progress'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
-import { providerName } from '@/lib/source'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { SOURCE_KINDS, isPanProvider, providerName, type PanProvider } from '@/lib/source'
 import { PanDirectoryDialog } from '@/features/settings/pan-directory-dialog'
-import { CookieLoginDialog } from '@/features/settings/cookie-login-dialog'
 import { QrLoginDialog } from '@/features/settings/qr-login-dialog'
 import { SettingsLoading, SettingsSection } from '@/features/settings/shared'
 
@@ -65,7 +58,7 @@ const KIND_LABELS: Record<SourceKind, string> = {
   pikpak: providerName('pikpak')
 }
 
-const KIND_ORDER: SourceKind[] = ['local', '115', 'guangya', 'pikpak']
+const KIND_ORDER: readonly SourceKind[] = SOURCE_KINDS
 
 // Only local directories need a manually entered path.
 const LOCAL_PATH = { label: '目录路径', placeholder: '/mnt/media' } as const
@@ -89,8 +82,14 @@ export function SourcesSection() {
   const [open, setOpen] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<StorageSource | null>(null)
 
-  const persist = (next: StorageSource[], onSuccess?: () => void) =>
-    save.mutate(next, { onSuccess })
+  // 保存接口是全量 PUT，读取失败/加载中绝不能把空数据当空列表参与覆写
+  const list = sources.data
+  const ready = list !== undefined && !sources.isError
+
+  function persist(update: (current: StorageSource[]) => StorageSource[], onSuccess?: () => void) {
+    if (!ready || !list) return
+    save.mutate(update(list), { onSuccess })
+  }
 
   function openDraft(source: StorageSource) {
     setDraft(source)
@@ -99,20 +98,22 @@ export function SourcesSection() {
   }
 
   function submit(source: StorageSource) {
-    const list = sources.data ?? []
     if (source.id) {
       persist(
-        list.map(item => (item.id === source.id ? source : item)),
+        current => current.map(item => (item.id === source.id ? source : item)),
         () => setOpen(false)
       )
     } else {
-      persist([...list, { ...source, id: newSourceID() }], () => setOpen(false))
+      persist(
+        current => [...current, { ...source, id: newSourceID() }],
+        () => setOpen(false)
+      )
     }
   }
 
   function remove(id: string) {
     persist(
-      (sources.data ?? []).filter(item => item.id !== id),
+      current => current.filter(item => item.id !== id),
       () => {
         setOpen(false)
         setDeleteTarget(null)
@@ -121,8 +122,8 @@ export function SourcesSection() {
   }
 
   function bindAccount(source: StorageSource, accountID: string) {
-    persist(
-      (sources.data ?? []).map(item =>
+    persist(current =>
+      current.map(item =>
         item.id === source.id
           ? { ...item, config: { ...item.config, account_id: accountID } }
           : item
@@ -143,6 +144,7 @@ export function SourcesSection() {
       ) : null}
       <div className="flex justify-end">
         <Button
+          disabled={!ready || sources.isPending}
           onClick={() => openDraft({ id: '', kind: 'local', name: '', enabled: true, config: {} })}
         >
           <PlusIcon data-icon="inline-start" />
@@ -162,11 +164,9 @@ export function SourcesSection() {
           />
         ))}
         {(sources.data?.length ?? 0) === 0 && !sources.isPending && !sources.isError ? (
-          <Card size="sm" className="sm:col-span-2">
-            <CardContent>
-              <CardDescription>还没有存储源，点击「添加源」开始。</CardDescription>
-            </CardContent>
-          </Card>
+          <div className="rounded-2xl border border-dashed border-border p-4 text-sm text-muted-foreground sm:col-span-2">
+            还没有存储源，点击「添加源」开始。
+          </div>
         ) : null}
       </div>
 
@@ -208,18 +208,49 @@ function SourceCard({
   onEdit: () => void
   onBind: (accountID: string) => void
 }) {
-  return source.kind === '115' || source.kind === 'guangya' || source.kind === 'pikpak' ? (
+  return isPanProvider(source.kind) ? (
     <PanSourceCard source={source} provider={source.kind} onEdit={onEdit} onBind={onBind} />
   ) : (
     <PlainSourceCard source={source} onEdit={onEdit} />
   )
 }
 
+function CardIconAction({
+  label,
+  disabled,
+  onClick,
+  children
+}: {
+  label: string
+  disabled?: boolean
+  onClick: () => void
+  children: ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            variant="secondary"
+            size="icon"
+            aria-label={label}
+            disabled={disabled}
+            onClick={onClick}
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
 function EditAction({ onEdit }: { onEdit: () => void }) {
   return (
-    <Button variant="ghost" size="icon" aria-label="编辑存储源" onClick={onEdit}>
+    <CardIconAction label="编辑存储源" onClick={onEdit}>
       <PencilIcon />
-    </Button>
+    </CardIconAction>
   )
 }
 
@@ -228,18 +259,20 @@ function PlainSourceCard({ source, onEdit }: { source: StorageSource; onEdit: ()
   const path = sourcePath(source)
 
   return (
-    <Card size="sm">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <span className="truncate">{source.name}</span>
-          <Badge variant="secondary">{label}</Badge>
-        </CardTitle>
-        {path ? <CardDescription className="truncate">{path}</CardDescription> : null}
-        <CardAction>
+    <SpotlightCard>
+      <div className="relative z-10 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-base font-semibold">{source.name}</span>
+            <Badge variant="secondary">{label}</Badge>
+          </div>
+          {path ? <p className="mt-1 truncate text-sm text-muted-foreground">{path}</p> : null}
+        </div>
+        <div className="shrink-0">
           <EditAction onEdit={onEdit} />
-        </CardAction>
-      </CardHeader>
-    </Card>
+        </div>
+      </div>
+    </SpotlightCard>
   )
 }
 
@@ -250,73 +283,74 @@ function PanSourceCard({
   onBind
 }: {
   source: StorageSource
-  provider: '115' | 'guangya' | 'pikpak'
+  provider: PanProvider
   onEdit: () => void
   onBind: (accountID: string) => void
 }) {
   const accountID = source.config?.account_id ?? ''
   const status = usePanAccountStatus(accountID)
   const disconnect = useDisconnectPanAccount(accountID)
+  const [logoutOpen, setLogoutOpen] = useState(false)
   const profile = status.data?.account
+  const directories = status.data?.directories ?? []
   const providerLabel = KIND_LABELS[provider]
 
   return (
-    <Card size="sm">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <span className="truncate">{source.name}</span>
-          <Badge variant="secondary">{providerLabel}</Badge>
-        </CardTitle>
-        <CardAction>
-          <EditAction onEdit={onEdit} />
-        </CardAction>
-      </CardHeader>
-      <CardContent>
-        {provider === '115' ? (
-          <div className="mb-3 flex flex-wrap gap-2">
-            <QrLoginDialog
-              provider="cookie"
-              accountID={accountID}
-              onAuthorized={id => {
-                if (!accountID) onBind(id)
-              }}
-            >
-              <Button size="sm">
-                <QrCodeIcon />
-                扫码获取 Cookie
-              </Button>
-            </QrLoginDialog>
-            <CookieLoginDialog accountID={accountID} onAuthorized={onBind} />
+    <>
+      <SpotlightCard>
+        <div className="relative z-10 flex h-full flex-col gap-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-base font-semibold">{source.name}</span>
+              <Badge variant="secondary">{providerLabel}</Badge>
+            </div>
+            <div className="shrink-0">
+              <EditAction onEdit={onEdit} />
+            </div>
           </div>
-        ) : null}
-        {!accountID ? (
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-muted-foreground">未绑定账号</span>
-            {(provider === 'guangya' || provider === 'pikpak') && (
+          {!accountID ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">未绑定账号</span>
+              <Tooltip>
+                <QrLoginDialog provider={provider} onAuthorized={onBind}>
+                  <TooltipTrigger
+                    render={
+                      <Button size="icon" aria-label={`登录${providerLabel}`}>
+                        <QrCodeIcon />
+                      </Button>
+                    }
+                  />
+                </QrLoginDialog>
+                <TooltipContent>登录{providerLabel}</TooltipContent>
+              </Tooltip>
+            </div>
+          ) : status.isPending ? (
+            <Spinner className="text-muted-foreground" />
+          ) : status.isError && isPanUnauthorized(status.error) ? (
+            <div className="flex items-center justify-between gap-2">
+              <span role="alert" className="min-w-0 text-xs text-destructive">
+                登录已失效，请重新扫码登录
+              </span>
               <QrLoginDialog provider={provider} onAuthorized={onBind}>
-                <Button size="icon" variant="outline" aria-label={`登录${providerLabel}`}>
+                <Button size="icon" aria-label={`扫码登录${providerLabel}`}>
                   <QrCodeIcon />
                 </Button>
               </QrLoginDialog>
-            )}
-          </div>
-        ) : status.isPending ? (
-          <Spinner className="text-muted-foreground" />
-        ) : status.isError || (!profile && !status.data?.rate_limited) ? (
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-muted-foreground">
-              {provider === '115' && isPanUnauthorized(status.error)
-                ? '请为同一账号重新绑定 Cookie'
-                : '账号不可用'}
-            </span>
-            <Button variant="outline" onClick={() => onBind('')}>
-              {provider === '115' ? '更换绑定账号' : '重新绑定'}
-            </Button>
-          </div>
-        ) : (
-          <div className="space-y-3">
+            </div>
+          ) : status.isError ? (
+            <InlineError onRetry={() => void status.refetch()} retrying={status.isFetching}>
+              账号状态读取失败
+            </InlineError>
+          ) : !profile ? (
             <div className="flex items-center justify-between gap-2">
-              {profile ? (
+              <span className="text-xs text-muted-foreground">账号不可用</span>
+              <Button variant="outline" size="sm" onClick={() => onBind('')}>
+                重新绑定
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <Avatar key={profile.avatar} className="size-6">
                     {profile.avatar ? <AvatarImage src={profile.avatar} /> : null}
@@ -326,67 +360,61 @@ function PanSourceCard({
                   </Avatar>
                   <span className="truncate text-sm font-medium">{profile.name}</span>
                 </div>
-              ) : (
-                <span className="text-xs text-muted-foreground">网盘访问受限，稍后重试</span>
-              )}
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label="退出登录"
-                disabled={disconnect.isPending}
-                onClick={() => disconnect.mutate(undefined, { onSuccess: () => onBind('') })}
-              >
-                <LogOutIcon />
-              </Button>
-            </div>
+                <CardIconAction
+                  label="退出登录"
+                  disabled={disconnect.isPending}
+                  onClick={() => setLogoutOpen(true)}
+                >
+                  {disconnect.isPending ? <Spinner /> : <LogOutIcon />}
+                </CardIconAction>
+              </div>
 
-            {profile && (profile.space.total.bytes > 0 || profile.space.total.formatted) ? (
               <PanSpaceBlocks space={profile.space} />
-            ) : null}
 
-            <div className="flex items-center justify-between gap-2">
-              <dl className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
-                {provider === '115' && (
-                  <>
-                    <dt className="text-muted-foreground">已刮削目录</dt>
-                    <dd className="min-w-0">
-                      {status.data?.prescraped_directories?.length
-                        ? status.data.prescraped_directories.map(dir => (
-                            <div key={dir.id} className="truncate" title={dir.path}>
-                              {dir.path}
-                            </div>
-                          ))
-                        : '未绑定'}
-                    </dd>
-                    <dt className="text-muted-foreground">临时目录</dt>
-                    <dd className="truncate" title={status.data?.download_directory?.path}>
-                      {status.data?.download_directory?.path ?? '未绑定'}
-                    </dd>
-                  </>
-                )}
-                <dt className="text-muted-foreground">
-                  {provider === '115' ? '整理后目录' : '媒体目录'}
-                </dt>
-                <dd className="truncate" title={status.data?.directory?.path}>
-                  {status.data?.directory?.path ?? '未绑定'}
-                </dd>
-              </dl>
-              <PanDirectoryDialog
-                accountID={accountID}
-                provider={provider}
-                directory={status.data?.directory}
-                downloadDirectory={status.data?.download_directory}
-                prescrapedDirectories={status.data?.prescraped_directories}
-              >
-                <Button variant="ghost" size="icon" aria-label="修改目录">
-                  <FolderOpenIcon />
-                </Button>
-              </PanDirectoryDialog>
+              <div className="flex items-end justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  {directories.length > 0 ? (
+                    <span className="text-xs text-muted-foreground">
+                      已挂载 {directories.length} 个目录
+                    </span>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">未绑定目录</span>
+                  )}
+                </div>
+                <Tooltip>
+                  <PanDirectoryDialog accountID={profile.id} directories={directories}>
+                    <TooltipTrigger
+                      render={
+                        <Button variant="secondary" size="icon" aria-label="管理挂载目录">
+                          <FolderOpenIcon />
+                        </Button>
+                      }
+                    />
+                  </PanDirectoryDialog>
+                  <TooltipContent>管理挂载目录</TooltipContent>
+                </Tooltip>
+              </div>
             </div>
-          </div>
-        )}
-      </CardContent>
-    </Card>
+          )}
+        </div>
+      </SpotlightCard>
+      {accountID && profile ? (
+        <ConfirmDialog
+          open={logoutOpen}
+          onOpenChange={setLogoutOpen}
+          title={`退出${providerLabel}账号？`}
+          description={`将退出账号「${profile.name}」并清除本机保存的登录授权。`}
+          confirmLabel="退出登录"
+          pending={disconnect.isPending}
+          onConfirm={() =>
+            disconnect.mutate(undefined, {
+              onSuccess: () => onBind(''),
+              onSettled: () => setLogoutOpen(false)
+            })
+          }
+        />
+      ) : null}
+    </>
   )
 }
 
@@ -461,7 +489,7 @@ function SourceDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{source.id ? '编辑存储源' : '添加存储源'}</DialogTitle>
-          <DialogDescription>配置一个本地或云端媒体目录。</DialogDescription>
+          <DialogDescription>挂载本地或云端媒体目录</DialogDescription>
         </DialogHeader>
 
         <form
@@ -538,7 +566,7 @@ function SourceDialog({
               </Field>
             </>
           ) : (
-            <FieldDescription>保存后请在卡片中登录账号，登录后再选择媒体目录。</FieldDescription>
+            <FieldDescription>保存后请在卡片中登录账号，登录后再挂载媒体目录。</FieldDescription>
           )}
 
           <Field orientation="horizontal">

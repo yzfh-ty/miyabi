@@ -24,6 +24,7 @@ export type WatchHistoryItem = {
   rating?: number
   actors?: LibraryEntity[]
   source?: string
+  file_sources?: string[]
   has_subtitle?: boolean
   watched_at: string
   position: number
@@ -34,7 +35,7 @@ export type WatchHistoryPage = {
   items: WatchHistoryItem[]
   total: number
   page: number
-  has_more: boolean
+  limit: number
 }
 
 export { historyKeys }
@@ -55,6 +56,15 @@ export function historyPageOptions(page: number) {
 
 export function useHistory(page: number) {
   return useQuery(historyPageOptions(page))
+}
+
+export function useDeleteHistory() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (movieID: number) => apiDelete<{ removed: number }>(`/api/history/${movieID}`),
+    meta: { errorTitle: '删除观看记录失败' },
+    onSuccess: () => refreshCardBadges(queryClient)
+  })
 }
 
 export function useClearHistory() {

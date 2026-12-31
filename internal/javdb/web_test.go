@@ -45,7 +45,7 @@ func TestParseWebMovieDetail(t *testing.T) {
 	if detail.Director == nil || detail.Director.ID != "65e0" {
 		t.Fatalf("director = %#v", detail.Director)
 	}
-	if len(detail.Actors) != 2 || detail.Actors[0].ID != "kzx6" || detail.Actors[0].Gender != "female" || detail.Actors[1].Gender != "unknown" {
+	if len(detail.Actors) != 2 || detail.Actors[0].ID != "kzx6" || detail.Actors[0].Gender != "female" || detail.Actors[1].Gender != "male" {
 		t.Fatalf("actors = %#v", detail.Actors)
 	}
 	if len(detail.Tags) != 3 || detail.Tags[0].Name != "戲劇" ||
@@ -99,7 +99,7 @@ func TestMagnetsReadFromWebDetail(t *testing.T) {
 
 	transport := &fixtureTransport{responses: map[string][]byte{}}
 	client := clientWithTransport(transport)
-	client.fingerprint = fingerprint
+	client.fetch = fingerprintFetchClient(fingerprint)
 
 	magnets, err := client.Magnets(context.Background(), "QD3n9")
 	if err != nil {
@@ -136,7 +136,7 @@ func TestDetailUsesWebPage(t *testing.T) {
 	defer fingerprint.Close()
 
 	client := clientWithTransport(&fixtureTransport{responses: map[string][]byte{}})
-	client.fingerprint = fingerprint
+	client.fetch = fingerprintFetchClient(fingerprint)
 	client.webDetails = ttlcache.New[string, domain.MovieDetail](time.Minute, 1)
 	client.webDetails.Set("QD3n9", domain.MovieDetail{Movie: domain.Movie{Code: "STALE", Title: "Stale"}})
 

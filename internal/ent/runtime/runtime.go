@@ -8,14 +8,18 @@ import (
 
 	"github.com/ppxb/miyabi/internal/ent/actor"
 	"github.com/ppxb/miyabi/internal/ent/actoralias"
+	"github.com/ppxb/miyabi/internal/ent/actorfilm"
 	"github.com/ppxb/miyabi/internal/ent/actorimage"
 	"github.com/ppxb/miyabi/internal/ent/actorprofile"
+	"github.com/ppxb/miyabi/internal/ent/actorwork"
 	"github.com/ppxb/miyabi/internal/ent/embynotification"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/metadatacache"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
+	"github.com/ppxb/miyabi/internal/ent/panmount"
+	"github.com/ppxb/miyabi/internal/ent/scancheckpoint"
 	"github.com/ppxb/miyabi/internal/ent/schema"
 	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/ent/storagesource"
@@ -81,6 +85,49 @@ func init() {
 	actoraliasDescNormalized := actoraliasFields[1].Descriptor()
 	// actoralias.NormalizedValidator is a validator for the "normalized" field. It is called by the builders before save.
 	actoralias.NormalizedValidator = actoraliasDescNormalized.Validators[0].(func(string) error)
+	actorfilmMixin := schema.ActorFilm{}.Mixin()
+	actorfilmMixinFields0 := actorfilmMixin[0].Fields()
+	_ = actorfilmMixinFields0
+	actorfilmFields := schema.ActorFilm{}.Fields()
+	_ = actorfilmFields
+	// actorfilmDescCreatedAt is the schema descriptor for created_at field.
+	actorfilmDescCreatedAt := actorfilmMixinFields0[0].Descriptor()
+	// actorfilm.DefaultCreatedAt holds the default value on creation for the created_at field.
+	actorfilm.DefaultCreatedAt = actorfilmDescCreatedAt.Default.(func() time.Time)
+	// actorfilmDescUpdatedAt is the schema descriptor for updated_at field.
+	actorfilmDescUpdatedAt := actorfilmMixinFields0[1].Descriptor()
+	// actorfilm.DefaultUpdatedAt holds the default value on creation for the updated_at field.
+	actorfilm.DefaultUpdatedAt = actorfilmDescUpdatedAt.Default.(func() time.Time)
+	// actorfilm.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
+	actorfilm.UpdateDefaultUpdatedAt = actorfilmDescUpdatedAt.UpdateDefault.(func() time.Time)
+	// actorfilmDescProvider is the schema descriptor for provider field.
+	actorfilmDescProvider := actorfilmFields[0].Descriptor()
+	// actorfilm.DefaultProvider holds the default value on creation for the provider field.
+	actorfilm.DefaultProvider = actorfilmDescProvider.Default.(string)
+	// actorfilmDescCode is the schema descriptor for code field.
+	actorfilmDescCode := actorfilmFields[1].Descriptor()
+	// actorfilm.CodeValidator is a validator for the "code" field. It is called by the builders before save.
+	actorfilm.CodeValidator = actorfilmDescCode.Validators[0].(func(string) error)
+	// actorfilmDescTitle is the schema descriptor for title field.
+	actorfilmDescTitle := actorfilmFields[2].Descriptor()
+	// actorfilm.DefaultTitle holds the default value on creation for the title field.
+	actorfilm.DefaultTitle = actorfilmDescTitle.Default.(string)
+	// actorfilmDescCover is the schema descriptor for cover field.
+	actorfilmDescCover := actorfilmFields[3].Descriptor()
+	// actorfilm.DefaultCover holds the default value on creation for the cover field.
+	actorfilm.DefaultCover = actorfilmDescCover.Default.(string)
+	// actorfilmDescReleaseDate is the schema descriptor for release_date field.
+	actorfilmDescReleaseDate := actorfilmFields[4].Descriptor()
+	// actorfilm.DefaultReleaseDate holds the default value on creation for the release_date field.
+	actorfilm.DefaultReleaseDate = actorfilmDescReleaseDate.Default.(string)
+	// actorfilmDescSourceURL is the schema descriptor for source_url field.
+	actorfilmDescSourceURL := actorfilmFields[5].Descriptor()
+	// actorfilm.DefaultSourceURL holds the default value on creation for the source_url field.
+	actorfilm.DefaultSourceURL = actorfilmDescSourceURL.Default.(string)
+	// actorfilmDescPosition is the schema descriptor for position field.
+	actorfilmDescPosition := actorfilmFields[6].Descriptor()
+	// actorfilm.DefaultPosition holds the default value on creation for the position field.
+	actorfilm.DefaultPosition = actorfilmDescPosition.Default.(int)
 	actorimageMixin := schema.ActorImage{}.Mixin()
 	actorimageMixinFields0 := actorimageMixin[0].Fields()
 	_ = actorimageMixinFields0
@@ -143,6 +190,16 @@ func init() {
 	actorprofileDescEnrichedProviders := actorprofileFields[17].Descriptor()
 	// actorprofile.DefaultEnrichedProviders holds the default value on creation for the enriched_providers field.
 	actorprofile.DefaultEnrichedProviders = actorprofileDescEnrichedProviders.Default.(string)
+	actorworkFields := schema.ActorWork{}.Fields()
+	_ = actorworkFields
+	// actorworkDescActorSubscriptionID is the schema descriptor for actor_subscription_id field.
+	actorworkDescActorSubscriptionID := actorworkFields[0].Descriptor()
+	// actorwork.ActorSubscriptionIDValidator is a validator for the "actor_subscription_id" field. It is called by the builders before save.
+	actorwork.ActorSubscriptionIDValidator = actorworkDescActorSubscriptionID.Validators[0].(func(int) error)
+	// actorworkDescMovieTargetID is the schema descriptor for movie_target_id field.
+	actorworkDescMovieTargetID := actorworkFields[1].Descriptor()
+	// actorwork.MovieTargetIDValidator is a validator for the "movie_target_id" field. It is called by the builders before save.
+	actorwork.MovieTargetIDValidator = actorworkDescMovieTargetID.Validators[0].(func(string) error)
 	embynotificationMixin := schema.EmbyNotification{}.Mixin()
 	embynotificationMixinFields0 := embynotificationMixin[0].Fields()
 	_ = embynotificationMixinFields0
@@ -158,24 +215,28 @@ func init() {
 	embynotification.DefaultUpdatedAt = embynotificationDescUpdatedAt.Default.(func() time.Time)
 	// embynotification.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
 	embynotification.UpdateDefaultUpdatedAt = embynotificationDescUpdatedAt.UpdateDefault.(func() time.Time)
+	// embynotificationDescTarget is the schema descriptor for target field.
+	embynotificationDescTarget := embynotificationFields[0].Descriptor()
+	// embynotification.DefaultTarget holds the default value on creation for the target field.
+	embynotification.DefaultTarget = embynotificationDescTarget.Default.(string)
 	// embynotificationDescPath is the schema descriptor for path field.
-	embynotificationDescPath := embynotificationFields[0].Descriptor()
+	embynotificationDescPath := embynotificationFields[1].Descriptor()
 	// embynotification.PathValidator is a validator for the "path" field. It is called by the builders before save.
 	embynotification.PathValidator = embynotificationDescPath.Validators[0].(func(string) error)
 	// embynotificationDescRevision is the schema descriptor for revision field.
-	embynotificationDescRevision := embynotificationFields[1].Descriptor()
+	embynotificationDescRevision := embynotificationFields[2].Descriptor()
 	// embynotification.DefaultRevision holds the default value on creation for the revision field.
 	embynotification.DefaultRevision = embynotificationDescRevision.Default.(int)
 	// embynotificationDescAttempts is the schema descriptor for attempts field.
-	embynotificationDescAttempts := embynotificationFields[2].Descriptor()
+	embynotificationDescAttempts := embynotificationFields[3].Descriptor()
 	// embynotification.DefaultAttempts holds the default value on creation for the attempts field.
 	embynotification.DefaultAttempts = embynotificationDescAttempts.Default.(int)
 	// embynotificationDescNextAttemptAt is the schema descriptor for next_attempt_at field.
-	embynotificationDescNextAttemptAt := embynotificationFields[3].Descriptor()
+	embynotificationDescNextAttemptAt := embynotificationFields[4].Descriptor()
 	// embynotification.DefaultNextAttemptAt holds the default value on creation for the next_attempt_at field.
 	embynotification.DefaultNextAttemptAt = embynotificationDescNextAttemptAt.Default.(func() time.Time)
 	// embynotificationDescLastError is the schema descriptor for last_error field.
-	embynotificationDescLastError := embynotificationFields[4].Descriptor()
+	embynotificationDescLastError := embynotificationFields[5].Descriptor()
 	// embynotification.DefaultLastError holds the default value on creation for the last_error field.
 	embynotification.DefaultLastError = embynotificationDescLastError.Default.(string)
 	fileMixin := schema.File{}.Mixin()
@@ -197,48 +258,52 @@ func init() {
 	fileDescFileID := fileFields[0].Descriptor()
 	// file.FileIDValidator is a validator for the "file_id" field. It is called by the builders before save.
 	file.FileIDValidator = fileDescFileID.Validators[0].(func(string) error)
+	// fileDescIsFolder is the schema descriptor for is_folder field.
+	fileDescIsFolder := fileFields[1].Descriptor()
+	// file.DefaultIsFolder holds the default value on creation for the is_folder field.
+	file.DefaultIsFolder = fileDescIsFolder.Default.(bool)
 	// fileDescPickCode is the schema descriptor for pick_code field.
-	fileDescPickCode := fileFields[1].Descriptor()
+	fileDescPickCode := fileFields[2].Descriptor()
 	// file.DefaultPickCode holds the default value on creation for the pick_code field.
 	file.DefaultPickCode = fileDescPickCode.Default.(string)
 	// fileDescSha1 is the schema descriptor for sha1 field.
-	fileDescSha1 := fileFields[2].Descriptor()
+	fileDescSha1 := fileFields[3].Descriptor()
 	// file.DefaultSha1 holds the default value on creation for the sha1 field.
 	file.DefaultSha1 = fileDescSha1.Default.(string)
 	// fileDescName is the schema descriptor for name field.
-	fileDescName := fileFields[3].Descriptor()
+	fileDescName := fileFields[4].Descriptor()
 	// file.NameValidator is a validator for the "name" field. It is called by the builders before save.
 	file.NameValidator = fileDescName.Validators[0].(func(string) error)
 	// fileDescSize is the schema descriptor for size field.
-	fileDescSize := fileFields[4].Descriptor()
+	fileDescSize := fileFields[5].Descriptor()
 	// file.SizeValidator is a validator for the "size" field. It is called by the builders before save.
 	file.SizeValidator = fileDescSize.Validators[0].(func(int64) error)
 	// fileDescParentID is the schema descriptor for parent_id field.
-	fileDescParentID := fileFields[5].Descriptor()
+	fileDescParentID := fileFields[6].Descriptor()
 	// file.DefaultParentID holds the default value on creation for the parent_id field.
 	file.DefaultParentID = fileDescParentID.Default.(string)
 	// fileDescAccountID is the schema descriptor for account_id field.
-	fileDescAccountID := fileFields[6].Descriptor()
+	fileDescAccountID := fileFields[7].Descriptor()
 	// file.DefaultAccountID holds the default value on creation for the account_id field.
 	file.DefaultAccountID = fileDescAccountID.Default.(string)
 	// fileDescRootID is the schema descriptor for root_id field.
-	fileDescRootID := fileFields[7].Descriptor()
+	fileDescRootID := fileFields[8].Descriptor()
 	// file.DefaultRootID holds the default value on creation for the root_id field.
 	file.DefaultRootID = fileDescRootID.Default.(string)
 	// fileDescUploadTime is the schema descriptor for upload_time field.
-	fileDescUploadTime := fileFields[8].Descriptor()
+	fileDescUploadTime := fileFields[9].Descriptor()
 	// file.DefaultUploadTime holds the default value on creation for the upload_time field.
 	file.DefaultUploadTime = fileDescUploadTime.Default.(int64)
 	// fileDescPath is the schema descriptor for path field.
-	fileDescPath := fileFields[9].Descriptor()
+	fileDescPath := fileFields[10].Descriptor()
 	// file.DefaultPath holds the default value on creation for the path field.
 	file.DefaultPath = fileDescPath.Default.(string)
 	// fileDescScanID is the schema descriptor for scan_id field.
-	fileDescScanID := fileFields[10].Descriptor()
+	fileDescScanID := fileFields[11].Descriptor()
 	// file.DefaultScanID holds the default value on creation for the scan_id field.
 	file.DefaultScanID = fileDescScanID.Default.(string)
 	// fileDescSidecarSignature is the schema descriptor for sidecar_signature field.
-	fileDescSidecarSignature := fileFields[11].Descriptor()
+	fileDescSidecarSignature := fileFields[12].Descriptor()
 	// file.DefaultSidecarSignature holds the default value on creation for the sidecar_signature field.
 	file.DefaultSidecarSignature = fileDescSidecarSignature.Default.(string)
 	metadatacacheFields := schema.MetadataCache{}.Fields()
@@ -372,30 +437,71 @@ func init() {
 	panaccountDescProvider := panaccountFields[1].Descriptor()
 	// panaccount.DefaultProvider holds the default value on creation for the provider field.
 	panaccount.DefaultProvider = panaccountDescProvider.Default.(string)
-	// panaccountDescCookie is the schema descriptor for cookie field.
-	panaccountDescCookie := panaccountFields[2].Descriptor()
-	// panaccount.DefaultCookie holds the default value on creation for the cookie field.
-	panaccount.DefaultCookie = panaccountDescCookie.Default.(string)
 	// panaccountDescAccessToken is the schema descriptor for access_token field.
-	panaccountDescAccessToken := panaccountFields[3].Descriptor()
+	panaccountDescAccessToken := panaccountFields[2].Descriptor()
 	// panaccount.DefaultAccessToken holds the default value on creation for the access_token field.
 	panaccount.DefaultAccessToken = panaccountDescAccessToken.Default.(string)
 	// panaccountDescRefreshToken is the schema descriptor for refresh_token field.
-	panaccountDescRefreshToken := panaccountFields[4].Descriptor()
+	panaccountDescRefreshToken := panaccountFields[3].Descriptor()
 	// panaccount.DefaultRefreshToken holds the default value on creation for the refresh_token field.
 	panaccount.DefaultRefreshToken = panaccountDescRefreshToken.Default.(string)
 	// panaccountDescDirectoryID is the schema descriptor for directory_id field.
-	panaccountDescDirectoryID := panaccountFields[6].Descriptor()
+	panaccountDescDirectoryID := panaccountFields[5].Descriptor()
 	// panaccount.DefaultDirectoryID holds the default value on creation for the directory_id field.
 	panaccount.DefaultDirectoryID = panaccountDescDirectoryID.Default.(string)
 	// panaccountDescDirectoryName is the schema descriptor for directory_name field.
-	panaccountDescDirectoryName := panaccountFields[7].Descriptor()
+	panaccountDescDirectoryName := panaccountFields[6].Descriptor()
 	// panaccount.DefaultDirectoryName holds the default value on creation for the directory_name field.
 	panaccount.DefaultDirectoryName = panaccountDescDirectoryName.Default.(string)
 	// panaccountDescDirectoryPath is the schema descriptor for directory_path field.
-	panaccountDescDirectoryPath := panaccountFields[8].Descriptor()
+	panaccountDescDirectoryPath := panaccountFields[7].Descriptor()
 	// panaccount.DefaultDirectoryPath holds the default value on creation for the directory_path field.
 	panaccount.DefaultDirectoryPath = panaccountDescDirectoryPath.Default.(string)
+	panmountMixin := schema.PanMount{}.Mixin()
+	panmountMixinFields0 := panmountMixin[0].Fields()
+	_ = panmountMixinFields0
+	panmountFields := schema.PanMount{}.Fields()
+	_ = panmountFields
+	// panmountDescCreatedAt is the schema descriptor for created_at field.
+	panmountDescCreatedAt := panmountMixinFields0[0].Descriptor()
+	// panmount.DefaultCreatedAt holds the default value on creation for the created_at field.
+	panmount.DefaultCreatedAt = panmountDescCreatedAt.Default.(func() time.Time)
+	// panmountDescUpdatedAt is the schema descriptor for updated_at field.
+	panmountDescUpdatedAt := panmountMixinFields0[1].Descriptor()
+	// panmount.DefaultUpdatedAt holds the default value on creation for the updated_at field.
+	panmount.DefaultUpdatedAt = panmountDescUpdatedAt.Default.(func() time.Time)
+	// panmount.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
+	panmount.UpdateDefaultUpdatedAt = panmountDescUpdatedAt.UpdateDefault.(func() time.Time)
+	// panmountDescAccountID is the schema descriptor for account_id field.
+	panmountDescAccountID := panmountFields[0].Descriptor()
+	// panmount.AccountIDValidator is a validator for the "account_id" field. It is called by the builders before save.
+	panmount.AccountIDValidator = panmountDescAccountID.Validators[0].(func(string) error)
+	// panmountDescProvider is the schema descriptor for provider field.
+	panmountDescProvider := panmountFields[1].Descriptor()
+	// panmount.DefaultProvider holds the default value on creation for the provider field.
+	panmount.DefaultProvider = panmountDescProvider.Default.(string)
+	// panmountDescDirectoryID is the schema descriptor for directory_id field.
+	panmountDescDirectoryID := panmountFields[2].Descriptor()
+	// panmount.DirectoryIDValidator is a validator for the "directory_id" field. It is called by the builders before save.
+	panmount.DirectoryIDValidator = panmountDescDirectoryID.Validators[0].(func(string) error)
+	// panmountDescDirectoryName is the schema descriptor for directory_name field.
+	panmountDescDirectoryName := panmountFields[3].Descriptor()
+	// panmount.DefaultDirectoryName holds the default value on creation for the directory_name field.
+	panmount.DefaultDirectoryName = panmountDescDirectoryName.Default.(string)
+	// panmountDescPrescraped is the schema descriptor for prescraped field.
+	panmountDescPrescraped := panmountFields[4].Descriptor()
+	// panmount.DefaultPrescraped holds the default value on creation for the prescraped field.
+	panmount.DefaultPrescraped = panmountDescPrescraped.Default.(bool)
+	// panmountDescDirectoryPath is the schema descriptor for directory_path field.
+	panmountDescDirectoryPath := panmountFields[5].Descriptor()
+	// panmount.DefaultDirectoryPath holds the default value on creation for the directory_path field.
+	panmount.DefaultDirectoryPath = panmountDescDirectoryPath.Default.(string)
+	scancheckpointFields := schema.ScanCheckpoint{}.Fields()
+	_ = scancheckpointFields
+	// scancheckpointDescTaskID is the schema descriptor for task_id field.
+	scancheckpointDescTaskID := scancheckpointFields[0].Descriptor()
+	// scancheckpoint.TaskIDValidator is a validator for the "task_id" field. It is called by the builders before save.
+	scancheckpoint.TaskIDValidator = scancheckpointDescTaskID.Validators[0].(func(int) error)
 	settingMixin := schema.Setting{}.Mixin()
 	settingMixinFields0 := settingMixin[0].Fields()
 	_ = settingMixinFields0
@@ -469,40 +575,74 @@ func init() {
 	subscriptionDescTargetID := subscriptionFields[1].Descriptor()
 	// subscription.TargetIDValidator is a validator for the "target_id" field. It is called by the builders before save.
 	subscription.TargetIDValidator = subscriptionDescTargetID.Validators[0].(func(string) error)
+	// subscriptionDescSource is the schema descriptor for source field.
+	subscriptionDescSource := subscriptionFields[2].Descriptor()
+	// subscription.DefaultSource holds the default value on creation for the source field.
+	subscription.DefaultSource = subscriptionDescSource.Default.(string)
 	// subscriptionDescFanzaID is the schema descriptor for fanza_id field.
-	subscriptionDescFanzaID := subscriptionFields[2].Descriptor()
+	subscriptionDescFanzaID := subscriptionFields[4].Descriptor()
 	// subscription.DefaultFanzaID holds the default value on creation for the fanza_id field.
 	subscription.DefaultFanzaID = subscriptionDescFanzaID.Default.(string)
 	// subscriptionDescJavdbID is the schema descriptor for javdb_id field.
-	subscriptionDescJavdbID := subscriptionFields[3].Descriptor()
+	subscriptionDescJavdbID := subscriptionFields[5].Descriptor()
 	// subscription.DefaultJavdbID holds the default value on creation for the javdb_id field.
 	subscription.DefaultJavdbID = subscriptionDescJavdbID.Default.(string)
 	// subscriptionDescCode is the schema descriptor for code field.
-	subscriptionDescCode := subscriptionFields[4].Descriptor()
+	subscriptionDescCode := subscriptionFields[6].Descriptor()
 	// subscription.DefaultCode holds the default value on creation for the code field.
 	subscription.DefaultCode = subscriptionDescCode.Default.(string)
 	// subscriptionDescTitle is the schema descriptor for title field.
-	subscriptionDescTitle := subscriptionFields[5].Descriptor()
+	subscriptionDescTitle := subscriptionFields[7].Descriptor()
 	// subscription.DefaultTitle holds the default value on creation for the title field.
 	subscription.DefaultTitle = subscriptionDescTitle.Default.(string)
 	// subscriptionDescCover is the schema descriptor for cover field.
-	subscriptionDescCover := subscriptionFields[6].Descriptor()
+	subscriptionDescCover := subscriptionFields[8].Descriptor()
 	// subscription.DefaultCover holds the default value on creation for the cover field.
 	subscription.DefaultCover = subscriptionDescCover.Default.(string)
 	// subscriptionDescReleaseDate is the schema descriptor for release_date field.
-	subscriptionDescReleaseDate := subscriptionFields[7].Descriptor()
+	subscriptionDescReleaseDate := subscriptionFields[9].Descriptor()
 	// subscription.DefaultReleaseDate holds the default value on creation for the release_date field.
 	subscription.DefaultReleaseDate = subscriptionDescReleaseDate.Default.(string)
 	// subscriptionDescCursor is the schema descriptor for cursor field.
-	subscriptionDescCursor := subscriptionFields[10].Descriptor()
+	subscriptionDescCursor := subscriptionFields[12].Descriptor()
 	// subscription.DefaultCursor holds the default value on creation for the cursor field.
 	subscription.DefaultCursor = subscriptionDescCursor.Default.(string)
 	// subscriptionDescChecks is the schema descriptor for checks field.
-	subscriptionDescChecks := subscriptionFields[13].Descriptor()
+	subscriptionDescChecks := subscriptionFields[15].Descriptor()
 	// subscription.DefaultChecks holds the default value on creation for the checks field.
 	subscription.DefaultChecks = subscriptionDescChecks.Default.(int)
 	// subscription.ChecksValidator is a validator for the "checks" field. It is called by the builders before save.
 	subscription.ChecksValidator = subscriptionDescChecks.Validators[0].(func(int) error)
+	// subscriptionDescBackfillPage is the schema descriptor for backfill_page field.
+	subscriptionDescBackfillPage := subscriptionFields[16].Descriptor()
+	// subscription.DefaultBackfillPage holds the default value on creation for the backfill_page field.
+	subscription.DefaultBackfillPage = subscriptionDescBackfillPage.Default.(int)
+	// subscription.BackfillPageValidator is a validator for the "backfill_page" field. It is called by the builders before save.
+	subscription.BackfillPageValidator = subscriptionDescBackfillPage.Validators[0].(func(int) error)
+	// subscriptionDescBackfillDone is the schema descriptor for backfill_done field.
+	subscriptionDescBackfillDone := subscriptionFields[17].Descriptor()
+	// subscription.DefaultBackfillDone holds the default value on creation for the backfill_done field.
+	subscription.DefaultBackfillDone = subscriptionDescBackfillDone.Default.(bool)
+	// subscriptionDescJavdbBackfillPage is the schema descriptor for javdb_backfill_page field.
+	subscriptionDescJavdbBackfillPage := subscriptionFields[18].Descriptor()
+	// subscription.DefaultJavdbBackfillPage holds the default value on creation for the javdb_backfill_page field.
+	subscription.DefaultJavdbBackfillPage = subscriptionDescJavdbBackfillPage.Default.(int)
+	// subscription.JavdbBackfillPageValidator is a validator for the "javdb_backfill_page" field. It is called by the builders before save.
+	subscription.JavdbBackfillPageValidator = subscriptionDescJavdbBackfillPage.Validators[0].(func(int) error)
+	// subscriptionDescJavdbBackfillDone is the schema descriptor for javdb_backfill_done field.
+	subscriptionDescJavdbBackfillDone := subscriptionFields[19].Descriptor()
+	// subscription.DefaultJavdbBackfillDone holds the default value on creation for the javdb_backfill_done field.
+	subscription.DefaultJavdbBackfillDone = subscriptionDescJavdbBackfillDone.Default.(bool)
+	// subscriptionDescJavdbResolved is the schema descriptor for javdb_resolved field.
+	subscriptionDescJavdbResolved := subscriptionFields[21].Descriptor()
+	// subscription.DefaultJavdbResolved holds the default value on creation for the javdb_resolved field.
+	subscription.DefaultJavdbResolved = subscriptionDescJavdbResolved.Default.(bool)
+	// subscriptionDescAutoDownloadAttempts is the schema descriptor for auto_download_attempts field.
+	subscriptionDescAutoDownloadAttempts := subscriptionFields[26].Descriptor()
+	// subscription.DefaultAutoDownloadAttempts holds the default value on creation for the auto_download_attempts field.
+	subscription.DefaultAutoDownloadAttempts = subscriptionDescAutoDownloadAttempts.Default.(int)
+	// subscription.AutoDownloadAttemptsValidator is a validator for the "auto_download_attempts" field. It is called by the builders before save.
+	subscription.AutoDownloadAttemptsValidator = subscriptionDescAutoDownloadAttempts.Validators[0].(func(int) error)
 	subtitleMixin := schema.Subtitle{}.Mixin()
 	subtitleMixinFields0 := subtitleMixin[0].Fields()
 	_ = subtitleMixinFields0
@@ -648,8 +788,16 @@ func init() {
 	watchhistoryDescDuration := watchhistoryFields[3].Descriptor()
 	// watchhistory.DefaultDuration holds the default value on creation for the duration field.
 	watchhistory.DefaultDuration = watchhistoryDescDuration.Default.(float64)
+	// watchhistoryDescProgressGeneration is the schema descriptor for progress_generation field.
+	watchhistoryDescProgressGeneration := watchhistoryFields[4].Descriptor()
+	// watchhistory.DefaultProgressGeneration holds the default value on creation for the progress_generation field.
+	watchhistory.DefaultProgressGeneration = watchhistoryDescProgressGeneration.Default.(string)
+	// watchhistoryDescProgressSequence is the schema descriptor for progress_sequence field.
+	watchhistoryDescProgressSequence := watchhistoryFields[5].Descriptor()
+	// watchhistory.DefaultProgressSequence holds the default value on creation for the progress_sequence field.
+	watchhistory.DefaultProgressSequence = watchhistoryDescProgressSequence.Default.(int64)
 	// watchhistoryDescWatchedAt is the schema descriptor for watched_at field.
-	watchhistoryDescWatchedAt := watchhistoryFields[5].Descriptor()
+	watchhistoryDescWatchedAt := watchhistoryFields[7].Descriptor()
 	// watchhistory.DefaultWatchedAt holds the default value on creation for the watched_at field.
 	watchhistory.DefaultWatchedAt = watchhistoryDescWatchedAt.Default.(func() time.Time)
 }

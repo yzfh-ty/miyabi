@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,23 +16,12 @@ import (
 )
 
 const (
-	mediaCacheLimit         = 256
-	mediaCacheTTL           = 55 * time.Minute
-	mediaExpiryMargin       = 30 * time.Second
-	mediaResolveTimeout     = 45 * time.Second
-	samePlaybackDeleteDelay = 5 * time.Second
+	mediaCacheLimit       = 256
+	mediaCacheTTL         = time.Minute
+	mediaFallbackCacheTTL = 30 * time.Second
+	mediaExpiryMargin     = 30 * time.Second
+	mediaResolveTimeout   = 45 * time.Second
 )
-
-var samePlaybackRetryDelays = []time.Duration{
-	500 * time.Millisecond,
-	time.Second,
-	2 * time.Second,
-}
-
-type samePlaybackSession interface {
-	CopyPlaybackFile(ctx context.Context, fileID string) (copyFileID, copyPickCode, tempDirID string, err error)
-	DeletePlaybackCopy(ctx context.Context, tempDirID, copyFileID string) error
-}
 
 // MediaSession is the session subset required to resolve playable media.
 type MediaSession interface {
@@ -41,22 +29,34 @@ type MediaSession interface {
 	Info(ctx context.Context, fileID string) (pan.FileInfo, error)
 	DownloadURL(ctx context.Context, pickCode, userAgent string) (string, error)
 	PlayURL(ctx context.Context, pickCode, userAgent string) ([]pan.PlaySource, error)
-	WithSource(ctx context.Context, fn func() error) error
 }
 
-// Media is a resolved 115 file: a direct download URL or transcoded streams.
+// mediaUserAgentScoped reports whether resolved media URLs depend on the
+// caller's User-Agent. 115 signs download and transcode URLs against the UA;
+// Guangya and PikPak ignore it, so their cache entries are shared across
+// clients such as Emby probes and the direct-play proxy.
+func mediaUserAgentScoped(sess MediaSession) bool {
+	sourced, ok := sess.(interface{ Source() domain.LibrarySource })
+	if !ok {
+		return true
+	}
+	switch sourced.Source().Provider {
+	case ProviderGuangya, ProviderPikPak:
+		return false
+	default:
+		return true
+	}
+}
+
+// Media is a resolved storage file: a direct download URL or transcoded streams.
 type Media struct {
 	DownloadURL string
 	Streams     []pan.PlaySource
 }
 
 type mediaCacheEntry struct {
-	authVersion uint64
-	accountID   string
-	fileID      string
-	userAgent   string
-	media       Media
-	expires     time.Time
+	media   Media
+	expires time.Time
 }
 
 // mediaResolver shares recent direct URLs between web playback and the STRM relay.
@@ -67,11 +67,26 @@ type mediaResolver struct {
 }
 
 // ResolveMedia prefers a direct download URL and falls back to transcoded
-// streams. Concurrent callers for the same source, file and user agent share one
-// lookup; results are cached only until their signature expires.
+// streams. Concurrent callers for the same source and file share one lookup;
+// the user agent is part of the cache key only for providers whose URLs depend
+// on it. Results are cached only until their signature expires.
 func (d *Drive) ResolveMedia(ctx context.Context, sess MediaSession, accountID, fileID, pickCode, userAgent string) (Media, error) {
 	ua := strings.TrimSpace(userAgent)
-	key := fmt.Sprintf("%d:%q:%q:%q", sess.AuthorizationVersion(), accountID, fileID, ua)
+	cacheUA := ua
+	if !mediaUserAgentScoped(sess) {
+		cacheUA = ""
+	}
+	authVersion := sess.AuthorizationVersion()
+	key := fmt.Sprintf("%d:%q:%q:%q", authVersion, accountID, fileID, cacheUA)
+	if err := ctx.Err(); err != nil {
+		return Media{}, err
+	}
+	if d.AuthorizationVersion(accountID) != authVersion {
+		return Media{}, ErrSourceChanged
+	}
+	if media, ok := d.media.cached(key, time.Now()); ok {
+		return media, nil
+	}
 	result := d.media.group.DoChan(key, func() (any, error) {
 		done, ok := d.StartWork()
 		if !ok {
@@ -84,12 +99,11 @@ func (d *Drive) ResolveMedia(ctx context.Context, sess MediaSession, accountID, 
 		if media, ok := d.media.cached(key, time.Now()); ok {
 			return media, nil
 		}
-		samePlayback := d.media.countActiveFile(sess.AuthorizationVersion(), accountID, fileID, ua, time.Now()) > 0
-		media, err := d.resolveMediaWithPlayback(resolveCtx, sess, fileID, pickCode, ua, samePlayback)
+		media, err := resolveMedia(resolveCtx, sess, fileID, pickCode, ua)
 		if err != nil {
 			return Media{}, err
 		}
-		d.media.remember(key, sess.AuthorizationVersion(), accountID, fileID, ua, media, time.Now())
+		d.media.remember(key, media, time.Now())
 		return media, nil
 	})
 	select {
@@ -99,86 +113,22 @@ func (d *Drive) ResolveMedia(ctx context.Context, sess MediaSession, accountID, 
 		if completed.Err != nil {
 			return Media{}, completed.Err
 		}
-		media := completed.Val.(Media)
-		// Re-check after a cache hit or a lookup that outlived a mount change.
-		if err := sess.WithSource(ctx, func() error { return nil }); err != nil {
+		if err := ctx.Err(); err != nil {
 			return Media{}, err
 		}
+		if d.AuthorizationVersion(accountID) != authVersion {
+			return Media{}, ErrSourceChanged
+		}
+		media := completed.Val.(Media)
 		return media, nil
 	}
-}
-
-// EvictMedia drops cached direct URLs for the specified file and user agent,
-// used when a CDN probe or redirect reveals an early 403/404/410 invalidation.
-func (d *Drive) EvictMedia(accountID, fileID, userAgent string) {
-	d.media.evict(accountID, fileID, strings.TrimSpace(userAgent))
-}
-
-func (d *Drive) resolveMediaWithPlayback(ctx context.Context, sess MediaSession, fileID, pickCode, userAgent string, samePlayback bool) (Media, error) {
-	if samePlayback {
-		if copier, ok := sess.(samePlaybackSession); ok {
-			copyID, copyPick, tempDirID, err := copier.CopyPlaybackFile(ctx, fileID)
-			if err != nil {
-				slog.WarnContext(ctx, "copy file for concurrent playback failed, falling back to original pickcode", "file_id", fileID, "error", err)
-			} else {
-				defer d.schedulePlaybackCopyDelete(copier, tempDirID, copyID)
-				address, err := downloadURLWithCopyRetry(ctx, sess, copyPick, userAgent)
-				if err == nil {
-					return Media{DownloadURL: address}, nil
-				}
-				if ctx.Err() != nil || errors.Is(err, pan.ErrUnauthorized) || errors.Is(err, ErrSourceChanged) {
-					return Media{}, fmt.Errorf("get 115 download URL: %w", err)
-				}
-				slog.WarnContext(ctx, "download URL for playback copy failed, falling back to original pickcode", "file_id", fileID, "error", err)
-			}
-		}
-	}
-	return resolveMedia(ctx, sess, fileID, pickCode, userAgent)
-}
-
-func downloadURLWithCopyRetry(ctx context.Context, sess MediaSession, copyPickCode, userAgent string) (string, error) {
-	for i := 0; ; i++ {
-		address, err := sess.DownloadURL(ctx, copyPickCode, userAgent)
-		if err == nil || !errors.Is(err, pan.ErrIncompleteUpload) || i >= len(samePlaybackRetryDelays) {
-			return address, err
-		}
-		timer := time.NewTimer(samePlaybackRetryDelays[i])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func (d *Drive) schedulePlaybackCopyDelete(copier samePlaybackSession, tempDirID, copyFileID string) {
-	done, ok := d.StartWork()
-	if !ok {
-		return
-	}
-	go func() {
-		defer done()
-		timer := time.NewTimer(samePlaybackDeleteDelay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-d.closedCh():
-			// Still attempt quick cleanup before shutdown finishes.
-		}
-		delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := copier.DeletePlaybackCopy(delCtx, tempDirID, copyFileID); err != nil {
-			slog.Warn("delete temporary playback copy failed", "file_id", copyFileID, "error", err)
-		}
-	}()
 }
 
 func resolveMedia(ctx context.Context, sess MediaSession, fileID, pickCode, userAgent string) (Media, error) {
 	if pickCode == "" {
 		info, err := sess.Info(ctx, fileID)
 		if err != nil {
-			return Media{}, fmt.Errorf("read 115 video info: %w", err)
+			return Media{}, fmt.Errorf("read video info: %w", err)
 		}
 		if info.PickCode == "" {
 			return Media{}, domain.E(domain.KindNotFound, "未能获取到视频的播放句柄", nil)
@@ -191,14 +141,14 @@ func resolveMedia(ctx context.Context, sess MediaSession, fileID, pickCode, user
 		return Media{DownloadURL: address}, nil
 	}
 	if !errors.Is(err, pan.ErrDownloadUnavailable) {
-		return Media{}, fmt.Errorf("get 115 download URL: %w", err)
+		return Media{}, fmt.Errorf("get download URL: %w", err)
 	}
 	streams, err := sess.PlayURL(ctx, pickCode, userAgent)
 	if err != nil {
 		if errors.Is(err, pan.ErrTranscodeUnavailable) {
 			return Media{}, ErrTranscodeUnavailable
 		}
-		return Media{}, fmt.Errorf("get 115 playback URL: %w", err)
+		return Media{}, fmt.Errorf("get playback URL: %w", err)
 	}
 	return Media{Streams: streams}, nil
 }
@@ -215,33 +165,7 @@ func (resolver *mediaResolver) cached(key string, now time.Time) (Media, bool) {
 	return entry.media, ok
 }
 
-func (resolver *mediaResolver) countActiveFile(authVersion uint64, accountID, fileID, excludeUA string, now time.Time) int {
-	resolver.mu.Lock()
-	defer resolver.mu.Unlock()
-	count := 0
-	for key, entry := range resolver.urls {
-		if !now.Before(entry.expires) {
-			delete(resolver.urls, key)
-			continue
-		}
-		if entry.authVersion == authVersion && entry.accountID == accountID && entry.fileID == fileID && entry.userAgent != excludeUA {
-			count++
-		}
-	}
-	return count
-}
-
-func (resolver *mediaResolver) evict(accountID, fileID, userAgent string) {
-	resolver.mu.Lock()
-	defer resolver.mu.Unlock()
-	for key, entry := range resolver.urls {
-		if entry.accountID == accountID && entry.fileID == fileID && entry.userAgent == userAgent {
-			delete(resolver.urls, key)
-		}
-	}
-}
-
-func (resolver *mediaResolver) remember(key string, authVersion uint64, accountID, fileID, userAgent string, media Media, now time.Time) {
+func (resolver *mediaResolver) remember(key string, media Media, now time.Time) {
 	expires := mediaExpiry(media, now)
 	if !now.Before(expires) {
 		return
@@ -266,25 +190,26 @@ func (resolver *mediaResolver) remember(key string, authVersion uint64, accountI
 		}
 		delete(resolver.urls, oldest)
 	}
-	resolver.urls[key] = mediaCacheEntry{
-		authVersion: authVersion,
-		accountID:   accountID,
-		fileID:      fileID,
-		userAgent:   userAgent,
-		media:       media,
-		expires:     expires,
-	}
+	resolver.urls[key] = mediaCacheEntry{media: media, expires: expires}
 }
 
-// mediaExpiry returns the earliest signature deadline. Any stream with an
-// unknown expiry makes the whole result unsafe to cache.
+// mediaExpiry returns the earliest signature deadline. A direct URL without a
+// recognized expiry parameter gets a short conservative cache; streams with an
+// unknown expiry are not cached because every segment URL must stay valid.
 func mediaExpiry(media Media, now time.Time) time.Time {
 	if media.DownloadURL != "" {
-		return mediaCacheExpiry(media.DownloadURL, now)
+		deadline, hasExpiry := mediaCacheDeadline(media.DownloadURL, now)
+		if !deadline.IsZero() {
+			return deadline
+		}
+		if !hasExpiry && !hasSignatureLikeQuery(media.DownloadURL) {
+			return now.Add(mediaFallbackCacheTTL)
+		}
+		return time.Time{}
 	}
 	var expires time.Time
 	for _, stream := range media.Streams {
-		deadline := mediaCacheExpiry(stream.URL, now)
+		deadline, _ := mediaCacheDeadline(stream.URL, now)
 		if deadline.IsZero() {
 			return time.Time{}
 		}
@@ -295,25 +220,31 @@ func mediaExpiry(media Media, now time.Time) time.Time {
 	return expires
 }
 
-// 115 download links carry a Unix expiry in t; explicit expires timestamps are
-// also accepted. Unknown or malformed expiry formats are never persisted in the
-// cache. Keep the original URL intact and stop reusing it before its signature ends.
-func mediaCacheExpiry(address string, now time.Time) time.Time {
+// Signed download links carry a Unix expiry in t; explicit expires timestamps
+// and the common expire/expiry variants are also accepted. Malformed expiry
+// values are never persisted in the cache. Keep the original URL intact and
+// stop reusing it before its signature ends.
+func mediaCacheDeadline(address string, now time.Time) (time.Time, bool) {
 	parsed, err := url.Parse(address)
 	if err != nil {
-		return time.Time{}
+		return time.Time{}, true
 	}
 	query, err := url.ParseQuery(parsed.RawQuery)
 	if err != nil {
-		return time.Time{}
+		return time.Time{}, true
 	}
 	expires := now.Add(mediaCacheTTL)
 	known := false
-	for _, name := range []string{"t", "expires"} {
-		for _, value := range query[name] {
+	for name, values := range query {
+		switch strings.ToLower(name) {
+		case "t", "expires", "expire", "expiry", "x-oss-expires":
+		default:
+			continue
+		}
+		for _, value := range values {
 			seconds, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || seconds <= 0 {
-				return time.Time{}
+				return time.Time{}, true
 			}
 			deadline := time.Unix(seconds, 0).Add(-mediaExpiryMargin)
 			if deadline.Before(expires) {
@@ -323,7 +254,28 @@ func mediaCacheExpiry(address string, now time.Time) time.Time {
 		}
 	}
 	if !known {
-		return time.Time{}
+		return time.Time{}, false
 	}
-	return expires
+	return expires, true
+}
+
+// hasSignatureLikeQuery reports whether a URL carries a signing parameter whose
+// expiry cannot be derived safely. Such URLs must not use the fallback cache.
+func hasSignatureLikeQuery(address string) bool {
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return true
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return true
+	}
+	for name := range query {
+		switch strings.ToLower(name) {
+		case "sign", "signature", "sig", "auth_key", "token", "access_token",
+			"x-amz-signature", "x-amz-credential", "x-oss-credential":
+			return true
+		}
+	}
+	return false
 }

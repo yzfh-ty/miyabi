@@ -19,11 +19,15 @@ func (c *Client) Browse(ctx context.Context, options domain.BrowseOptions) ([]do
 	}
 
 	var data wireMoviesData
-	fetch := c.getJSON
-	if options.Zone != "" {
-		fetch = c.categoryJSON
+	if options.UseAccount && options.EntityType == "" && options.EntityID == "" {
+		err = c.getJSONWithAuth(ctx, "/api/v1/movies/tags", params, &data)
+	} else {
+		// Latest/upcoming and actor/series/maker/director listings keep the
+		// original anonymous request behavior even if a caller sets UseAccount
+		// together with an entity filter.
+		err = c.getJSON(ctx, "/api/v1/movies/tags", params, &data)
 	}
-	if err := fetch(ctx, "/api/v1/movies/tags", params, &data); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return moviesFromWire(ctx, data.Movies)

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-
 	"slices"
 	"strings"
 	"time"
@@ -32,10 +31,14 @@ func ReconcileScan(ctx context.Context, db *ent.Client, taskID int, payload *dom
 	return run.reconcile(ctx)
 }
 
-func (r *scanRun) staleFiles() predicate.File {
-	if r.payload.CleanupDeferred {
-		return file.IDLT(0)
+func filesUnderDirectory(directory string) predicate.File {
+	prefix := strings.TrimSuffix(directory, "/") + "/"
+	return func(s *sql.Selector) {
+		s.Where(sql.ExprP("substr("+s.C(file.FieldPath)+", 1, length(?)) = ?", prefix, prefix))
 	}
+}
+
+func (r *scanRun) staleFiles() predicate.File {
 	return file.And(r.scanScope(), file.ScanIDNEQ(r.payload.ScanID))
 }
 
@@ -45,10 +48,7 @@ func (r *scanRun) scanScope() predicate.File {
 		if r.payload.TargetFile {
 			stale = file.And(stale, file.FileIDEQ(r.payload.TargetID))
 		} else {
-			prefix := strings.TrimSuffix(r.payload.TargetPath, "/") + "/"
-			stale = file.And(stale, func(s *sql.Selector) {
-				s.Where(sql.ExprP("substr("+s.C(file.FieldPath)+", 1, length(?)) = ?", prefix, prefix))
-			})
+			stale = file.And(stale, filesUnderDirectory(r.payload.TargetPath))
 		}
 	}
 	return stale
@@ -93,7 +93,7 @@ func (r *scanRun) cleanupReassignedExports(ctx context.Context, cfg export.Confi
 			continue
 		}
 		dir := export.EmbyMovieDir(cfg.EmbyDir, code)
-		if _, err := export.RecycleMovieExport(cfg.EmbyDir, code); err != nil {
+		if _, err := export.RemoveMovieExport(cfg.EmbyDir, code, r.payload.ObsoleteSubtitles[code]...); err != nil {
 			return fmt.Errorf("remove reassigned movie export %s: %w", code, err)
 		}
 		if r.scanner.notifier != nil {
@@ -103,6 +103,7 @@ func (r *scanRun) cleanupReassignedExports(ctx context.Context, cfg export.Confi
 		}
 	}
 	r.payload.ObsoleteCodes = nil
+	r.payload.ObsoleteSubtitles = nil
 	return nil
 }
 
@@ -198,12 +199,13 @@ func (r *scanRun) reconcileCleanupTx(ctx context.Context, tx *ent.Tx) error {
 	}
 	// Keep removals counted by an earlier attempt whose transaction committed.
 	r.payload.Scan.RemovedFiles += removedFiles
-	removed, err := removeUnreferencedMovies(ctx, tx, movies)
+	removed, removedSubtitles, err := removeUnreferencedMovies(ctx, tx, movies)
 	if err != nil {
 		return err
 	}
 	r.payload.Scan.RemovedMovies += len(removed)
 	r.payload.RemovedCodes = append(r.payload.RemovedCodes, removed...)
+	r.payload.RemovedSubtitles = mergeRemovedSubtitles(r.payload.RemovedSubtitles, removedSubtitles)
 	if r.payload.OfflineTaskID != 0 {
 		indexed := file.And(database.LibraryFiles(r.payload.Source), file.ScanIDEQ(r.payload.ScanID))
 		files, err := tx.File.Query().Where(indexed).Select(file.FieldFileID).All(ctx)
@@ -250,7 +252,8 @@ func (r *scanRun) reconcileEnqueueTx(ctx context.Context, tx *ent.Tx, reusable m
 	for _, record := range records {
 		job := ScrapeJob{
 			Rebuild: r.payload.Rebuild, Source: r.payload.Source, ScanTaskID: r.taskID,
-			MovieID: record.ID, Code: record.Code, ManualCode: record.ManualCode,
+			OfflineTaskID: r.payload.OfflineTaskID,
+			MovieID:       record.ID, Code: record.Code, ManualCode: record.ManualCode,
 		}
 		jobs = append(jobs, job)
 		byID[record.ID] = job
@@ -324,7 +327,7 @@ func (r *scanRun) cleanupRemovedExports(ctx context.Context, cfg export.Config, 
 			continue
 		}
 		movieDir := export.EmbyMovieDir(cfg.EmbyDir, code)
-		if _, err := export.RecycleMovieExport(cfg.EmbyDir, code); err != nil {
+		if _, err := export.RemoveMovieExport(cfg.EmbyDir, code, r.payload.RemovedSubtitles[code]...); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("remove exported movie %s after commit: %w", code, err))
 			continue
 		}
@@ -348,6 +351,7 @@ func (r *scanRun) cleanupPendingExports(ctx context.Context, cfg export.Config) 
 		return &domain.RetryError{Cause: err}
 	}
 	r.payload.RemovedCodes = nil
+	r.payload.RemovedSubtitles = nil
 	return SaveScanProgress(ctx, r.scanner.db.Task, r.taskID, *r.payload)
 }
 

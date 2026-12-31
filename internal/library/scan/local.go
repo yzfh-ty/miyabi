@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"entgo.io/ent/dialect/sql"
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
@@ -20,6 +19,22 @@ import (
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/nfo"
 )
+
+// LocalScanProgress is a snapshot delivered to a LocalScanObserver while a
+// local scan runs.
+type LocalScanProgress struct {
+	CurrentPath  string
+	FilesScanned int
+	MediaFiles   int
+	MoviesAdded  int
+	NFORead      int
+}
+
+// LocalScanObserver is called at directory and ingest batch boundaries.
+// Returning an error stops the scan and propagates that error to the caller.
+type LocalScanObserver func(context.Context, LocalScanProgress) error
+
+const localCheckpointFiles = 250
 
 // LocalScanResult summarizes the outcome of a local directory scan.
 type LocalScanResult struct {
@@ -71,6 +86,12 @@ type dirGroup struct {
 // SQLite database. Indexed files that no longer exist under rootDir are
 // removed once the walk completes, so files deleted from disk leave the library.
 func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResult, error) {
+	return s.ScanWithObserver(ctx, rootDir, nil)
+}
+
+// ScanWithObserver is Scan with an optional progress/pause observer invoked at
+// directory and ingest batch boundaries.
+func (s *LocalScanner) ScanWithObserver(ctx context.Context, rootDir string, observe LocalScanObserver) (*LocalScanResult, error) {
 	rootDir, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve local directory: %w", err)
@@ -85,7 +106,7 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 
 	result := &LocalScanResult{}
 	dirs := make(map[string]*dirGroup)
-	mediaSeen := 0
+	mediaSeen := make(map[string]bool)
 
 	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -94,11 +115,11 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if d.IsDir() && d.Name() == ".miyabi-trash" {
-			return filepath.SkipDir
-		}
-		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
+		}
+		if d.IsDir() {
+			return s.notifyProgress(ctx, observe, result, path)
 		}
 		result.FilesScanned++
 		dir := filepath.Dir(path)
@@ -108,20 +129,32 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 			dirs[dir] = group
 		}
 		name := d.Name()
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return nil
-		}
-
-		if domain.IsMedia(name) {
-			mediaSeen++
+		switch {
+		case domain.IsSTRM(name):
+			info, infoErr := d.Info()
+			if infoErr != nil {
+				return infoErr
+			}
+			mediaSeen[path] = true
 			group.mediaFiles = append(group.mediaFiles, info)
-		} else if strings.EqualFold(filepath.Ext(name), ".nfo") {
+		case domain.IsVideo(name):
+			info, infoErr := d.Info()
+			if infoErr != nil {
+				return infoErr
+			}
+			if info.Size() >= domain.MinVideoSize {
+				mediaSeen[path] = true
+				group.mediaFiles = append(group.mediaFiles, info)
+			}
+		case strings.EqualFold(filepath.Ext(name), ".nfo"):
 			group.nfoFiles = append(group.nfoFiles, path)
-		} else if isImageFile(name) {
+		case isImageFile(name):
 			group.imageFiles = append(group.imageFiles, path)
-		} else if domain.IsSubtitle(name) {
+		case domain.IsSubtitle(name):
 			group.subFiles = append(group.subFiles, path)
+		}
+		if result.FilesScanned%localCheckpointFiles == 0 {
+			return s.notifyProgress(ctx, observe, result, path)
 		}
 		return nil
 	})
@@ -129,10 +162,17 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 		return nil, fmt.Errorf("walk local directory %s: %w", rootDir, err)
 	}
 
+	if err := s.migrateLocalRoot(ctx, rootDir); err != nil {
+		return nil, err
+	}
 	batch := make([]localMedia, 0, localScanBatchSize)
+	batchPath := rootDir
 	for dir, group := range dirs {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if err := s.notifyProgress(ctx, observe, result, dir); err != nil {
+			return nil, err
 		}
 		if len(group.mediaFiles) == 0 {
 			continue
@@ -164,10 +204,11 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 				path: mediaPath, name: media.Name(), size: media.Size(), code: code,
 				nfoPath:    nfoPath,
 				posterPath: posterPath, fanartPath: fanartPath,
-				subPaths: findMatchingSubtitles(stem, group.subFiles),
+				subPaths: findMatchingSubtitles(stem, code, group.subFiles),
 			})
+			batchPath = dir
 			if len(batch) == localScanBatchSize {
-				if err := s.ingestBatch(ctx, rootDir, batch, result); err != nil {
+				if err := s.ingestReportedBatch(ctx, rootDir, batch, result, observe, batchPath); err != nil {
 					return nil, err
 				}
 				batch = batch[:0]
@@ -176,7 +217,7 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 	}
 
 	if len(batch) > 0 {
-		if err := s.ingestBatch(ctx, rootDir, batch, result); err != nil {
+		if err := s.ingestReportedBatch(ctx, rootDir, batch, result, observe, batchPath); err != nil {
 			return nil, err
 		}
 	}
@@ -195,80 +236,122 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 	return result, nil
 }
 
-// removeStaleLocalFiles deletes local file rows under rootDir whose path no
-// longer exists, then removes movies left without any files. Local sources
-// share one root, so the path scopes the delete to the scanned directory.
-func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string, mediaSeen int) (removedFiles, removedMovies int, err error) {
-	prefix := strings.TrimSuffix(rootDir, string(filepath.Separator)) + string(filepath.Separator)
-	indexed := file.And(
-		file.AccountIDEQ(domain.LocalAccountID),
-		file.RootIDEQ(domain.LocalAccountID),
-		func(selector *sql.Selector) {
-			selector.Where(sql.ExprP("substr("+selector.C(file.FieldPath)+", 1, length(?)) = ?", prefix, prefix))
-		},
-	)
-	// Inspect the disk outside the write transaction: SQLite's writer lock is
-	// taken up front, and slow volumes must not hold it while paths are checked.
-	records, err := s.db.File.Query().Where(indexed).Select(file.FieldID, file.FieldPath).All(ctx)
-	if err != nil {
-		return 0, 0, fmt.Errorf("find local files under %s: %w", rootDir, err)
+func (s *LocalScanner) notifyProgress(ctx context.Context, observe LocalScanObserver, result *LocalScanResult, currentPath string) error {
+	if observe == nil {
+		return nil
 	}
+	return observe(ctx, LocalScanProgress{
+		CurrentPath:  currentPath,
+		FilesScanned: result.FilesScanned,
+		MediaFiles:   result.MediaFiles,
+		MoviesAdded:  result.MoviesAdded,
+		NFORead:      result.NFORead,
+	})
+}
+
+func (s *LocalScanner) ingestReportedBatch(ctx context.Context, rootDir string, batch []localMedia, result *LocalScanResult, observe LocalScanObserver, currentPath string) error {
+	if err := s.notifyProgress(ctx, observe, result, currentPath); err != nil {
+		return err
+	}
+	if err := s.ingestBatch(ctx, rootDir, batch, result); err != nil {
+		return err
+	}
+	return s.notifyProgress(ctx, observe, result, currentPath)
+}
+
+func (s *LocalScanner) migrateLocalRoot(ctx context.Context, rootDir string) error {
+	base := strings.TrimSuffix(rootDir, string(filepath.Separator))
+	return s.db.File.Update().Where(
+		file.AccountIDEQ(domain.LocalAccountID), file.RootIDEQ(domain.LocalAccountID),
+		file.PathGTE(base+string(filepath.Separator)), file.PathLT(base+string(filepath.Separator+1)),
+	).SetRootID(rootDir).Exec(ctx)
+}
+
+const staleFileBatchSize = 500
+
+func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string, mediaSeen map[string]bool) (removedFiles, removedMovies int, err error) {
+	indexed := file.And(file.AccountIDEQ(domain.LocalAccountID), file.RootIDEQ(rootDir))
 	var missing []int
-	for _, record := range records {
-		// A file that still exists is kept even when this walk could not
-		// identify it, so a temporary NFO or stat failure cannot drop it.
-		info, statErr := os.Stat(record.Path)
-		if os.IsNotExist(statErr) || statErr == nil && info.IsDir() {
-			missing = append(missing, record.ID)
+	afterID := 0
+	for {
+		records, err := s.db.File.Query().
+			Where(indexed, file.IDGT(afterID)).
+			Order(ent.Asc(file.FieldID)).
+			Limit(staleFileBatchSize).
+			Select(file.FieldID, file.FieldPath).
+			All(ctx)
+		if err != nil {
+			return 0, 0, fmt.Errorf("find local files under %s: %w", rootDir, err)
+		}
+		if len(records) == 0 {
+			break
+		}
+		afterID = records[len(records)-1].ID
+		for _, record := range records {
+			if !mediaSeen[record.Path] {
+				missing = append(missing, record.ID)
+			}
+		}
+		if len(records) < staleFileBatchSize {
+			break
 		}
 	}
 	if len(missing) == 0 {
 		return 0, 0, nil
 	}
-	if mediaSeen == 0 {
+	if len(mediaSeen) == 0 {
 		// No media file anywhere in the walk usually means the volume is not
 		// mounted; deleting every indexed file then would empty the library.
 		return 0, 0, domain.E(domain.KindInvalid, "本地目录为空，已保留现有索引；请确认存储已挂载后重新扫描", nil)
 	}
 	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
-		movieIDs, err := tx.File.Query().Where(file.IDIn(missing...)).QueryMovie().IDs(ctx)
-		if err != nil {
-			return fmt.Errorf("find removed local movie files: %w", err)
+		for batch := range slices.Chunk(missing, staleFileBatchSize) {
+			stale := file.And(indexed, file.IDIn(batch...))
+			movieIDs, err := tx.File.Query().Where(stale).QueryMovie().IDs(ctx)
+			if err != nil {
+				return fmt.Errorf("find removed local movie files: %w", err)
+			}
+			count, err := tx.File.Delete().Where(stale).Exec(ctx)
+			if err != nil {
+				return fmt.Errorf("remove missing local file indexes: %w", err)
+			}
+			codes, _, err := removeUnreferencedMovies(ctx, tx, movieIDs)
+			if err != nil {
+				return err
+			}
+			removedFiles += count
+			removedMovies += len(codes)
 		}
-		removedFiles, err = tx.File.Delete().Where(file.IDIn(missing...)).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("remove missing local file indexes: %w", err)
-		}
-		codes, err := removeUnreferencedMovies(ctx, tx, movieIDs)
-		if err != nil {
-			return err
-		}
-		removedMovies = len(codes)
 		return nil
 	})
 	return removedFiles, removedMovies, err
 }
 
-func isImageFile(name string) bool {
-	ext := strings.ToLower(filepath.Ext(name))
-	return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp"
+var imageExtensions = map[string]bool{
+	".jpg":  true,
+	".jpeg": true,
+	".png":  true,
+	".webp": true,
 }
 
+func isImageFile(name string) bool {
+	return imageExtensions[strings.ToLower(filepath.Ext(name))]
+}
+
+// findMatchingNFO returns the NFO named after the media file stem or its
+// catalogue number. Without an exact match the media is treated as having no
+// NFO and is scraped normally instead of guessing ownership.
 func findMatchingNFO(dir, stem, code string, nfoFiles []string) string {
 	candidates := []string{filepath.Join(dir, stem+".nfo")}
 	if code != "" {
 		candidates = append(candidates, filepath.Join(dir, code+".nfo"))
 	}
-	candidates = append(candidates, filepath.Join(dir, "movie.nfo"))
 	for _, cand := range candidates {
 		for _, f := range nfoFiles {
 			if strings.EqualFold(f, cand) {
 				return f
 			}
 		}
-	}
-	if len(nfoFiles) == 1 {
-		return nfoFiles[0]
 	}
 	return ""
 }
@@ -286,58 +369,52 @@ func readNFOCode(path string) (string, error) {
 	return codeid.Normalize(doc.Code), nil
 }
 
-func findMatchingArtwork(dir, stem string, imageFiles []string) (posterPath, fanartPath string) {
-	posterNames := []string{
-		"poster.jpg", "cover.jpg",
-		stem + "-poster.jpg", stem + "-cover.jpg", stem + ".jpg",
-		"poster.png", "cover.png",
-		stem + "-poster.png", stem + "-cover.png", stem + ".png",
-	}
-	fanartNames := []string{
-		"fanart.jpg", stem + "-fanart.jpg",
-		"fanart.png", stem + "-fanart.png",
-	}
-
-	for _, name := range posterNames {
-		target := filepath.Join(dir, name)
-		for _, f := range imageFiles {
-			if strings.EqualFold(f, target) {
-				posterPath = f
-				break
+func artworkCandidateNames(bases []string) []string {
+	names := make([]string, 0, len(bases)*4)
+	for _, extensions := range [][]string{{".jpg", ".jpeg"}, {".png", ".webp"}} {
+		for _, base := range bases {
+			for _, extension := range extensions {
+				names = append(names, base+extension)
 			}
 		}
-		if posterPath != "" {
-			break
-		}
 	}
-
-	for _, name := range fanartNames {
-		target := filepath.Join(dir, name)
-		for _, f := range imageFiles {
-			if strings.EqualFold(f, target) {
-				fanartPath = f
-				break
-			}
-		}
-		if fanartPath != "" {
-			break
-		}
-	}
-	return posterPath, fanartPath
+	return names
 }
 
-// findMatchingSubtitles returns the subtitles named after a media file, such
-// as IPX-123.zh-CN.srt for IPX-123.strm. A lone subtitle belongs to the lone
-// media file in its directory.
-func findMatchingSubtitles(stem string, subFiles []string) []string {
+func findMatchingArtwork(dir, stem string, imageFiles []string) (posterPath, fanartPath string) {
+	posterNames := artworkCandidateNames([]string{
+		"poster", "cover", stem + "-poster", stem + "-cover", stem,
+	})
+	fanartNames := artworkCandidateNames([]string{
+		"fanart", stem + "-fanart",
+	})
+	present := make(map[string]string, len(imageFiles))
+	for _, path := range imageFiles {
+		present[strings.ToLower(path)] = path
+	}
+	find := func(names []string) string {
+		for _, name := range names {
+			if path, ok := present[strings.ToLower(filepath.Join(dir, name))]; ok {
+				return path
+			}
+		}
+		return ""
+	}
+	return find(posterNames), find(fanartNames)
+}
+
+// findMatchingSubtitles returns the subtitles named after a media file stem
+// or catalogue number, such as IPX-123.zh-CN.srt for IPX-123.strm or
+// ABP-001.srt for ABP-001-title.mp4. Without an exact prefix match nothing is
+// attached, so a shared directory never hands one movie another movie's file.
+func findMatchingSubtitles(stem, code string, subFiles []string) []string {
 	var matches []string
 	for _, f := range subFiles {
-		if strings.HasPrefix(strings.ToLower(filepath.Base(f)), strings.ToLower(stem)+".") {
+		base := strings.ToLower(filepath.Base(f))
+		if strings.HasPrefix(base, strings.ToLower(stem)+".") ||
+			code != "" && strings.HasPrefix(base, strings.ToLower(code)+".") {
 			matches = append(matches, f)
 		}
-	}
-	if len(matches) == 0 && len(subFiles) == 1 {
-		return subFiles
 	}
 	return matches
 }

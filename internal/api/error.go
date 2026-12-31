@@ -2,16 +2,21 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/javdb"
 	"github.com/ppxb/miyabi/internal/pan"
 	sloggin "github.com/samber/slog-gin"
 )
@@ -58,6 +63,27 @@ func badRequest(err error) error {
 	return &requestError{err: err}
 }
 
+func bindingError(err error) error {
+	message := "请求参数无效"
+	if failures, ok := errors.AsType[validator.ValidationErrors](err); ok && len(failures) > 0 {
+		switch failures[0].Tag() {
+		case "required":
+			message = "缺少必填参数"
+		case "min", "max", "gte", "lte", "gt", "lt", "len":
+			message = "请求参数超出允许范围"
+		case "oneof":
+			message = "请求参数值不合法"
+		}
+	} else if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		message = "请求参数类型不正确"
+	} else if _, ok := errors.AsType[*strconv.NumError](err); ok {
+		message = "请求参数类型不正确"
+	} else if _, ok := errors.AsType[*json.SyntaxError](err); ok || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		message = "请求数据格式不正确"
+	}
+	return domain.E(domain.KindInvalid, message, err)
+}
+
 func httpStatusForKind(kind domain.Kind) int {
 	switch kind {
 	case domain.KindInvalid:
@@ -84,6 +110,9 @@ func httpStatusForKind(kind domain.Kind) int {
 // expose the generic internal text; it uses the canonical NotFound message
 // instead. Domain-classified NotFound errors keep their own custom message.
 func mapErrorStatus(err error) (int, domain.Kind, string) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return http.StatusRequestEntityTooLarge, domain.KindInvalid, "请求数据过大"
+	}
 	kind := domain.KindOf(err)
 	if kind != domain.KindUnexpected {
 		return httpStatusForKind(kind), kind, domain.PublicMessage(err)
@@ -92,6 +121,25 @@ func mapErrorStatus(err error) (int, domain.Kind, string) {
 		return http.StatusNotFound, domain.KindNotFound, "资源不存在"
 	}
 	return http.StatusInternalServerError, domain.KindUnexpected, domain.PublicMessage(err)
+}
+
+func errorCode(err error) string {
+	switch {
+	case errors.Is(err, pan.ErrUnauthorized):
+		return "PAN_UNAUTHORIZED"
+	case errors.Is(err, drive.ErrMediaDirectoryRequired):
+		return "PAN_DIRECTORY_REQUIRED"
+	case errors.Is(err, drive.ErrSourceChanged):
+		return "PAN_SOURCE_CHANGED"
+	case errors.Is(err, javdb.ErrLoginRequired):
+		return "JAVDB_LOGIN_REQUIRED"
+	case errors.Is(err, javdb.ErrCaptchaRequired):
+		return "JAVDB_CAPTCHA_REQUIRED"
+	}
+	if coded, ok := errors.AsType[codedError](err); ok {
+		return coded.Code()
+	}
+	return ""
 }
 
 func errorMiddleware(logger *slog.Logger) gin.HandlerFunc {
@@ -117,16 +165,8 @@ func errorMiddleware(logger *slog.Logger) gin.HandlerFunc {
 		status, _, message := mapErrorStatus(err)
 
 		body := gin.H{"error": message}
-		var coded codedError
-		switch {
-		case errors.Is(err, pan.ErrUnauthorized):
-			body["code"] = "PAN_UNAUTHORIZED"
-		case errors.Is(err, drive.ErrMediaDirectoryRequired):
-			body["code"] = "PAN_DIRECTORY_REQUIRED"
-		case errors.Is(err, drive.ErrSourceChanged):
-			body["code"] = "PAN_SOURCE_CHANGED"
-		case errors.As(err, &coded):
-			body["code"] = coded.Code()
+		if code := errorCode(err); code != "" {
+			body["code"] = code
 		}
 		c.AbortWithStatusJSON(status, body)
 	}

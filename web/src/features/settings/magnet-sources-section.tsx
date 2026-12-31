@@ -1,6 +1,7 @@
 import { MagnetIcon } from 'lucide-react'
 
-import { magnetSourceNames, useMagnetSources, useUpdateMagnetSources } from '@/api/magnet-sources'
+import { useMagnetSources, useUpdateMagnetSources } from '@/api/magnet-sources'
+import { sourceNames } from '@/api/source-names'
 import { SettingsSection } from './shared'
 import { SourceToggleList } from './source-toggle-list'
 
@@ -17,12 +18,12 @@ export function MagnetSourcesSection() {
     <SettingsSection
       icon={<MagnetIcon />}
       title="磁力链来源"
-      description="以下来源补充影片磁力链接（需要代理）。"
+      description="以下来源补充影片磁力链接（需要代理）"
     >
       <SourceToggleList
         query={query}
         update={update}
-        names={magnetSourceNames}
+        names={sourceNames}
         descriptions={descriptions}
         errorText="磁力来源设置读取或保存失败，请重试。"
       />

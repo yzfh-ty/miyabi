@@ -15,7 +15,10 @@ import (
 func requestLoggingMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	filtered := slog.New(&requestLogHandler{Handler: logger.Handler()})
 	config := sloggin.DefaultConfig()
-	config.Filters = []sloggin.Filter{sloggin.IgnoreStatus(statusClientClosedRequest)}
+	config.Filters = []sloggin.Filter{
+		sloggin.IgnoreStatus(statusClientClosedRequest),
+		skipSuccessfulHighFrequencyRequests,
+	}
 	config.WithCustomMessage = func(c *gin.Context) string {
 		if len(c.Errors) > 0 || c.Writer.Status() >= http.StatusBadRequest {
 			return "request failed"
@@ -23,6 +26,22 @@ func requestLoggingMiddleware(logger *slog.Logger) gin.HandlerFunc {
 		return "Incoming request"
 	}
 	return sloggin.NewWithConfig(filtered, config)
+}
+
+// Image-heavy endpoints and the log viewer poll are requested repeatedly;
+// successful responses are skipped so they do not each trigger a log file
+// write (which would also invalidate the log tail's ETag). Failures still log.
+func skipSuccessfulHighFrequencyRequests(c *gin.Context) bool {
+	if len(c.Errors) > 0 || c.Writer.Status() >= http.StatusBadRequest {
+		return true
+	}
+	switch c.FullPath() {
+	case "/api/image", "/api/library/artwork/:key", "/api/library/movies/:id/previews/:index",
+		"/api/actors/:key/avatar", "/api/actors/:key/image/:index", "/api/settings/logs":
+		return false
+	default:
+		return true
+	}
 }
 
 // Run inside the access logger and outside recovery so even errors on written

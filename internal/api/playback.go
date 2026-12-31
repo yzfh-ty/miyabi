@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -19,15 +21,16 @@ type PlayManager interface {
 	Release(string)
 	LocalStream(context.Context, string) (path, target string, err error)
 	PrimaryFile(context.Context, int) (playback.PrimaryFile, error)
-	SaveProgress(context.Context, int, string, float64, float64, *domain.PlaybackSettings) error
+	SaveProgress(context.Context, int, string, float64, float64, *domain.PlaybackSettings, ...domain.PlaybackProgressVersion) error
 	History(context.Context, int) (domain.WatchHistoryPage, error)
+	DeleteHistory(context.Context, int) (int, error)
 	ClearHistory(context.Context) (int, error)
 }
 
 func playQualitiesHandler(play PlayManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, ok := bindQuery[struct {
-			FileID string `form:"file_id" binding:"required,max=128"`
+			FileID string `form:"file_id" binding:"required,max=512"`
 		}](c)
 		if !ok {
 			return
@@ -40,16 +43,21 @@ func playQualitiesHandler(play PlayManager) gin.HandlerFunc {
 func playProgressHandler(play PlayManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		request, ok := bindJSON[struct {
-			MovieID  int                      `json:"movie_id" binding:"min=1"`
-			FileID   string                   `json:"file_id" binding:"required,max=128"`
-			Position float64                  `json:"position" binding:"gte=0"`
-			Duration float64                  `json:"duration" binding:"gt=0"`
-			Settings *domain.PlaybackSettings `json:"settings"`
+			MovieID  int                             `json:"movie_id" binding:"min=1"`
+			FileID   string                          `json:"file_id" binding:"required,max=512"`
+			Position float64                         `json:"position" binding:"gte=0"`
+			Duration float64                         `json:"duration" binding:"gt=0"`
+			Settings *domain.PlaybackSettings        `json:"settings"`
+			Version  *domain.PlaybackProgressVersion `json:"version"`
 		}](c)
 		if !ok {
 			return
 		}
-		respond(c, nil, play.SaveProgress(c.Request.Context(), request.MovieID, request.FileID, request.Position, request.Duration, request.Settings))
+		var versions []domain.PlaybackProgressVersion
+		if request.Version != nil {
+			versions = append(versions, *request.Version)
+		}
+		respond(c, nil, play.SaveProgress(c.Request.Context(), request.MovieID, request.FileID, request.Position, request.Duration, request.Settings, versions...))
 	}
 }
 
@@ -63,6 +71,19 @@ func historyHandler(play PlayManager) gin.HandlerFunc {
 		}
 		page, err := play.History(c.Request.Context(), query.Page)
 		respond(c, page, err)
+	}
+}
+
+func historyDeleteHandler(play PlayManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		uri, ok := bindURI[struct {
+			MovieID int `uri:"movieID" binding:"required,min=1"`
+		}](c)
+		if !ok {
+			return
+		}
+		count, err := play.DeleteHistory(c.Request.Context(), uri.MovieID)
+		respond(c, gin.H{"removed": count}, err)
 	}
 }
 
@@ -86,6 +107,17 @@ func playStartMovieHandler(play PlayManager) gin.HandlerFunc {
 	}
 }
 
+// streamCacheControl keeps rewritten playlists and non-media responses
+// uncacheable while allowing repeat HLS segment requests to use the browser cache.
+func streamCacheControl(response *http.Response) string {
+	if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent {
+		if !strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "mpegurl") {
+			return "private, max-age=60"
+		}
+	}
+	return "no-store"
+}
+
 func playStreamHandler(play PlayManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[struct {
@@ -106,6 +138,7 @@ func playStreamHandler(play PlayManager) gin.HandlerFunc {
 				c.Header(name, value)
 			}
 		}
+		c.Header("Cache-Control", streamCacheControl(response))
 		c.Status(response.StatusCode)
 		if c.Request.Method != http.MethodHead {
 			if _, err := io.Copy(c.Writer, response.Body); err != nil {
@@ -133,12 +166,8 @@ func playReleaseHandler(play PlayManager) gin.HandlerFunc {
 // external player (MPV) without a session cookie can use it, and a signed-in
 // cookie for the built-in player. Only paths inside a configured local source
 // directory (validated by LocateLocalFile) are served.
-func localStreamHandler(play PlayManager, token string, gate AccessGate) gin.HandlerFunc {
+func localStreamHandler(play PlayManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !strmAuthorized(c, token, gate) {
-			c.Error(domain.E(domain.KindUnauthorized, "无效的播放令牌", nil))
-			return
-		}
 		uri, ok := bindURI[struct {
 			FileID string `uri:"fileID" binding:"required,max=128"`
 		}](c)
@@ -156,6 +185,9 @@ func localStreamHandler(play PlayManager, token string, gate AccessGate) gin.Han
 		}
 		file, err := os.Open(path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				err = domain.E(domain.KindNotFound, "本地视频文件不存在，请重新扫描", err)
+			}
 			c.Error(err)
 			return
 		}

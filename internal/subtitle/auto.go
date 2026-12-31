@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/ent"
-	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/ent/subtitle"
@@ -164,6 +162,9 @@ func (s *Service) EnsureChinese(ctx context.Context, id int) (result AutoResult,
 		return result, err
 	}
 	for _, track := range tracks {
+		if subtitlePartNumber(track.Name, record.Code) != 0 {
+			continue
+		}
 		isChinese := chinese(subtitlemeta.Language(track.Language))
 		if track.SourceURL == "" {
 			isChinese = localChineseSubtitle(track.StoragePath, track.Format)
@@ -217,18 +218,14 @@ func (s *Service) EnsureChinese(ctx context.Context, id int) (result AutoResult,
 		result.Message = "影片文件名标记已有内嵌中文字幕"
 		return result, nil
 	}
-	files, err := s.db.File.Query().Where(file.MovieIDEQ(id)).All(ctx)
-	if err != nil {
-		return result, err
-	}
-	for _, record := range files {
+	for _, record := range record.Edges.Files {
 		if subtitlemeta.HasHardSubtitle(record.Name) {
 			result.Status = "existing"
 			result.Message = "影片文件名标记已有内嵌中文字幕"
 			return result, nil
 		}
 	}
-	candidates, err := s.finder.SearchChecked(ctx, record.Code, uncensored)
+	candidates, err := s.finder.Search(ctx, record.Code, uncensored)
 	if err != nil {
 		return result, domain.E(domain.KindUpstream, "字幕搜索网络失败", err)
 	}
@@ -282,7 +279,7 @@ func (s *Service) ensureMultiPartChinese(ctx context.Context, id int, record *en
 		result.Message = "全部分段已有有效中文字幕"
 		return result, nil
 	}
-	candidates, err := s.finder.SearchChecked(ctx, record.Code, uncensored)
+	candidates, err := s.finder.Search(ctx, record.Code, uncensored)
 	if err != nil {
 		return result, domain.E(domain.KindUpstream, "字幕搜索网络失败", err)
 	}
@@ -300,7 +297,7 @@ func (s *Service) ensureMultiPartChinese(ctx context.Context, id int, record *en
 				if candidate.Language != language || subtitlePartNumber(candidate.Name, target.Code) != part {
 					continue
 				}
-				track, saveErr := s.savePartSubtitle(ctx, id, target, Offer{
+				track, saveErr := s.Save(ctx, id, Offer{
 					Provider: candidate.Provider,
 					Name:     candidate.Name,
 					URL:      candidate.URL,
@@ -374,75 +371,6 @@ func dirHasChineseSubtitle(target subtitlemeta.Target) (bool, error) {
 	return false, nil
 }
 
-func (s *Service) savePartSubtitle(ctx context.Context, movieID int, target subtitlemeta.Target, offer Offer) (Track, error) {
-	body, language, err := s.download(ctx, offer)
-	if err != nil {
-		return Track{}, err
-	}
-	kind := subtitlemeta.Kind{Language: language, Version: versionOf(offer.Version), Format: offer.Format}
-	storageTarget := subtitlemeta.Target{Dir: filepath.Join(s.dir, strconv.Itoa(movieID)), Stem: target.Stem}
-	storagePath := storageTarget.Path(kind)
-	exportPath := target.Path(kind)
-	s.files.Lock()
-	defer s.files.Unlock()
-	if _, err := os.Lstat(exportPath); err == nil {
-		if validSubtitle(exportPath, kind.Format) {
-			return Track{}, fmt.Errorf("字幕目标已存在，保留原文件: %s", exportPath)
-		}
-		if err := os.Rename(exportPath, exportPath+".invalid-"+fmt.Sprint(time.Now().UnixNano())); err != nil {
-			return Track{}, err
-		}
-	} else if !os.IsNotExist(err) {
-		return Track{}, err
-	}
-	if err := writeFile(storagePath, body); err != nil {
-		return Track{}, fmt.Errorf("write part subtitle: %w", err)
-	}
-	provider := strings.TrimSpace(offer.Provider)
-	if provider == "" {
-		provider = "online"
-	}
-	existing, err := s.db.Subtitle.Query().
-		Where(subtitle.MovieIDEQ(movieID), subtitle.StoragePathEQ(storagePath)).
-		First(ctx)
-	if err != nil && !ent.IsNotFound(err) {
-		_ = os.Remove(storagePath)
-		return Track{}, fmt.Errorf("check part subtitle: %w", err)
-	}
-	var row *ent.Subtitle
-	if existing != nil {
-		row, err = s.db.Subtitle.UpdateOne(existing).
-			SetName(filepath.Base(storagePath)).
-			SetLanguage(string(kind.Language)).
-			SetFormat(kind.Format).
-			SetVersionTag(string(kind.Version)).
-			SetSource(provider).
-			SetSourceURL(offer.URL).
-			SetStoragePath(storagePath).
-			Save(ctx)
-	} else {
-		row, err = s.db.Subtitle.Create().
-			SetMovieID(movieID).
-			SetName(filepath.Base(storagePath)).
-			SetLanguage(string(kind.Language)).
-			SetFormat(kind.Format).
-			SetVersionTag(string(kind.Version)).
-			SetSource(provider).
-			SetSourceURL(offer.URL).
-			SetStoragePath(storagePath).
-			Save(ctx)
-	}
-	if err != nil {
-		_ = os.Remove(storagePath)
-		return Track{}, err
-	}
-	if copyErr := copySubtitle(storagePath, exportPath); copyErr != nil {
-		slog.WarnContext(ctx, "export part subtitle copy", "movie_id", movieID, "error", copyErr)
-	} else {
-		s.notify(ctx, target.Dir)
-	}
-	return trackOf(row), nil
-}
 func chinese(language subtitlemeta.Language) bool {
 	return language == subtitlemeta.LangSimplifiedChinese || language == subtitlemeta.LangTraditionalChinese
 }

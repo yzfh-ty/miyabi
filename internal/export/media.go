@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/atomicfile"
-	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
 )
@@ -27,168 +26,104 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return false, fmt.Errorf("create emby directory %s: %w", destDir, err)
 	}
-	writer := mediaWriter{dir: destDir}
+	changed := false
+	write := func(name string, body []byte) error {
+		path := filepath.Join(destDir, name)
+		before, err := os.ReadFile(path)
+		if err == nil && bytes.Equal(before, body) {
+			return nil
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := atomicfile.WriteFile(path, body, 0o644); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	}
 
 	// Ensure videos are sorted deterministically
 	sortFiles(videos)
 
 	// 1. Write poster and fanart FIRST
 	posterName, fanartName := "poster.jpg", "fanart.jpg"
-	poster, err := landscapePoster(fanart, poster)
-	if err != nil {
-		return false, fmt.Errorf("prepare Emby primary image: %w", err)
-	}
 	if len(poster) > 0 {
-		if err := writer.write(posterName, poster); err != nil {
-			return writer.changed, fmt.Errorf("write poster: %w", err)
+		if err := write(posterName, poster); err != nil {
+			return changed, fmt.Errorf("write poster: %w", err)
 		}
 	}
 	if len(fanart) > 0 {
-		if err := writer.write(fanartName, fanart); err != nil {
-			return writer.changed, fmt.Errorf("write fanart: %w", err)
+		if err := write(fanartName, fanart); err != nil {
+			return changed, fmt.Errorf("write fanart: %w", err)
 		}
 	}
 
 	// 2. Write NFO file SECOND
-	nfoName := stem + ".nfo"
+	// Emby merges -cdN files into one movie whose main item is -cd1.strm and only
+	// looks for a same-name NFO or movie.nfo, never the bare code NFO. Write both
+	// names so single-file and multi-part exports work in Emby, Jellyfin and Kodi.
 	doc.Thumbs = []nfo.Thumb{{Aspect: "poster", Path: posterName}}
 	doc.Fanart = fanartName
 	nfoBody, err := nfo.Encode(doc)
 	if err != nil {
-		return writer.changed, fmt.Errorf("encode nfo: %w", err)
+		return changed, fmt.Errorf("encode nfo: %w", err)
 	}
-	if err := writer.write(nfoName, nfoBody); err != nil {
-		return writer.changed, fmt.Errorf("write nfo file: %w", err)
-	}
-
-	// Match Emby folder and stacked items, including exports created before a second disc arrives.
-	if nfoName != "movie.nfo" {
-		if err := writer.writeFolderNFO(nfoBody); err != nil {
-			return writer.changed, err
+	for _, nfoName := range []string{stem + ".nfo", "movie.nfo"} {
+		if err := write(nfoName, nfoBody); err != nil {
+			return changed, fmt.Errorf("write nfo file: %w", err)
 		}
 	}
 
-	// Publish links after metadata for the combined export.
-	expectedSTRMs, err := writer.writeSTRM(cfg, stem, videos)
-	if err != nil {
-		return writer.changed, err
+	// 3. Write STRM files LAST so media servers (Emby) watching via inotify detect complete assets
+	expectedSTRMs := make(map[string]bool)
+	if len(videos) == 1 {
+		strmName := stem + ".strm"
+		expectedSTRMs[strings.ToLower(strmName)] = true
+		if err := write(strmName, STRMContent(cfg.PublicURL, videos[0].ID, cfg.STRMToken)); err != nil {
+			return changed, fmt.Errorf("write strm file: %w", err)
+		}
+	} else if len(videos) > 1 {
+		for i, v := range videos {
+			strmName := fmt.Sprintf("%s-cd%d.strm", stem, i+1)
+			expectedSTRMs[strings.ToLower(strmName)] = true
+			if err := write(strmName, STRMContent(cfg.PublicURL, v.ID, cfg.STRMToken)); err != nil {
+				return changed, fmt.Errorf("write strm file: %w", err)
+			}
+		}
 	}
 
 	// Clean up obsolete .strm files belonging to this movie
 	entries, err := os.ReadDir(destDir)
 	if err != nil {
-		return writer.changed, err
+		return changed, err
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasSuffix(name, ".strm") && strings.HasPrefix(name, stem) && !expectedSTRMs[name] {
-			if err := os.Remove(filepath.Join(destDir, name)); err != nil {
-				return writer.changed, err
-			}
-			writer.changed = true
+		if expectedSTRMs[strings.ToLower(name)] {
+			continue
 		}
-	}
-
-	return writer.changed, nil
-}
-
-// WriteSTRM publishes playback links for indexed videos before metadata is available.
-func WriteSTRM(cfg Config, code string, videos []pan.File) (bool, error) {
-	if err := cfg.Validate(); err != nil {
-		return false, err
-	}
-	writer := mediaWriter{dir: EmbyMovieDir(cfg.EmbyDir, code)}
-	if err := os.MkdirAll(writer.dir, 0755); err != nil {
-		return false, err
-	}
-	sortFiles(videos)
-	_, err := writer.writeSTRM(cfg, nfo.FileStem(code), videos)
-	return writer.changed, err
-}
-
-type mediaWriter struct {
-	dir     string
-	changed bool
-}
-
-func (w *mediaWriter) write(name string, body []byte) error {
-	path := filepath.Join(w.dir, name)
-	before, err := os.ReadFile(path)
-	if err == nil && bytes.Equal(before, body) {
-		return nil
-	}
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := atomicfile.WriteFile(path, body, 0o644); err != nil {
-		return err
-	}
-	w.changed = true
-	return nil
-}
-
-const stackNFOMarker = "<!-- Generated by Miyabi for stacked STRM files. -->"
-
-func (w *mediaWriter) writeFolderNFO(body []byte) error {
-	const name = "movie.nfo"
-	filename := filepath.Join(w.dir, name)
-	info, err := os.Lstat(filename)
-	switch {
-	case err == nil:
-		if !info.Mode().IsRegular() {
-			return nil
+		if !strings.EqualFold(filepath.Ext(name), ".strm") || !GeneratedExportName(name, stem) {
+			continue
 		}
-		previous, err := os.ReadFile(filename)
+		path := filepath.Join(destDir, name)
+		marked, err := hasMiyabiMarker(path)
 		if err != nil {
-			return err
+			return changed, err
 		}
-		if !IsGeneratedFolderNFO(previous) {
-			return nil
+		if !marked {
+			continue
 		}
-	case os.IsNotExist(err):
-	default:
-		return err
-	}
-	return w.write(name, append(bytes.Clone(body), []byte("\n"+stackNFOMarker+"\n")...))
-}
-
-func (w *mediaWriter) writeSTRM(cfg Config, stem string, videos []pan.File) (map[string]bool, error) {
-	expectedSTRMs := make(map[string]bool)
-	// Reserve explicit disc numbers first. A legacy unnumbered first video must
-	// not take cd2 when a later scan adds a separately staged second disc.
-	discs := make([]int, len(videos))
-	used := make(map[int]bool)
-	for i, v := range videos {
-		if disc := domain.ExplicitDiscNumber(v.Name, stem); disc != 0 && !used[disc] {
-			discs[i] = disc
-			used[disc] = true
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return changed, err
 		}
-	}
-	next := 1
-	for i, v := range videos {
-		name := stem
-		disc := discs[i]
-		if disc == 0 && len(videos) > 1 {
-			for used[next] {
-				next++
-			}
-			disc = next
-			next++
-		}
-		if disc != 0 {
-			name = fmt.Sprintf("%s-cd%d", stem, disc)
-		}
-		strmName := name + ".strm"
-		expectedSTRMs[strmName] = true
-		if err := w.write(strmName, STRMContent(cfg.PublicURL, v.ID, cfg.STRMToken)); err != nil {
-			return nil, fmt.Errorf("write strm file: %w", err)
-		}
+		changed = true
 	}
 
-	return expectedSTRMs, nil
+	return changed, nil
 }
 
 // naturalCompare compares two strings using natural numeric order (e.g. "cd2" < "cd10").
@@ -235,9 +170,4 @@ func sortFiles(videos []pan.File) {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-}
-
-// IsGeneratedFolderNFO recognizes a folder NFO owned by the Miyabi exporter.
-func IsGeneratedFolderNFO(body []byte) bool {
-	return bytes.HasSuffix(body, []byte(stackNFOMarker+"\n"))
 }

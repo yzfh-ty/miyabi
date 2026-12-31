@@ -5,10 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/ent/panaccount"
 )
 
 func newTestService(t *testing.T, mounts MountProvider) *Service {
@@ -34,25 +36,65 @@ func TestReplaceValidates(t *testing.T) {
 		name   string
 		source Source
 	}{
-		{"empty name", Source{ID: "1", Kind: KindLocal, Name: " ", Config: map[string]string{"path": dir}}},
-		{"unknown kind", Source{ID: "1", Kind: "ftp", Name: "x"}},
-		{"local missing path", Source{ID: "1", Kind: KindLocal, Name: "x"}},
-		{"local not directory", Source{ID: "1", Kind: KindLocal, Name: "x", Config: map[string]string{"path": file}}},
-		{"local missing directory", Source{ID: "1", Kind: KindLocal, Name: "x", Config: map[string]string{"path": filepath.Join(dir, "nope")}}},
+		{"empty name", Source{ID: "1", Kind: KindLocal, Name: " ", Enabled: true, Config: map[string]string{"path": dir}}},
+		{"unknown kind", Source{ID: "1", Kind: "ftp", Name: "x", Enabled: true}},
+		{"local missing path", Source{ID: "1", Kind: KindLocal, Name: "x", Enabled: true}},
+		{"local not directory", Source{ID: "1", Kind: KindLocal, Name: "x", Enabled: true, Config: map[string]string{"path": file}}},
+		{"local missing directory", Source{ID: "1", Kind: KindLocal, Name: "x", Enabled: true, Config: map[string]string{"path": filepath.Join(dir, "nope")}}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			if _, _, err := service.Replace(ctx, []Source{testCase.source}); err == nil {
+			if _, err := service.Replace(ctx, []Source{testCase.source}); err == nil {
 				t.Fatal("expected validation error")
 			}
 		})
 	}
 }
 
+func TestReplaceAllowsDisabledOfflineLocalSourceAndTrims(t *testing.T) {
+	ctx := t.Context()
+	service := newTestService(t, nil)
+	offline := filepath.Join(t.TempDir(), "nas")
+	dir := t.TempDir()
+	saved, err := service.Replace(ctx, []Source{
+		{ID: "  nas  ", Kind: KindLocal, Name: "  NAS  ", Enabled: false, Config: map[string]string{"path": "  " + offline + "  "}},
+		{Kind: KindLocal, Name: "Local", Enabled: true, Config: map[string]string{"path": dir}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved[0].ID != "nas" || saved[0].Name != "NAS" || saved[0].Config["path"] != offline || saved[0].Enabled {
+		t.Fatalf("disabled source was not normalized: %+v", saved[0])
+	}
+}
+
+func TestReplaceRejectsDuplicateEnabledCloudAccount(t *testing.T) {
+	ctx := t.Context()
+	service := newTestService(t, nil)
+	_, err := service.Replace(ctx, []Source{
+		{Kind: Kind115, Name: "one", Enabled: true, Config: map[string]string{"account_id": " A "}},
+		{Kind: Kind115, Name: "two", Enabled: true, Config: map[string]string{"account_id": "A"}},
+	})
+	if !domain.IsKind(err, domain.KindInvalid) {
+		t.Fatalf("duplicate enabled cloud account error = %v", err)
+	}
+	saved, err := service.Replace(ctx, []Source{
+		{Kind: Kind115, Name: "115", Enabled: true, Config: map[string]string{"account_id": " A "}},
+		{Kind: KindPikPak, Name: "pikpak", Enabled: true, Config: map[string]string{"account_id": "A"}},
+		{Kind: Kind115, Name: "disabled", Enabled: false, Config: map[string]string{"account_id": "A"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved[0].Config["account_id"] != "A" {
+		t.Fatalf("cloud account id was not trimmed: %+v", saved[0])
+	}
+}
+
 func TestReplaceAcceptsPikPakSource(t *testing.T) {
 	ctx := t.Context()
 	service := newTestService(t, nil)
-	saved, _, err := service.Replace(ctx, []Source{
+	saved, err := service.Replace(ctx, []Source{
 		{Kind: KindPikPak, Name: "PikPak", Enabled: true, Config: map[string]string{"account_id": "pikpak-user"}},
 	})
 	if err != nil {
@@ -68,14 +110,11 @@ func TestReplaceAssignsIDAndPersists(t *testing.T) {
 	service := newTestService(t, nil)
 	dir := t.TempDir()
 
-	saved, changed, err := service.Replace(ctx, []Source{
+	saved, err := service.Replace(ctx, []Source{
 		{Kind: KindLocal, Name: "Local", Enabled: true, Config: map[string]string{"path": dir}},
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !changed {
-		t.Fatal("expected the first save to change scan targets")
 	}
 	if saved[0].ID == "" {
 		t.Fatal("expected an assigned id")
@@ -99,7 +138,7 @@ func (stub *syncStub) StartIncrementalSync(context.Context) (int, error) {
 	return 1, stub.err
 }
 
-func TestReplaceReportsAndQueuesScanTargetChanges(t *testing.T) {
+func TestReplaceQueuesScanTargetChanges(t *testing.T) {
 	ctx := t.Context()
 	service := newTestService(t, nil)
 	sync := &syncStub{}
@@ -109,31 +148,32 @@ func TestReplaceReportsAndQueuesScanTargetChanges(t *testing.T) {
 	local := func(name string, enabled bool, path string) Source {
 		return Source{ID: "a", Kind: KindLocal, Name: name, Enabled: enabled, Config: map[string]string{"path": path}}
 	}
-	replace := func(sources []Source, wantChanged bool, wantSyncs int) []Source {
+	replace := func(sources []Source, wantSyncs int) []Source {
 		t.Helper()
-		saved, changed, err := service.Replace(ctx, sources)
+		saved, err := service.Replace(ctx, sources)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if changed != wantChanged || sync.calls != wantSyncs {
-			t.Fatalf("changed = %v syncs = %d, want %v/%d", changed, sync.calls, wantChanged, wantSyncs)
+		if sync.calls != wantSyncs {
+			t.Fatalf("syncs = %d, want %d", sync.calls, wantSyncs)
 		}
 		return saved
 	}
 
-	replace([]Source{local("Original", true, dir)}, true, 1)
-	replace([]Source{local("Renamed", true, dir)}, false, 1)
-	replace([]Source{local("Renamed", false, dir)}, true, 2)
-	replace([]Source{local("Renamed", false, other)}, true, 3)
+	replace([]Source{local("Original", true, dir)}, 1)
+	replace([]Source{local("Renamed", true, dir)}, 1)
+	replace([]Source{local("Renamed", false, dir)}, 2)
+	replace([]Source{local("Renamed", false, other)}, 3)
 	withCloud := replace([]Source{
 		local("Renamed", false, other),
 		{Kind: Kind115, Name: "cloud", Enabled: true, Config: map[string]string{"account_id": "A"}},
-	}, true, 4)
-	replace([]Source{withCloud[1], withCloud[0]}, false, 4)
+	}, 4)
+	replace([]Source{withCloud[1], withCloud[0]}, 4)
 
-	if _, _, err := service.Replace(ctx, []Source{{ID: "a", Kind: "ftp", Name: "x"}}); err == nil || sync.calls != 4 {
+	if _, err := service.Replace(ctx, []Source{{ID: "a", Kind: "ftp", Name: "x"}}); err == nil || sync.calls != 4 {
 		t.Fatalf("invalid save: err = %v syncs = %d", err, sync.calls)
 	}
+	replace(nil, 5)
 }
 
 func TestReplaceKeepsSavedSourcesWhenSyncEnqueueFails(t *testing.T) {
@@ -143,11 +183,11 @@ func TestReplaceKeepsSavedSourcesWhenSyncEnqueueFails(t *testing.T) {
 	service.SetSyncScheduler(sync)
 	dir := t.TempDir()
 
-	saved, changed, err := service.Replace(ctx, []Source{
+	saved, err := service.Replace(ctx, []Source{
 		{Kind: KindLocal, Name: "Local", Enabled: true, Config: map[string]string{"path": dir}},
 	})
-	if err != nil || !changed || len(saved) != 1 {
-		t.Fatalf("saved = %+v, changed = %v, err = %v", saved, changed, err)
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("saved = %+v, err = %v", saved, err)
 	}
 	if sync.calls != 1 {
 		t.Fatalf("syncs = %d, want 1", sync.calls)
@@ -164,7 +204,7 @@ func TestLocalRoots(t *testing.T) {
 	first := t.TempDir()
 	second := t.TempDir()
 
-	if _, _, err := service.Replace(ctx, []Source{
+	if _, err := service.Replace(ctx, []Source{
 		{Kind: KindLocal, Name: "first", Enabled: true, Config: map[string]string{"path": first}},
 		{Kind: KindLocal, Name: "second", Enabled: false, Config: map[string]string{"path": second}},
 		{Kind: Kind115, Name: "cloud", Enabled: true, Config: map[string]string{"account_id": "A"}},
@@ -200,8 +240,9 @@ func TestLibrarySources(t *testing.T) {
 		Directory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"},
 	}
 	service := newTestService(t, fakeMounts{mounts: map[string]domain.LibrarySource{"A": mounted}})
+	service.client.PanAccount.Create().SetAccountID("A").SetAccessToken("token").SaveX(ctx)
 
-	if _, _, err := service.Replace(ctx, []Source{
+	if _, err := service.Replace(ctx, []Source{
 		{Kind: Kind115, Name: "broken", Enabled: true, Config: map[string]string{"account_id": "ERR"}},
 		{Kind: Kind115, Name: "bound", Enabled: true, Config: map[string]string{"account_id": "A"}},
 		{Kind: Kind115, Name: "disabled", Enabled: false, Config: map[string]string{"account_id": "A"}},
@@ -215,6 +256,35 @@ func TestLibrarySources(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(list) != 1 || list[0].AccountID != "A" || list[0].Directory.ID != "10" {
+		t.Fatalf("library sources = %+v", list)
+	}
+}
+
+func TestLibrarySourcesIncludesEveryMountOfAnAccount(t *testing.T) {
+	ctx := t.Context()
+	service := newTestService(t, fakeMounts{mounts: map[string]domain.LibrarySource{
+		"A-20": {AccountID: "A", Directory: domain.LibraryDirectory{ID: "20", Name: "Shows", Path: "/Shows"}},
+		"A-10": {AccountID: "A", Directory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"}},
+	}})
+	service.client.PanAccount.Create().SetAccountID("A").SetAccessToken("token").SaveX(ctx)
+	if _, err := service.Replace(ctx, []Source{
+		{Kind: Kind115, Name: "bound", Enabled: true, Config: map[string]string{"account_id": "A"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := service.LibrarySources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(list))
+	for _, source := range list {
+		if source.AccountID != "A" {
+			t.Fatalf("unexpected source %+v", source)
+		}
+		ids = append(ids, source.Directory.ID)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, []string{"10", "20"}) {
 		t.Fatalf("library sources = %+v", list)
 	}
 }
@@ -243,7 +313,9 @@ func TestLibrarySourcesSeparatesProviders(t *testing.T) {
 		},
 	}
 	service := newTestService(t, fakeMounts{mounts: mounts})
-	if _, _, err := service.Replace(ctx, []Source{
+	service.client.PanAccount.Create().SetAccountID("A").SetAccessToken("token").SaveX(ctx)
+	service.client.PanAccount.Create().SetAccountID("B").SetAccessToken("token").SaveX(ctx)
+	if _, err := service.Replace(ctx, []Source{
 		{Kind: Kind115, Name: "115", Enabled: true, Config: map[string]string{"account_id": "A"}},
 		{Kind: KindGuangya, Name: "guangya", Enabled: true, Config: map[string]string{"account_id": "A"}},
 		{Kind: KindGuangya, Name: "other", Enabled: true, Config: map[string]string{"account_id": "B"}},
@@ -278,6 +350,39 @@ func TestLibrarySourcesSeparatesProviders(t *testing.T) {
 	}
 }
 
+func TestLibrarySourcesHidesSignedOutAccount(t *testing.T) {
+	ctx := t.Context()
+	mounts := map[string]domain.LibrarySource{
+		"valid":   {AccountID: "A", Directory: domain.LibraryDirectory{ID: "10", Name: "Valid", Path: "/valid"}},
+		"invalid": {AccountID: "B", Directory: domain.LibraryDirectory{ID: "20", Name: "Invalid", Path: "/invalid"}},
+	}
+	service := newTestService(t, fakeMounts{mounts: mounts})
+	service.client.PanAccount.Create().SetAccountID("A").SetAccessToken("token").SaveX(ctx)
+	// A rejected refresh clears the tokens but keeps the mount for re-login.
+	service.client.PanAccount.Create().SetAccountID("B").SetDirectoryID("20").SaveX(ctx)
+	if _, err := service.Replace(ctx, []Source{
+		{Kind: Kind115, Name: "valid", Enabled: true, Config: map[string]string{"account_id": "A"}},
+		{Kind: Kind115, Name: "invalid", Enabled: true, Config: map[string]string{"account_id": "B"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := service.LibrarySources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].AccountID != "A" {
+		t.Fatalf("library sources = %+v", list)
+	}
+	service.client.PanAccount.Update().
+		Where(panaccount.AccountIDEQ("B")).
+		SetAccessToken("fresh-token").
+		ExecX(ctx)
+	list, err = service.LibrarySources(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("after relogin library sources = %+v, %v", list, err)
+	}
+}
+
 func TestReplaceKeepsOrderAndClears(t *testing.T) {
 	ctx := t.Context()
 	service := newTestService(t, nil)
@@ -286,7 +391,7 @@ func TestReplaceKeepsOrderAndClears(t *testing.T) {
 		{ID: "b", Kind: KindLocal, Name: "second", Enabled: true, Config: map[string]string{"path": dir}},
 		{ID: "a", Kind: KindLocal, Name: "first", Enabled: false, Config: map[string]string{"path": dir}},
 	}
-	if _, _, err := service.Replace(ctx, list); err != nil {
+	if _, err := service.Replace(ctx, list); err != nil {
 		t.Fatal(err)
 	}
 	got, err := service.List(ctx)
@@ -296,11 +401,11 @@ func TestReplaceKeepsOrderAndClears(t *testing.T) {
 	if len(got) != 2 || got[0].ID != "b" || got[1].ID != "a" || got[1].Enabled || got[0].Config["path"] != dir {
 		t.Fatalf("sources = %+v", got)
 	}
-	if _, _, err := service.Replace(ctx, []Source{list[0], list[0]}); !domain.IsKind(err, domain.KindInvalid) {
+	if _, err := service.Replace(ctx, []Source{list[0], list[0]}); !domain.IsKind(err, domain.KindInvalid) {
 		t.Fatalf("duplicate ids: err = %v", err)
 	}
-	if _, changed, err := service.Replace(ctx, nil); err != nil || !changed {
-		t.Fatalf("clear: changed = %v, err = %v", changed, err)
+	if _, err := service.Replace(ctx, nil); err != nil {
+		t.Fatalf("clear: %v", err)
 	}
 	if got, err := service.List(ctx); err != nil || len(got) != 0 {
 		t.Fatalf("after clear: %+v, %v", got, err)

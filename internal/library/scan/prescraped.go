@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -107,8 +106,10 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		// A single-file offline result needs its parent listing to find matching sidecars.
+		directoryID := info.ID
 		if !info.IsDirectory {
-			return errors.New("已刮削定向扫描需要目录")
+			directoryID = info.ParentID
 		}
 		parts := []string{}
 		inside := false
@@ -126,11 +127,17 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 		if !inside || !safeComponent(info.Name) {
 			return drive.ErrSourceChanged
 		}
-		rel := filepath.Join(append(parts, info.Name)...)
+		if info.IsDirectory {
+			parts = append(parts, info.Name)
+		} else if len(info.Path) == 0 || info.Path[len(info.Path)-1].ID != directoryID {
+			return drive.ErrSourceChanged
+		}
+		rel := filepath.Join(parts...)
+		r.payload.TargetFile = false
 		r.payload.TargetPath = filepath.ToSlash(filepath.Join(source.Directory.Path, rel))
-		dirs = []Directory{{ID: info.ID, Path: rel}}
+		dirs = []Directory{{ID: directoryID, Path: rel}}
 		for name, mark := range old {
-			if !strings.HasPrefix(name, rel+string(filepath.Separator)) {
+			if rel != "" && !strings.HasPrefix(name, rel+string(filepath.Separator)) {
 				currentFiles[name] = mark
 			}
 		}
@@ -158,7 +165,7 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 
 		for _, item := range entries {
 			if !safeComponent(item.Name) {
-				return errors.New("115 文件名无法映射到导出目录")
+				return errors.New("网盘文件名无法映射到导出目录")
 			}
 			if item.IsDirectory {
 				if !seen[item.ID] {
@@ -210,23 +217,15 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 				return errors.New("侧车文件目标不是普通文件")
 			}
 		}
-		for batch := range slices.Chunk(pending, 50) {
-			read, batchErr := drive.SidecarReader(ctx, r.session, batch)
-			for _, entry := range batch {
-				rel := filepath.Join(dir.Path, entry.Name)
-				err := batchErr
-				if err == nil {
-					var mark importFile
-					mark, err = r.downloadSidecar(ctx, cfg, filepath.Join(local, entry.Name), entry, read)
-					if err == nil {
-						currentFiles[rel] = mark
-						changed = true
-					}
-				}
-				if err != nil {
-					failed = append(failed, fmt.Errorf("网盘侧车下载失败 %s: %w", rel, err))
-				}
+		for _, entry := range pending {
+			rel := filepath.Join(dir.Path, entry.Name)
+			mark, err := r.downloadSidecar(ctx, cfg, filepath.Join(local, entry.Name), entry)
+			if err != nil {
+				failed = append(failed, fmt.Errorf("网盘侧车下载失败 %s: %w", rel, err))
+				continue
 			}
+			currentFiles[rel] = mark
+			changed = true
 		}
 
 		err = r.scanner.exportMgr.WithConfig(func(current export.Config) error {
@@ -240,12 +239,12 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 						SetPickCode(v.PickCode).SetParentID(dir.ID).SetName(v.Name).
 						SetPath(filepath.ToSlash(filepath.Join(source.Directory.Path, dir.Path, v.Name))).
 						SetSize(v.Size).SetSha1(v.SHA1).SetUploadTime(v.UploadTime).
-						OnConflictColumns(file.FieldFileID).UpdateNewValues().ClearMovieID().Exec(ctx)
+						OnConflictColumns(file.FieldAccountID, file.FieldFileID).UpdateNewValues().ClearMovieID().Exec(ctx)
 					if err != nil {
 						return err
 					}
 					name := importName(v.Name, v.ID, stems)
-					if err := writeImportFile(filepath.Join(local, name), export.STRMContent(current.PublicURL, v.ID, current.STRMToken), false); err != nil {
+					if err := writeImportFile(filepath.Join(local, name), export.STRMContent(current.PublicURL, domain.FileReference(source.AccountID, v.ID), current.STRMToken), false); err != nil {
 						return err
 					}
 					info, err := os.Stat(filepath.Join(local, name))
@@ -283,8 +282,8 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 	return ReportScan(ctx, r.scanner.db.Task, r.taskID, *r.payload, r.scanner.tasksSvc)
 }
 
-func (r *scanRun) downloadSidecar(ctx context.Context, cfg export.Config, name string, item pan.File, read func(pan.File, int64) ([]byte, error)) (mark importFile, err error) {
-	body, err := read(item, 64<<20)
+func (r *scanRun) downloadSidecar(ctx context.Context, cfg export.Config, name string, item pan.File) (mark importFile, err error) {
+	body, err := r.session.Read(ctx, item.PickCode, 64<<20)
 	if err != nil {
 		return mark, err
 	}

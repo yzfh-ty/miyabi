@@ -2,8 +2,10 @@ import { MutationCache, QueryCache, QueryClient, type Query } from '@tanstack/re
 import { toast } from 'sonner'
 
 import { ApiError, describeApiError, isPanUnauthorized } from './client'
+import { settingsKeys } from './keys'
 import { libraryKeys } from './library'
 import { panKeys } from './pan'
+import type { JavDBStatus } from './javdb'
 
 interface MutationMeta extends Record<string, unknown> {
   errorTitle?: string
@@ -22,12 +24,15 @@ export function createAppQueryClient() {
       (error.code === 'PAN_DIRECTORY_REQUIRED' || error.code === 'PAN_SOURCE_CHANGED')
     if (!isPanUnauthorized(error) && !sourceChanged) return
 
-    // Account-query failures must not trigger a refetch of that same query.
+    // Account-query failures must not refetch the failed query, queries that
+    // already failed, or in-flight queries that are about to report their own result.
     void client.invalidateQueries(
       {
-        queryKey: panKeys.account,
-        exact: true,
-        predicate: query => query !== failedQuery
+        queryKey: panKeys.accounts,
+        predicate: query =>
+          query !== failedQuery &&
+          (failedQuery === undefined ||
+            (query.state.status !== 'error' && query.state.fetchStatus === 'idle'))
       },
       { cancelRefetch: false }
     )
@@ -36,11 +41,27 @@ export function createAppQueryClient() {
     }
   }
 
+  // A rejected JavDB token is cleared by the backend; reflect that immediately
+  // in the shared status query so the header badge and category tab turn off.
+  function refreshJavDBStatus(error: Error) {
+    if (!(error instanceof ApiError) || error.code !== 'JAVDB_CAPTCHA_REQUIRED') return
+    void client.cancelQueries({ queryKey: settingsKeys.javdbStatus, exact: true })
+    client.setQueryData<JavDBStatus>(settingsKeys.javdbStatus, current =>
+      current ? { ...current, authenticated: false } : { configured: true, authenticated: false }
+    )
+  }
+
   const client = new QueryClient({
-    queryCache: new QueryCache({ onError: refreshPanState }),
+    queryCache: new QueryCache({
+      onError: (error, query) => {
+        refreshPanState(error, query)
+        refreshJavDBStatus(error)
+      }
+    }),
     mutationCache: new MutationCache({
       onError: (error, _variables, _context, mutation) => {
         refreshPanState(error)
+        refreshJavDBStatus(error)
         // The auth gate handles application-session expiry; local errors stay inline.
         if (error instanceof ApiError && error.code === 'UNAUTHORIZED') return
         if (error.name === 'AbortError') return

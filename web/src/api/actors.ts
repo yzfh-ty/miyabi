@@ -8,7 +8,6 @@ import {
 
 import { apiGet, apiPost } from '@/api/client'
 import { actorKeys, subscriptionKeys } from '@/api/keys'
-import type { LibraryPage } from '@/api/library'
 
 export type ActorSource = {
   provider: string
@@ -29,18 +28,41 @@ export type ActorPage = {
   actors: ActorSummary[]
   total: number
   page: number
-  has_more: boolean
+  limit: number
 }
 
 export const ACTOR_PAGE_SIZE = 40
+export const ACTOR_WORKS_PAGE_SIZE = 8
 
 export type ActorFollowFilter = 'followed' | 'unfollowed'
+export type ActorSort = 'name' | 'movie_count'
+export type ActorWorksFilter = 'all' | 'in_library' | 'not_in_library'
+
+export type ActorWork = {
+  code: string
+  title: string
+  cover?: string
+  release_date?: string
+  source_url?: string
+  in_library?: boolean
+  library_id?: number
+}
+
+export type ActorWorksPage = {
+  works: ActorWork[]
+  total: number
+  in_library_total?: number
+  not_in_library_total?: number
+  page: number
+  limit: number
+  provider?: string
+  syncing?: boolean
+}
 
 export type ActorDetail = ActorSummary & {
   aliases: string[]
   names: string[]
   image_count: number
-  films: LibraryPage
   summary?: string
   birthday?: string
   height?: number
@@ -53,6 +75,7 @@ export type ActorDetail = ActorSummary & {
   debut_date?: string
   source_url?: string
   enriching?: boolean
+  enriched?: boolean
   source_links?: { provider: string; url: string }[]
 }
 
@@ -78,10 +101,16 @@ export function useRebuildActorIdentities() {
 export function actorCatalogOptions(params: {
   q?: string
   follow?: ActorFollowFilter
+  sort?: ActorSort
   page: number
 }) {
   return queryOptions({
-    queryKey: actorKeys.catalog(params.q ?? '', params.follow ?? '', params.page),
+    queryKey: actorKeys.catalog(
+      params.q ?? '',
+      params.follow ?? '',
+      params.page,
+      params.sort === 'movie_count' ? params.sort : ''
+    ),
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       apiGet<ActorPage>(
@@ -89,21 +118,29 @@ export function actorCatalogOptions(params: {
         {
           q: params.q,
           follow: params.follow,
-          page: params.page,
-          limit: ACTOR_PAGE_SIZE
+          sort: params.sort === 'movie_count' ? params.sort : undefined,
+          page: params.page
         },
         signal
       )
   })
 }
 
-export function useActorCatalog(params: { q?: string; follow?: ActorFollowFilter; page: number }) {
+export function useActorCatalog(params: {
+  q?: string
+  follow?: ActorFollowFilter
+  sort?: ActorSort
+  page: number
+}) {
   return useQuery(actorCatalogOptions(params))
 }
 
 export function actorDetailOptions(key: string) {
   return queryOptions({
     queryKey: actorKeys.detail(key),
+    // Keep the previous data for the same actor; never show another actor's data.
+    placeholderData: (previousData: ActorDetail | undefined, previousQuery) =>
+      previousQuery?.queryKey[2] === key ? previousData : undefined,
     queryFn: ({ signal }) => apiGet<ActorDetail>(`/api/actors/${key}`, undefined, signal),
     // A background worker enriches the profile; poll until it finishes (the
     // backend then stops setting enriching).
@@ -113,4 +150,28 @@ export function actorDetailOptions(key: string) {
 
 export function useActorDetail(key: string) {
   return useQuery(actorDetailOptions(key))
+}
+
+export function actorWorksOptions(key: string, page = 1, filter: ActorWorksFilter = 'all') {
+  return queryOptions({
+    queryKey: actorKeys.works(key, page, filter),
+    // Keep the previous page for the same actor and filter; never show another
+    // actor's works or a previous filter's total with the new filter.
+    placeholderData: (previousData: ActorWorksPage | undefined, previousQuery) =>
+      previousQuery?.queryKey[2] === key && previousQuery?.queryKey[4] === filter
+        ? previousData
+        : undefined,
+    queryFn: ({ signal }) =>
+      apiGet<ActorWorksPage>(
+        `/api/actors/${key}/works`,
+        { page, limit: ACTOR_WORKS_PAGE_SIZE, ...(filter === 'all' ? {} : { filter }) },
+        signal
+      ),
+    // A full filmography sync runs in the background; poll until it settles.
+    refetchInterval: query => (query.state.data?.syncing ? 4000 : false)
+  })
+}
+
+export function useActorWorks(key: string, page = 1, filter: ActorWorksFilter = 'all') {
+  return useQuery(actorWorksOptions(key, page, filter))
 }

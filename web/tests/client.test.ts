@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test, onTestFinished, vi } from 'vitest'
 
-import { ApiError, apiPost, notifyUnauthorized } from '@/api/client'
+import { ApiError, apiDelete, apiPost, notifyUnauthorized } from '@/api/client'
 
 test('requests use cookies without reading or sending a stored JWT', async () => {
   const originalStorage = globalThis.localStorage
@@ -23,6 +23,23 @@ test('requests use cookies without reading or sending a stored JWT', async () =>
   await apiPost('/api/test', { value: 1 })
 })
 
+test('apiPost can keep a final request alive across page unload', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_path, init) => {
+    assert.equal(init?.keepalive, true)
+    return new Response('{}')
+  })
+  await apiPost('/api/test', { value: 1 }, { keepalive: true })
+})
+
+test('apiDelete forwards keepalive for unload cleanup', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_path, init) => {
+    assert.equal(init?.method, 'DELETE')
+    assert.equal(init?.keepalive, true)
+    return new Response(null, { status: 204 })
+  })
+  await apiDelete('/api/play/session-1', { keepalive: true })
+})
+
 for (const scenario of [
   {
     name: 'JSON errors retain the server message and HTTP status',
@@ -36,14 +53,14 @@ for (const scenario of [
     body: '<html>Bad Gateway</html>',
     status: 502,
     statusText: 'Bad Gateway',
-    message: 'Bad Gateway'
+    message: '请求失败（HTTP 502）'
   },
   {
     name: 'empty authorization errors retain their HTTP status',
     body: null,
     status: 401,
     statusText: 'Unauthorized',
-    message: 'Unauthorized'
+    message: '请求失败（HTTP 401）'
   },
   ...['{', 'null', '{}', '{"error":42}', '{"error":"  "}'].map(body => ({
     name: `invalid error payload falls back to the HTTP status: ${body}`,
@@ -128,6 +145,33 @@ test('401 with code UNAUTHORIZED dispatches miyabi:unauthorized', async () => {
   assert.deepEqual(events, ['miyabi:unauthorized'])
 })
 
+test('401 on auth endpoints does not dispatch miyabi:unauthorized', async () => {
+  const events: string[] = []
+  const originalWindow = globalThis.window
+
+  vi.stubGlobal('window', {
+    dispatchEvent: (event: Event) => {
+      events.push(event.type)
+      return true
+    }
+  })
+
+  onTestFinished(() => {
+    globalThis.window = originalWindow
+  })
+
+  vi.spyOn(globalThis, 'fetch').mockImplementation(
+    async () =>
+      new Response(JSON.stringify({ error: '密码错误', code: 'UNAUTHORIZED' }), {
+        status: 401,
+        statusText: 'Unauthorized'
+      })
+  )
+
+  await assert.rejects(apiPost('/api/auth/login', { password: 'wrong' }), ApiError)
+  assert.deepEqual(events, [])
+})
+
 test('401 without code UNAUTHORIZED does not dispatch miyabi:unauthorized', async () => {
   const events: string[] = []
   const originalWindow = globalThis.window
@@ -161,7 +205,9 @@ test('401 without code UNAUTHORIZED does not dispatch miyabi:unauthorized', asyn
 })
 
 test('204 responses resolve without parsing a body', async () => {
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status: 204 }))
+  vi.spyOn(globalThis, 'fetch').mockImplementation(
+    async () => new Response(null, { status: 204 })
+  )
 
   const value = await apiPost('/api/test')
   assert.equal(value, undefined)

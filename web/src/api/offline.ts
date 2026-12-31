@@ -5,6 +5,7 @@ import { offlineKeys } from '@/api/keys'
 import { movieStateKeys } from '@/api/movie-states'
 import { refreshQueries, updateIfCurrent } from '@/api/query-refresh'
 import type { LibrarySource } from '@/api/tasks'
+import { sameSource } from '@/lib/source'
 
 export function isOfflineTaskActive(task: OfflineSubmission) {
   return task.phase === 'downloading' || task.processing
@@ -19,7 +20,7 @@ export type OfflineSubmission = {
   scan_task_id?: number
   hash: string
   status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
-  phase: 'available' | 'downloading' | 'organizing' | 'processing' | 'in_library' | 'downloaded'
+  phase: 'available' | 'downloading' | 'processing' | 'in_library' | 'downloaded'
   processing: boolean
   progress: number
   error?: string
@@ -104,9 +105,18 @@ export function useAddOffline(movieID: string) {
   const queryClient = useQueryClient()
   const codeKey = offlineKeys.code(movieID)
   return useMutation({
-    mutationFn: ({ accountID, hash }: { accountID: string; hash: string }) =>
+    mutationFn: ({
+      accountID,
+      directoryID,
+      hash
+    }: {
+      accountID: string
+      directoryID: string
+      hash: string
+    }) =>
       apiPost<OfflineSubmission>(`/api/discover/movies/${encodeURIComponent(movieID)}/offline`, {
         account_id: accountID,
+        directory_id: directoryID,
         hash
       }),
     onMutate: () => ({
@@ -138,7 +148,7 @@ export function useOfflineControl(action: 'cancel' | 'next', movieID?: string) {
     }),
     onSuccess: (submission, _taskID, previous) => {
       updateIfCurrent(queryClient, offlineKeys.activity, previous.activity, activity =>
-        activity && activity.tasks.some(task => task.task_id === submission.task_id)
+        activity && sameSource(activity.source, submission)
           ? replaceSubmission(activity, submission)
           : activity
       )

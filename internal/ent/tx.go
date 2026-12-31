@@ -18,10 +18,14 @@ type Tx struct {
 	Actor *ActorClient
 	// ActorAlias is the client for interacting with the ActorAlias builders.
 	ActorAlias *ActorAliasClient
+	// ActorFilm is the client for interacting with the ActorFilm builders.
+	ActorFilm *ActorFilmClient
 	// ActorImage is the client for interacting with the ActorImage builders.
 	ActorImage *ActorImageClient
 	// ActorProfile is the client for interacting with the ActorProfile builders.
 	ActorProfile *ActorProfileClient
+	// ActorWork is the client for interacting with the ActorWork builders.
+	ActorWork *ActorWorkClient
 	// EmbyNotification is the client for interacting with the EmbyNotification builders.
 	EmbyNotification *EmbyNotificationClient
 	// File is the client for interacting with the File builders.
@@ -34,6 +38,10 @@ type Tx struct {
 	OfflineDownload *OfflineDownloadClient
 	// PanAccount is the client for interacting with the PanAccount builders.
 	PanAccount *PanAccountClient
+	// PanMount is the client for interacting with the PanMount builders.
+	PanMount *PanMountClient
+	// ScanCheckpoint is the client for interacting with the ScanCheckpoint builders.
+	ScanCheckpoint *ScanCheckpointClient
 	// Setting is the client for interacting with the Setting builders.
 	Setting *SettingClient
 	// StorageSource is the client for interacting with the StorageSource builders.
@@ -183,14 +191,18 @@ func (tx *Tx) Client() *Client {
 func (tx *Tx) init() {
 	tx.Actor = NewActorClient(tx.config)
 	tx.ActorAlias = NewActorAliasClient(tx.config)
+	tx.ActorFilm = NewActorFilmClient(tx.config)
 	tx.ActorImage = NewActorImageClient(tx.config)
 	tx.ActorProfile = NewActorProfileClient(tx.config)
+	tx.ActorWork = NewActorWorkClient(tx.config)
 	tx.EmbyNotification = NewEmbyNotificationClient(tx.config)
 	tx.File = NewFileClient(tx.config)
 	tx.MetadataCache = NewMetadataCacheClient(tx.config)
 	tx.Movie = NewMovieClient(tx.config)
 	tx.OfflineDownload = NewOfflineDownloadClient(tx.config)
 	tx.PanAccount = NewPanAccountClient(tx.config)
+	tx.PanMount = NewPanMountClient(tx.config)
+	tx.ScanCheckpoint = NewScanCheckpointClient(tx.config)
 	tx.Setting = NewSettingClient(tx.config)
 	tx.StorageSource = NewStorageSourceClient(tx.config)
 	tx.Subscription = NewSubscriptionClient(tx.config)

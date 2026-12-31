@@ -1,5 +1,7 @@
 package domain
 
+import "slices"
+
 // MovieRef uniquely identifies a movie reference across different metadata sources.
 type MovieRef struct {
 	Refresh bool   `json:"refresh,omitempty"`
@@ -8,6 +10,8 @@ type MovieRef struct {
 	// JavdbID carries a known JavDB catalogue id so the JavDB magnet source can
 	// query opportunistically; empty means "no JavDB id, skip".
 	JavdbID string `json:"javdb_id,omitempty"`
+	// Only interactive catalogue details may use the signed-in search API.
+	SearchJavDB bool `json:"-"`
 }
 
 // NormalizeRating10 converts a source rating to a 10-point scale.
@@ -47,6 +51,22 @@ const (
 	ZoneAnime      Zone = "anime"
 )
 
+// movieZones lists the zones accepted by search, browse and tag filters.
+var movieZones = []Zone{ZoneCensored, ZoneUncensored, ZoneWestern, ZoneFC2, ZoneAnime}
+
+// mainCategories lists the JavDB main-category filter codes.
+var mainCategories = []string{"p", "z", "k", "m", "c", "s", "i", "v"}
+
+// IsMovieZone reports whether value is a supported movie zone.
+func IsMovieZone(value string) bool {
+	return slices.Contains(movieZones, Zone(value))
+}
+
+// IsMainCategory reports whether value is a supported JavDB main-category code.
+func IsMainCategory(value string) bool {
+	return slices.Contains(mainCategories, value)
+}
+
 // SearchOptions controls a movie search request.
 type SearchOptions struct {
 	Zone     Zone
@@ -58,6 +78,9 @@ type SearchOptions struct {
 
 // BrowseOptions controls a category browse request.
 type BrowseOptions struct {
+	// UseAccount allows the JavDB account token for category browsing only.
+	// Entity listings and the latest/upcoming views must stay anonymous.
+	UseAccount bool
 	// Zone filters category/tag browsing. Empty leaves the zone unspecified;
 	// entity movies always omit it.
 	Zone       Zone
@@ -128,18 +151,6 @@ type Tag struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	CategoryID string `json:"category_id"`
-}
-
-type TagOption struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-// TagCategory groups the taxonomy returned by metadata providers.
-type TagCategory struct {
-	ID   string      `json:"id"`
-	Name string      `json:"name"`
-	Tags []TagOption `json:"tags"`
 }
 
 type Series struct {

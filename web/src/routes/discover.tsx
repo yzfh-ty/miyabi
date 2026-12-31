@@ -1,41 +1,25 @@
 import { createFileRoute } from '@tanstack/react-router'
 
-import { discoverMoviesOptions, discoverTagsOptions } from '@/api/discover'
-import { categoryMovieParams, viewBrowseParams } from '@/features/discover/category-params'
+import { discoverMoviesOptions } from '@/api/discover'
 import { DiscoverPage } from '@/features/discover/page'
 import {
-  categoryFromSearch,
   validateDiscoverSearch,
+  viewBrowseParams,
   type DiscoverView
 } from '@/features/discover/search'
-import { categorySelection } from '@/features/discover/use-category-taxonomy'
 
 export const Route = createFileRoute('/discover')({
   validateSearch: validateDiscoverSearch,
   loaderDeps: ({ search }) => {
     const view: DiscoverView = search.view ?? 'released'
-    return {
-      view,
-      page: search[`${view}Page`] ?? 1,
-      category: categoryFromSearch(search)
-    }
+    return { view, page: search[`${view}Page`] ?? 1 }
   },
   loader: ({ context, deps }) => {
-    const { queryClient } = context
-    if (deps.view !== 'category') {
-      void queryClient
-        .prefetchQuery(discoverMoviesOptions(viewBrowseParams(deps.view, deps.page)))
-        .catch(() => undefined)
-      return
-    }
-    void queryClient
-      .ensureQueryData(discoverTagsOptions(deps.category.zone))
-      .then(taxonomy => {
-        const { selectedCategory } = categorySelection(taxonomy, deps.category.categoryID)
-        return queryClient.prefetchQuery(
-          discoverMoviesOptions(categoryMovieParams(deps.page, deps.category, selectedCategory?.id))
-        )
-      })
+    // Category browsing depends on taxonomy filters, so only prefetch the
+    // fixed latest/upcoming views.
+    if (deps.view === 'category') return
+    void context.queryClient
+      .prefetchQuery(discoverMoviesOptions(viewBrowseParams(deps.view, deps.page)))
       .catch(() => undefined)
   },
   component: DiscoverRoute
@@ -47,7 +31,9 @@ function DiscoverRoute() {
   return (
     <DiscoverPage
       search={search}
-      onSearchChange={(next, options) => void navigate({ search: next, replace: options?.replace })}
+      onSearchChange={(next, options) =>
+        void navigate({ search: next, resetScroll: false, replace: options?.replace })
+      }
     />
   )
 }

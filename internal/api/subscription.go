@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/monitor"
+	"github.com/ppxb/miyabi/internal/settings"
 )
 
 type SubscriptionManager interface {
@@ -13,20 +14,23 @@ type SubscriptionManager interface {
 	AddActor(ctx context.Context, actorKey string) (monitor.Item, error)
 	Update(ctx context.Context, id int, opts monitor.UpdateOptions) (monitor.Item, error)
 	Remove(ctx context.Context, id int) error
-	ActorFeed(ctx context.Context, actorID int, page int, limit int) ([]monitor.Item, error)
-	Config(ctx context.Context) (monitor.Config, error)
-	UpdateConfig(ctx context.Context, cfg monitor.Config) (monitor.Config, error)
+	ActorFeedPage(ctx context.Context, actorID int, page int, limit int) (monitor.ItemPage, error)
+}
+
+type SubscriptionSettings interface {
+	Subscription(ctx context.Context) (settings.Subscription, error)
+	UpdateSubscription(ctx context.Context, cfg settings.Subscription) (settings.Subscription, error)
 }
 
 type subscriptionListQuery struct {
 	Kind  string `form:"kind" binding:"omitempty,oneof=movie actor"`
 	Page  int    `form:"page,default=1" binding:"min=1"`
-	Limit int    `form:"limit,default=50" binding:"min=1,max=100"`
+	Limit int    `form:"limit,default=20" binding:"min=1,max=100"`
 }
 
 type subscriptionFeedQuery struct {
 	Page  int `form:"page,default=1" binding:"min=1"`
-	Limit int `form:"limit,default=50" binding:"min=1,max=100"`
+	Limit int `form:"limit,default=20" binding:"min=1,max=100"`
 }
 
 type subscriptionTargetsQuery struct {
@@ -121,25 +125,25 @@ func subscriptionActorFeedHandler(mgr SubscriptionManager) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		items, err := mgr.ActorFeed(c.Request.Context(), actorID, query.Page, query.Limit)
-		respond(c, items, err)
+		page, err := mgr.ActorFeedPage(c.Request.Context(), actorID, query.Page, query.Limit)
+		respond(c, page, err)
 	}
 }
 
-func subscriptionSettingsGetHandler(mgr SubscriptionManager) gin.HandlerFunc {
+func subscriptionSettingsGetHandler(store SubscriptionSettings) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		cfg, err := mgr.Config(c.Request.Context())
+		cfg, err := store.Subscription(c.Request.Context())
 		respond(c, cfg, err)
 	}
 }
 
-func subscriptionSettingsUpdateHandler(mgr SubscriptionManager) gin.HandlerFunc {
+func subscriptionSettingsUpdateHandler(store SubscriptionSettings) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		cfg, ok := bindJSON[monitor.Config](c)
+		cfg, ok := bindJSON[settings.Subscription](c)
 		if !ok {
 			return
 		}
-		saved, err := mgr.UpdateConfig(c.Request.Context(), cfg)
+		saved, err := store.UpdateSubscription(c.Request.Context(), cfg)
 		respond(c, saved, err)
 	}
 }

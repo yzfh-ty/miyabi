@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
+	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/tasks"
@@ -140,6 +141,16 @@ func TestBusSubscriptionsAndRevisions(t *testing.T) {
 		t.Fatalf("monitor revision not incremented: %+v", bus.Revisions())
 	}
 
+	bus.NotifySubscriptionsChanged()
+	select {
+	case <-ch:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("did not receive subscriptions update notification")
+	}
+	if bus.Revisions().Subscriptions != 1 {
+		t.Fatalf("subscriptions revision not incremented: %+v", bus.Revisions())
+	}
+
 	unsubscribe()
 	bus.NotifyUI()
 	select {
@@ -253,7 +264,7 @@ func TestQueueLifecycleAndHook(t *testing.T) {
 	}
 
 	rec, err = store.Client.Task.Get(ctx, info.ID)
-	if err != nil || rec.Status != task.StatusFailed || *rec.Error != expectedErr.Error() {
+	if err != nil || rec.Status != task.StatusFailed || rec.Error == nil || *rec.Error != domain.PublicMessage(expectedErr) {
 		t.Fatalf("task final record: %+v, err=%v", rec, err)
 	}
 }

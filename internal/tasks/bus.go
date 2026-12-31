@@ -9,9 +9,10 @@ import (
 // Revisions are monotonic change counters broadcast to SSE clients so the
 // frontend can decide which queries to refetch.
 type TaskRevisions struct {
-	Library uint64 `json:"library"`
-	Offline uint64 `json:"offline"`
-	Monitor uint64 `json:"monitor"`
+	Library       uint64 `json:"library"`
+	Offline       uint64 `json:"offline"`
+	Monitor       uint64 `json:"monitor"`
+	Subscriptions uint64 `json:"subscriptions"`
 }
 
 // Change is a bitmask naming which revision counters an event bumps.
@@ -21,6 +22,7 @@ const (
 	ChangeLibrary Change = 1 << iota
 	ChangeOffline
 	ChangeMonitor
+	ChangeSubscriptions
 )
 
 type workerSubscription struct {
@@ -116,12 +118,18 @@ func (s *workerSubscription) matches(kinds []Kind) bool {
 	return false
 }
 
-// NotifyUI refreshes task views without bumping business revisions or waking workers.
-func (b *Bus) NotifyUI() { b.publish(0) }
+// NotifyChange publishes every revision bit in change; zero only refreshes task views.
+func (b *Bus) NotifyChange(change Change) { b.publish(change) }
 
-func (b *Bus) NotifyLibraryChanged() { b.publish(ChangeLibrary) }
-func (b *Bus) NotifyOfflineChanged() { b.publish(ChangeOffline) }
-func (b *Bus) NotifyMonitorChanged() { b.publish(ChangeMonitor) }
+// NotifyUI refreshes task views without bumping business revisions or waking workers.
+func (b *Bus) NotifyUI() { b.NotifyChange(0) }
+
+func (b *Bus) NotifyLibraryChanged() { b.NotifyChange(ChangeLibrary) }
+func (b *Bus) NotifyOfflineChanged() { b.NotifyChange(ChangeOffline) }
+func (b *Bus) NotifyMonitorChanged() { b.NotifyChange(ChangeMonitor) }
+func (b *Bus) NotifySubscriptionsChanged() {
+	b.NotifyChange(ChangeSubscriptions)
+}
 
 func (b *Bus) Revisions() TaskRevisions {
 	b.mu.Lock()
@@ -148,6 +156,9 @@ func (b *Bus) publish(change Change) {
 	}
 	if change&ChangeMonitor != 0 {
 		b.revisions.Monitor++
+	}
+	if change&ChangeSubscriptions != 0 {
+		b.revisions.Subscriptions++
 	}
 	signal(b.subscribers)
 }

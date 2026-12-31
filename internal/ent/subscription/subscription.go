@@ -22,6 +22,10 @@ const (
 	FieldKind = "kind"
 	// FieldTargetID holds the string denoting the target_id field in the database.
 	FieldTargetID = "target_id"
+	// FieldSource holds the string denoting the source field in the database.
+	FieldSource = "source"
+	// FieldWorkKey holds the string denoting the work_key field in the database.
+	FieldWorkKey = "work_key"
 	// FieldFanzaID holds the string denoting the fanza_id field in the database.
 	FieldFanzaID = "fanza_id"
 	// FieldJavdbID holds the string denoting the javdb_id field in the database.
@@ -46,8 +50,30 @@ const (
 	FieldLastCheckedAt = "last_checked_at"
 	// FieldChecks holds the string denoting the checks field in the database.
 	FieldChecks = "checks"
+	// FieldBackfillPage holds the string denoting the backfill_page field in the database.
+	FieldBackfillPage = "backfill_page"
+	// FieldBackfillDone holds the string denoting the backfill_done field in the database.
+	FieldBackfillDone = "backfill_done"
+	// FieldJavdbBackfillPage holds the string denoting the javdb_backfill_page field in the database.
+	FieldJavdbBackfillPage = "javdb_backfill_page"
+	// FieldJavdbBackfillDone holds the string denoting the javdb_backfill_done field in the database.
+	FieldJavdbBackfillDone = "javdb_backfill_done"
+	// FieldBackfillRetryAt holds the string denoting the backfill_retry_at field in the database.
+	FieldBackfillRetryAt = "backfill_retry_at"
+	// FieldJavdbResolved holds the string denoting the javdb_resolved field in the database.
+	FieldJavdbResolved = "javdb_resolved"
 	// FieldError holds the string denoting the error field in the database.
 	FieldError = "error"
+	// FieldAutoDownloadState holds the string denoting the auto_download_state field in the database.
+	FieldAutoDownloadState = "auto_download_state"
+	// FieldAutoDownloadOrigin holds the string denoting the auto_download_origin field in the database.
+	FieldAutoDownloadOrigin = "auto_download_origin"
+	// FieldAutoDownloadNextAt holds the string denoting the auto_download_next_at field in the database.
+	FieldAutoDownloadNextAt = "auto_download_next_at"
+	// FieldAutoDownloadAttempts holds the string denoting the auto_download_attempts field in the database.
+	FieldAutoDownloadAttempts = "auto_download_attempts"
+	// FieldAutoDownloadError holds the string denoting the auto_download_error field in the database.
+	FieldAutoDownloadError = "auto_download_error"
 	// Table holds the table name of the subscription in the database.
 	Table = "subscriptions"
 )
@@ -59,6 +85,8 @@ var Columns = []string{
 	FieldUpdatedAt,
 	FieldKind,
 	FieldTargetID,
+	FieldSource,
+	FieldWorkKey,
 	FieldFanzaID,
 	FieldJavdbID,
 	FieldCode,
@@ -71,7 +99,18 @@ var Columns = []string{
 	FieldNextCheckAt,
 	FieldLastCheckedAt,
 	FieldChecks,
+	FieldBackfillPage,
+	FieldBackfillDone,
+	FieldJavdbBackfillPage,
+	FieldJavdbBackfillDone,
+	FieldBackfillRetryAt,
+	FieldJavdbResolved,
 	FieldError,
+	FieldAutoDownloadState,
+	FieldAutoDownloadOrigin,
+	FieldAutoDownloadNextAt,
+	FieldAutoDownloadAttempts,
+	FieldAutoDownloadError,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -93,6 +132,8 @@ var (
 	UpdateDefaultUpdatedAt func() time.Time
 	// TargetIDValidator is a validator for the "target_id" field. It is called by the builders before save.
 	TargetIDValidator func(string) error
+	// DefaultSource holds the default value on creation for the "source" field.
+	DefaultSource string
 	// DefaultFanzaID holds the default value on creation for the "fanza_id" field.
 	DefaultFanzaID string
 	// DefaultJavdbID holds the default value on creation for the "javdb_id" field.
@@ -111,6 +152,24 @@ var (
 	DefaultChecks int
 	// ChecksValidator is a validator for the "checks" field. It is called by the builders before save.
 	ChecksValidator func(int) error
+	// DefaultBackfillPage holds the default value on creation for the "backfill_page" field.
+	DefaultBackfillPage int
+	// BackfillPageValidator is a validator for the "backfill_page" field. It is called by the builders before save.
+	BackfillPageValidator func(int) error
+	// DefaultBackfillDone holds the default value on creation for the "backfill_done" field.
+	DefaultBackfillDone bool
+	// DefaultJavdbBackfillPage holds the default value on creation for the "javdb_backfill_page" field.
+	DefaultJavdbBackfillPage int
+	// JavdbBackfillPageValidator is a validator for the "javdb_backfill_page" field. It is called by the builders before save.
+	JavdbBackfillPageValidator func(int) error
+	// DefaultJavdbBackfillDone holds the default value on creation for the "javdb_backfill_done" field.
+	DefaultJavdbBackfillDone bool
+	// DefaultJavdbResolved holds the default value on creation for the "javdb_resolved" field.
+	DefaultJavdbResolved bool
+	// DefaultAutoDownloadAttempts holds the default value on creation for the "auto_download_attempts" field.
+	DefaultAutoDownloadAttempts int
+	// AutoDownloadAttemptsValidator is a validator for the "auto_download_attempts" field. It is called by the builders before save.
+	AutoDownloadAttemptsValidator func(int) error
 )
 
 // Kind defines the type for the "kind" enum field.
@@ -168,6 +227,62 @@ func StatusValidator(s Status) error {
 	}
 }
 
+// AutoDownloadState defines the type for the "auto_download_state" enum field.
+type AutoDownloadState string
+
+// AutoDownloadStateNone is the default value of the AutoDownloadState enum.
+const DefaultAutoDownloadState = AutoDownloadStateNone
+
+// AutoDownloadState values.
+const (
+	AutoDownloadStateNone      AutoDownloadState = "none"
+	AutoDownloadStatePending   AutoDownloadState = "pending"
+	AutoDownloadStateSubmitted AutoDownloadState = "submitted"
+	AutoDownloadStateSkipped   AutoDownloadState = "skipped"
+	AutoDownloadStateFailed    AutoDownloadState = "failed"
+)
+
+func (ads AutoDownloadState) String() string {
+	return string(ads)
+}
+
+// AutoDownloadStateValidator is a validator for the "auto_download_state" field enum values. It is called by the builders before save.
+func AutoDownloadStateValidator(ads AutoDownloadState) error {
+	switch ads {
+	case AutoDownloadStateNone, AutoDownloadStatePending, AutoDownloadStateSubmitted, AutoDownloadStateSkipped, AutoDownloadStateFailed:
+		return nil
+	default:
+		return fmt.Errorf("subscription: invalid enum value for auto_download_state field: %q", ads)
+	}
+}
+
+// AutoDownloadOrigin defines the type for the "auto_download_origin" enum field.
+type AutoDownloadOrigin string
+
+// AutoDownloadOriginNone is the default value of the AutoDownloadOrigin enum.
+const DefaultAutoDownloadOrigin = AutoDownloadOriginNone
+
+// AutoDownloadOrigin values.
+const (
+	AutoDownloadOriginNone      AutoDownloadOrigin = "none"
+	AutoDownloadOriginNew       AutoDownloadOrigin = "new"
+	AutoDownloadOriginCatalogue AutoDownloadOrigin = "catalogue"
+)
+
+func (ado AutoDownloadOrigin) String() string {
+	return string(ado)
+}
+
+// AutoDownloadOriginValidator is a validator for the "auto_download_origin" field enum values. It is called by the builders before save.
+func AutoDownloadOriginValidator(ado AutoDownloadOrigin) error {
+	switch ado {
+	case AutoDownloadOriginNone, AutoDownloadOriginNew, AutoDownloadOriginCatalogue:
+		return nil
+	default:
+		return fmt.Errorf("subscription: invalid enum value for auto_download_origin field: %q", ado)
+	}
+}
+
 // OrderOption defines the ordering options for the Subscription queries.
 type OrderOption func(*sql.Selector)
 
@@ -194,6 +309,16 @@ func ByKind(opts ...sql.OrderTermOption) OrderOption {
 // ByTargetID orders the results by the target_id field.
 func ByTargetID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldTargetID, opts...).ToFunc()
+}
+
+// BySource orders the results by the source field.
+func BySource(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSource, opts...).ToFunc()
+}
+
+// ByWorkKey orders the results by the work_key field.
+func ByWorkKey(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldWorkKey, opts...).ToFunc()
 }
 
 // ByFanzaID orders the results by the fanza_id field.
@@ -256,7 +381,62 @@ func ByChecks(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldChecks, opts...).ToFunc()
 }
 
+// ByBackfillPage orders the results by the backfill_page field.
+func ByBackfillPage(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBackfillPage, opts...).ToFunc()
+}
+
+// ByBackfillDone orders the results by the backfill_done field.
+func ByBackfillDone(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBackfillDone, opts...).ToFunc()
+}
+
+// ByJavdbBackfillPage orders the results by the javdb_backfill_page field.
+func ByJavdbBackfillPage(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldJavdbBackfillPage, opts...).ToFunc()
+}
+
+// ByJavdbBackfillDone orders the results by the javdb_backfill_done field.
+func ByJavdbBackfillDone(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldJavdbBackfillDone, opts...).ToFunc()
+}
+
+// ByBackfillRetryAt orders the results by the backfill_retry_at field.
+func ByBackfillRetryAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBackfillRetryAt, opts...).ToFunc()
+}
+
+// ByJavdbResolved orders the results by the javdb_resolved field.
+func ByJavdbResolved(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldJavdbResolved, opts...).ToFunc()
+}
+
 // ByError orders the results by the error field.
 func ByError(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldError, opts...).ToFunc()
+}
+
+// ByAutoDownloadState orders the results by the auto_download_state field.
+func ByAutoDownloadState(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAutoDownloadState, opts...).ToFunc()
+}
+
+// ByAutoDownloadOrigin orders the results by the auto_download_origin field.
+func ByAutoDownloadOrigin(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAutoDownloadOrigin, opts...).ToFunc()
+}
+
+// ByAutoDownloadNextAt orders the results by the auto_download_next_at field.
+func ByAutoDownloadNextAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAutoDownloadNextAt, opts...).ToFunc()
+}
+
+// ByAutoDownloadAttempts orders the results by the auto_download_attempts field.
+func ByAutoDownloadAttempts(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAutoDownloadAttempts, opts...).ToFunc()
+}
+
+// ByAutoDownloadError orders the results by the auto_download_error field.
+func ByAutoDownloadError(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAutoDownloadError, opts...).ToFunc()
 }

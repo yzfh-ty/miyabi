@@ -9,17 +9,36 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
+
+func TestJWTRequiresExpectedIdentity(t *testing.T) {
+	signingKey := make([]byte, 32)
+	for _, identity := range []struct{ issuer, subject string }{
+		{"", jwtSubject}, {jwtIssuer, ""}, {"other", jwtSubject}, {jwtIssuer, "other"},
+	} {
+		signed, err := signToken(signingKey, jwt.RegisteredClaims{
+			Issuer: identity.issuer, Subject: identity.subject, ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyToken(signingKey, signed); err == nil {
+			t.Error("expected identity mismatch to be rejected")
+		}
+	}
+}
 
 func TestJWT_SignAndVerify(t *testing.T) {
 	secret := []byte("super-secret-key-32-bytes-long!")
 	now := time.Now().Unix()
 
-	claims := jwtClaims{
+	claims := jwt.RegisteredClaims{
 		Subject:   "admin",
 		Issuer:    "miyabi",
-		IssuedAt:  now,
-		ExpiresAt: now + 3600,
+		IssuedAt:  jwt.NewNumericDate(time.Unix(now, 0)),
+		ExpiresAt: jwt.NewNumericDate(time.Unix(now+3600, 0)),
 	}
 
 	token, err := signToken(secret, claims)
@@ -47,8 +66,8 @@ func TestJWT_SignAndVerify(t *testing.T) {
 	if verified.Issuer != "miyabi" {
 		t.Errorf("expected issuer 'miyabi', got %s", verified.Issuer)
 	}
-	if verified.ExpiresAt != claims.ExpiresAt {
-		t.Errorf("expected expires_at %d, got %d", claims.ExpiresAt, verified.ExpiresAt)
+	if verified.ExpiresAt == nil || verified.ExpiresAt.Unix() != claims.ExpiresAt.Unix() {
+		t.Errorf("expected expires_at %d, got %v", claims.ExpiresAt.Unix(), verified.ExpiresAt)
 	}
 }
 
@@ -56,11 +75,11 @@ func TestJWT_ExpiredToken(t *testing.T) {
 	secret := []byte("secret")
 	now := time.Now().Unix()
 
-	claims := jwtClaims{
+	claims := jwt.RegisteredClaims{
 		Subject:   "admin",
 		Issuer:    "miyabi",
-		IssuedAt:  now - 7200,
-		ExpiresAt: now - 3600, // Expired 1 hour ago
+		IssuedAt:  jwt.NewNumericDate(time.Unix(now-7200, 0)),
+		ExpiresAt: jwt.NewNumericDate(time.Unix(now-3600, 0)), // Expired 1 hour ago
 	}
 
 	token, err := signToken(secret, claims)
@@ -76,9 +95,9 @@ func TestJWT_ExpiredToken(t *testing.T) {
 
 func TestJWT_TamperedSignature(t *testing.T) {
 	secret := []byte("secret")
-	claims := jwtClaims{
+	claims := jwt.RegisteredClaims{
 		Subject:   "admin",
-		ExpiresAt: time.Now().Unix() + 3600,
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
 	}
 
 	token, err := signToken(secret, claims)
@@ -95,9 +114,9 @@ func TestJWT_TamperedSignature(t *testing.T) {
 
 func TestJWT_TamperedPayload(t *testing.T) {
 	secret := []byte("secret")
-	claims := jwtClaims{
+	claims := jwt.RegisteredClaims{
 		Subject:   "admin",
-		ExpiresAt: time.Now().Unix() + 3600,
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
 	}
 
 	token, err := signToken(secret, claims)
@@ -117,9 +136,9 @@ func TestJWT_WrongSecret(t *testing.T) {
 	secret1 := []byte("secret1")
 	secret2 := []byte("secret2")
 
-	claims := jwtClaims{
+	claims := jwt.RegisteredClaims{
 		Subject:   "admin",
-		ExpiresAt: time.Now().Unix() + 3600,
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
 	}
 
 	token, err := signToken(secret1, claims)
@@ -153,13 +172,13 @@ func TestJWT_LegacyTokenRemainsValid(t *testing.T) {
 	secret := []byte("secret")
 	now := time.Now().Unix()
 
-	// Reproduce the signing input of the previous implementation so tokens
-	// issued before the switch to golang-jwt keep working.
-	payload, err := json.Marshal(jwtClaims{
+	// Sign a token with the legacy claim fields directly, bypassing the current
+	// signer, so tokens issued before the switch to golang-jwt keep working.
+	payload, err := json.Marshal(jwt.RegisteredClaims{
 		Subject:   "admin",
 		Issuer:    "miyabi",
-		IssuedAt:  now,
-		ExpiresAt: now + 3600,
+		IssuedAt:  jwt.NewNumericDate(time.Unix(now, 0)),
+		ExpiresAt: jwt.NewNumericDate(time.Unix(now+3600, 0)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +193,8 @@ func TestJWT_LegacyTokenRemainsValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy token rejected: %v", err)
 	}
-	if verified.Subject != "admin" || verified.Issuer != "miyabi" || verified.ExpiresAt != now+3600 {
+	if verified.Subject != "admin" || verified.Issuer != "miyabi" ||
+		verified.ExpiresAt == nil || verified.ExpiresAt.Unix() != now+3600 {
 		t.Fatalf("unexpected legacy claims: %+v", verified)
 	}
 }

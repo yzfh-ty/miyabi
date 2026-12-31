@@ -2,16 +2,15 @@ package providers
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/htmlx"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/netx"
 	"golang.org/x/net/html"
@@ -29,9 +28,11 @@ func NewJav321(proxy *netx.ProxyManager) *Jav321 {
 
 func (*Jav321) ID() string { return "jav321" }
 
-const jav321UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
-
-var jav321Star = regexp.MustCompile(`/star/([0-9]+)`)
+var (
+	jav321StarHref   = regexp.MustCompile(`/star/([0-9]+)`)
+	jav321GenreHref  = regexp.MustCompile(`/genre/([0-9]+)`)
+	jav321SeriesHref = regexp.MustCompile(`/series/([0-9]+)`)
+)
 
 // Supports mirrors the JavBus aggregator: any catalogue number except the FC2
 // and HEYZO families, which dedicated sources handle.
@@ -60,43 +61,44 @@ func (s *Jav321) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMe
 // /video/<id> URL it redirects to. No redirect with a /video target means the
 // site has no such entry.
 func (s *Jav321) resolveDetailURL(ctx context.Context, keyword string) (string, error) {
-	if err := s.admit(ctx); err != nil {
-		return "", err
-	}
 	form := url.Values{"sn": {keyword}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+"search", strings.NewReader(form.Encode()))
+	request := s.request(http.MethodPost, s.base+"search", []byte(form.Encode()), http.Header{
+		"Content-Type": {"application/x-www-form-urlencoded"},
+		"Referer":      {s.base},
+	})
+	// Read the redirect without following it; the shared client follows by default.
+	response, err := s.fetch.Do(ctx, request, netx.Call{
+		NoRedirect: true,
+		Status: func(response *netx.Response) error {
+			switch response.StatusCode {
+			case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+				return netx.ErrSkipBody
+			default:
+				// Rate limiting and server errors must feed the shared cooldown (honouring
+				// Retry-After) instead of being cached as a plain miss.
+				if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= http.StatusInternalServerError {
+					return netx.StatusError("metadata", response.StatusCode, response.Header)
+				}
+				return metadata.ErrNotFound
+			}
+		},
+	})
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", jav321UserAgent)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Referer", s.base)
-
-	// Read the redirect without following it; the shared client follows by default.
-	redirectless := *s.http
-	redirectless.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := redirectless.Do(req)
-	if err != nil {
-		return "", s.failed(err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-
-	switch resp.StatusCode {
+	switch response.StatusCode {
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 	default:
-		// Rate limiting and server errors must feed the shared cooldown (honouring
-		// Retry-After) instead of being cached as a plain miss.
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-			return "", s.failed(&domain.HTTPError{Source: "metadata", StatusCode: resp.StatusCode, RetryAfter: domain.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())})
+		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= http.StatusInternalServerError {
+			return "", netx.StatusError("metadata", response.StatusCode, response.Header)
 		}
 		return "", metadata.ErrNotFound
 	}
-	loc := resp.Header.Get("Location")
+	loc := response.Header.Get("Location")
 	if loc == "" {
 		return "", metadata.ErrNotFound
 	}
-	target := absolute(s.base, loc)
+	target := htmlx.Absolute(s.base, loc)
 	u, err := url.Parse(target)
 	if err != nil || u.Scheme != "https" || !jav321Host(u.Hostname()) || !strings.HasPrefix(u.Path, "/video/") {
 		return "", metadata.ErrNotFound
@@ -113,7 +115,7 @@ func parseJav321(body, base, code string) (domain.MovieMetadata, error) {
 	if number == "" || !codeid.IsEquivalent(number, code) {
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
-	title := text(tag(doc, "h3"))
+	title := jav321Title(doc)
 	if title == "" {
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
@@ -123,8 +125,9 @@ func parseJav321(body, base, code string) (domain.MovieMetadata, error) {
 		Title:       title,
 		OriginTitle: title,
 		ReleaseDate: releaseDate(trimColon(jav321Field(doc, "配信開始日"))),
-		Duration:    integer(trimColon(jav321Field(doc, "収録時間"))),
+		Duration:    htmlx.IntegerPrefix(trimColon(jav321Field(doc, "収録時間"))),
 		Actors:      jav321Actors(doc, base),
+		Tags:        jav321Tags(doc, base),
 		Sources:     []domain.SourceID{{Provider: "jav321", ID: code}},
 	}
 	if value, err := strconv.ParseFloat(trimColon(jav321Field(doc, "平均評価")), 64); err == nil && value > 0 && value <= 5 {
@@ -132,6 +135,9 @@ func parseJav321(body, base, code string) (domain.MovieMetadata, error) {
 	}
 	if name, id := jav321Maker(doc); name != "" {
 		m.Maker = &domain.Maker{Provider: "jav321", ID: id, Name: name}
+	}
+	if series := jav321Series(doc, base); series != nil {
+		m.Series = series
 	}
 
 	images := jav321Images(doc, base)
@@ -151,7 +157,7 @@ func parseJav321(body, base, code string) (domain.MovieMetadata, error) {
 
 // jav321Field returns the text that follows a <b> label such as 品番.
 func jav321Field(doc *html.Node, label string) string {
-	for _, b := range nodes(doc, func(n *html.Node) bool { return n.Data == "b" && strings.Contains(text(n), label) }) {
+	for _, b := range htmlx.Nodes(doc, func(n *html.Node) bool { return n.Data == "b" && strings.Contains(htmlx.TextSkippingHidden(n), label) }) {
 		for s := b.NextSibling; s != nil; s = s.NextSibling {
 			if s.Type == html.TextNode {
 				if t := strings.TrimSpace(s.Data); t != "" {
@@ -159,7 +165,7 @@ func jav321Field(doc *html.Node, label string) string {
 				}
 			}
 			if s.Type == html.ElementNode {
-				if t := text(s); t != "" {
+				if t := htmlx.TextSkippingHidden(s); t != "" {
 					return t
 				}
 			}
@@ -169,10 +175,12 @@ func jav321Field(doc *html.Node, label string) string {
 }
 
 func jav321Maker(doc *html.Node) (name, id string) {
-	for _, b := range nodes(doc, func(n *html.Node) bool { return n.Data == "b" && strings.Contains(text(n), "メーカー") }) {
+	for _, b := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "b" && strings.Contains(htmlx.TextSkippingHidden(n), "メーカー")
+	}) {
 		for s := b.NextSibling; s != nil; s = s.NextSibling {
-			if s.Type == html.ElementNode && s.Data == "a" && strings.Contains(attr(s, "href"), "/company") {
-				name = text(s)
+			if s.Type == html.ElementNode && s.Data == "a" && strings.Contains(htmlx.Attr(s, "href"), "/company") {
+				name = htmlx.TextSkippingHidden(s)
 				if name == "" {
 					return "", ""
 				}
@@ -183,14 +191,34 @@ func jav321Maker(doc *html.Node) (name, id string) {
 	return "", ""
 }
 
+// jav321Title reads the work title from h3, skipping the <small> suffix that
+// repeats the catalogue number and performers.
+func jav321Title(doc *html.Node) string {
+	h3 := htmlx.Tag(doc, "h3")
+	if h3 == nil {
+		return ""
+	}
+	var parts []string
+	for child := h3.FirstChild; child != nil; child = child.NextSibling {
+		if child.Type == html.ElementNode && child.Data == "small" {
+			continue
+		}
+		if text := htmlx.TextSkippingHidden(child); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// jav321Actors collects the performer links under the 出演者 label.
 func jav321Actors(doc *html.Node, base string) []domain.Actor {
 	var actors []domain.Actor
 	seen := make(map[string]bool)
-	for _, a := range nodes(doc, func(n *html.Node) bool {
-		return n.Data == "a" && strings.Contains(attr(n, "href"), "/star/")
+	for _, a := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "a" && strings.Contains(htmlx.Attr(n, "href"), "/star/")
 	}) {
-		name := text(a)
-		parts := jav321Star.FindStringSubmatch(pathOf(absolute(base, attr(a, "href"))))
+		name := htmlx.TextSkippingHidden(a)
+		parts := jav321StarHref.FindStringSubmatch(pathOf(htmlx.Absolute(base, htmlx.Attr(a, "href"))))
 		if parts == nil || name == "" || seen[parts[1]] {
 			continue
 		}
@@ -200,6 +228,59 @@ func jav321Actors(doc *html.Node, base string) []domain.Actor {
 	return actors
 }
 
+// jav321Tags collects the genre links that follow the ジャンル label, stopping at
+// the next label or line break.
+func jav321Tags(doc *html.Node, base string) []domain.Tag {
+	var tags []domain.Tag
+	seen := make(map[string]bool)
+	for _, b := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "b" && strings.Contains(htmlx.TextSkippingHidden(n), "ジャンル")
+	}) {
+		for s := b.NextSibling; s != nil; s = s.NextSibling {
+			if s.Type == html.ElementNode && (s.Data == "b" || s.Data == "br") {
+				break
+			}
+			if s.Type != html.ElementNode || s.Data != "a" {
+				continue
+			}
+			name := htmlx.TextSkippingHidden(s)
+			parts := jav321GenreHref.FindStringSubmatch(pathOf(htmlx.Absolute(base, htmlx.Attr(s, "href"))))
+			if parts == nil || name == "" || seen[parts[1]] {
+				continue
+			}
+			seen[parts[1]] = true
+			tags = append(tags, domain.Tag{Provider: "jav321", ID: parts[1], Name: name})
+		}
+	}
+	return tags
+}
+
+// jav321Series reads the series link under the シリーズ label.
+func jav321Series(doc *html.Node, base string) *domain.Series {
+	for _, b := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "b" && strings.Contains(htmlx.TextSkippingHidden(n), "シリーズ")
+	}) {
+		for s := b.NextSibling; s != nil; s = s.NextSibling {
+			if s.Type == html.ElementNode && (s.Data == "b" || s.Data == "br") {
+				break
+			}
+			if s.Type != html.ElementNode || s.Data != "a" {
+				continue
+			}
+			name := htmlx.TextSkippingHidden(s)
+			if name == "" {
+				continue
+			}
+			id := name
+			if parts := jav321SeriesHref.FindStringSubmatch(pathOf(htmlx.Absolute(base, htmlx.Attr(s, "href")))); parts != nil {
+				id = parts[1]
+			}
+			return &domain.Series{Provider: "jav321", ID: id, Name: name}
+		}
+	}
+	return nil
+}
+
 // jav321Images reads the work's cover and sample screenshots from
 // div.col-xs-12.col-md-12 > p > a > img. The img src points at pics.dmm.co.jp
 // over plain http; the site mirrors the same path under its own https host, so
@@ -207,13 +288,13 @@ func jav321Actors(doc *html.Node, base string) []domain.Actor {
 func jav321Images(doc *html.Node, base string) []string {
 	var images []string
 	seen := make(map[string]bool)
-	for _, div := range nodes(doc, func(n *html.Node) bool {
-		return n.Data == "div" && hasClass(n, "col-xs-12") && hasClass(n, "col-md-12")
+	for _, div := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "div" && htmlx.HasClass(n, "col-xs-12") && htmlx.HasClass(n, "col-md-12")
 	}) {
-		for _, p := range nodes(div, func(n *html.Node) bool { return n.Data == "p" }) {
-			for _, a := range nodes(p, func(n *html.Node) bool { return n.Data == "a" }) {
-				for _, img := range nodes(a, func(n *html.Node) bool { return n.Data == "img" }) {
-					mirror := jav321Mirror(base, attr(img, "src"))
+		for _, p := range htmlx.Nodes(div, func(n *html.Node) bool { return n.Data == "p" }) {
+			for _, a := range htmlx.Nodes(p, func(n *html.Node) bool { return n.Data == "a" }) {
+				for _, img := range htmlx.Nodes(a, func(n *html.Node) bool { return n.Data == "img" }) {
+					mirror := jav321Mirror(base, htmlx.Attr(img, "src"))
 					if mirror == "" || seen[mirror] {
 						continue
 					}
@@ -230,8 +311,8 @@ func jav321Mirror(base, src string) string {
 	if src == "" {
 		return ""
 	}
-	u, err := url.Parse(absolute(base, src))
-	if err != nil || (u.Hostname() != "" && u.Hostname() != "dmm.co.jp" && !strings.HasSuffix(u.Hostname(), ".dmm.co.jp") && !jav321Host(u.Hostname())) {
+	u, err := url.Parse(htmlx.Absolute(base, src))
+	if err != nil || (u.Hostname() != "" && !hostMatches(u.Hostname(), "dmm.co.jp", "jav321.com")) {
 		return ""
 	}
 	path := u.Path
@@ -245,7 +326,7 @@ func jav321Mirror(base, src string) string {
 }
 
 func jav321Host(host string) bool {
-	return host == "jav321.com" || strings.HasSuffix(host, ".jav321.com")
+	return hostMatches(host, "jav321.com")
 }
 
 func trimColon(value string) string {

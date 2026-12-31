@@ -2,21 +2,35 @@ package library
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/task"
+	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
 func TestRetryScanPreservesCheckpointAndSource(t *testing.T) {
 	lib, parent, _ := libraryFixture(t)
 	ctx := t.Context()
+	input := domain.ScanPayload{
+		ScanID: "resume-marker",
+		Source: domain.LibrarySource{AccountID: "100", Directory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"}},
+		Scan:   domain.ScanProgress{Stage: "scanning", FilesScanned: 7},
+	}
+	checkpoint, err := tasks.EncodePayload(input)
+	if err != nil {
+		t.Fatal(err)
+	}
 	record := lib.database.Task.GetX(ctx, parent.ID)
-	checkpoint := json.RawMessage(`{"scan_id":"resume-marker","checkpoint":"[{\"id\":\"20\"}]","scan":{"stage":"scanning","files_scanned":7},"source":{"account_id":"100","directory":{"id":"10","path":"/Movies"}}}`)
 	record.Update().SetPayload(checkpoint).SetStatus(task.StatusFailed).SetRetryCount(3).SetError("fixture failure").ExecX(ctx)
+	if err := scan.SaveScanCheckpoint(ctx, lib.database, record.ID, input, []scan.Directory{{ID: "20", Path: "/Movies/20"}}); err != nil {
+		t.Fatal(err)
+	}
 	info, err := lib.RetryTask(ctx, record.ID)
 	if err != nil || info.ID != record.ID || info.Status != "queued" {
 		t.Fatalf("retry = %+v, %v", info, err)
@@ -24,6 +38,10 @@ func TestRetryScanPreservesCheckpointAndSource(t *testing.T) {
 	saved := lib.database.Task.GetX(ctx, record.ID)
 	if string(saved.Payload) != string(checkpoint) || saved.Error != nil || saved.Progress != 0 || saved.RetryCount != 0 || saved.RetryAt != nil {
 		t.Fatalf("checkpoint changed: %+v", saved)
+	}
+	remaining, err := scan.LoadScanCheckpoint(ctx, lib.database, record.ID)
+	if err != nil || len(remaining) != 1 || remaining[0].ID != "20" {
+		t.Fatalf("retry dropped the scan checkpoint: %+v, %v", remaining, err)
 	}
 	if _, err := lib.RetryTask(ctx, record.ID); !domain.IsKind(err, domain.KindConflict) {
 		t.Fatalf("active scan was retried: %v", err)
@@ -113,6 +131,105 @@ func TestLargeSharedWorkflowAvoidsSQLiteParameterLimit(t *testing.T) {
 	info, err := lib.RetryTask(ctx, parent.ID)
 	if err != nil || info.Scan.MetadataTotal != 1 || info.Status != "queued" {
 		t.Fatalf("large shared workflow: %+v %v", info, err)
+	}
+}
+
+func TestRetryTaskResetsFailedMovieStatusForRetriedChildren(t *testing.T) {
+	lib, parent, _ := libraryFixture(t)
+	ctx := t.Context()
+	lib.database.Task.UpdateOneID(parent.ID).SetStatus(task.StatusDone).ExecX(ctx)
+	failedFilm := lib.database.Movie.Create().SetCode("ABP-001").SetScrapeStatus(movie.ScrapeStatusFailed).SaveX(ctx)
+	doneFilm := lib.database.Movie.Create().SetCode("ABP-002").SetScrapeStatus(movie.ScrapeStatusDone).SaveX(ctx)
+	for _, movieID := range []int{failedFilm.ID, doneFilm.ID} {
+		body, err := tasks.EncodePayload(map[string]any{"scan_task_id": parent.ID, "movie_id": movieID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib.database.Task.Create().SetType("scrape").SetStatus(task.StatusFailed).SetPayload(body).SaveX(ctx)
+	}
+	if _, err := lib.RetryTask(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := lib.database.Movie.GetX(ctx, failedFilm.ID).ScrapeStatus; got != movie.ScrapeStatusPending {
+		t.Fatalf("failed movie status = %s, want pending", got)
+	}
+	if got := lib.database.Movie.GetX(ctx, doneFilm.ID).ScrapeStatus; got != movie.ScrapeStatusDone {
+		t.Fatalf("completed movie status = %s, want done", got)
+	}
+}
+
+func TestRetryTaskBatchesManyFailedChildren(t *testing.T) {
+	lib, parent, _ := libraryFixture(t)
+	ctx := t.Context()
+	lib.database.Task.UpdateOneID(parent.ID).SetStatus(task.StatusDone).ExecX(ctx)
+	const total = retryUpdateBatch + 50
+	builders := make([]*ent.TaskCreate, 0, total)
+	for i := range total {
+		film := lib.database.Movie.Create().
+			SetCode(fmt.Sprintf("BATCH-%04d", i)).
+			SetScrapeStatus(movie.ScrapeStatusFailed).
+			SaveX(ctx)
+		body, err := tasks.EncodePayload(map[string]any{"scan_task_id": parent.ID, "movie_id": film.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		builders = append(builders, lib.database.Task.Create().
+			SetType("scrape").SetStatus(task.StatusFailed).SetPayload(body))
+	}
+	if err := lib.database.Task.CreateBulk(builders...).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.RetryTask(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if queued := lib.database.Task.Query().Where(task.TypeEQ("scrape"), task.StatusEQ(task.StatusQueued)).CountX(ctx); queued != total {
+		t.Fatalf("queued children = %d, want %d", queued, total)
+	}
+	if pending := lib.database.Movie.Query().Where(movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).CountX(ctx); pending != total {
+		t.Fatalf("pending movies = %d, want %d", pending, total)
+	}
+}
+
+func BenchmarkListTasksHistory(b *testing.B) {
+	lib, parent, input := libraryFixture(b)
+	ctx := b.Context()
+	body, err := tasks.EncodePayload(map[string]int{"scan_task_id": parent.ID})
+	if err != nil {
+		b.Fatal(err)
+	}
+	child := lib.database.Task.Create().SetType("scrape").SetStatus(task.StatusDone).SetPayload(body).SaveX(ctx)
+	lib.database.Task.UpdateOneID(parent.ID).SetStatus(task.StatusDone).ExecX(ctx)
+	input.ReusedTasks = []int{child.ID}
+	shared, err := tasks.EncodePayload(input)
+	if err != nil {
+		b.Fatal(err)
+	}
+	lib.database.Task.Create().SetType("scan").SetStatus(task.StatusDone).SetPayload(shared).ExecX(ctx)
+	input.ReusedTasks = nil
+	history, err := tasks.EncodePayload(input)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for range 100 {
+		batch := make([]*ent.TaskCreate, 100)
+		for i := range batch {
+			batch[i] = lib.database.Task.Create().SetType("scan").SetStatus(task.StatusDone).SetPayload(history)
+		}
+		lib.database.Task.CreateBulk(batch...).ExecX(ctx)
+	}
+	for _, tc := range []struct {
+		status task.Status
+		want   int
+	}{{task.StatusDone, 20}, {task.StatusRunning, 22}} {
+		b.Run(string(tc.status), func(b *testing.B) {
+			child.Update().SetStatus(tc.status).ExecX(ctx)
+			for b.Loop() {
+				infos, err := lib.ListTasks(ctx)
+				if err != nil || len(infos) != tc.want {
+					b.Fatalf("tasks=%d want=%d err=%v", len(infos), tc.want, err)
+				}
+			}
+		})
 	}
 }
 

@@ -29,12 +29,13 @@ const Toaster = ({ ...props }: ToasterProps) => {
           '--normal-bg': 'var(--popover)',
           '--normal-text': 'var(--popover-foreground)',
           '--normal-border': 'var(--border)',
-          '--border-radius': 'var(--radius)'
+          '--border-radius': 'var(--radius-xl)'
         } as React.CSSProperties
       }
       toastOptions={{
+        closeButtonAriaLabel: '关闭通知',
         classNames: {
-          toast: 'rounded-2xl! p-3!',
+          toast: 'rounded-xl! p-3!',
           title: 'truncate',
           description: 'text-xs'
         }

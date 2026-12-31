@@ -17,7 +17,7 @@ func TestDisconnectAccountRemovesLibraryData(t *testing.T) {
 	d, _ := mountedTestDrive(t)
 	ctx := t.Context()
 	exportDir := t.TempDir()
-	d.SetExportCleanup(export.NewManager(export.Config{EmbyDir: exportDir, PublicURL: "http://localhost"}), nil)
+	d.SetExportDir(func() string { return exportDir })
 
 	actorRecord := d.database.Actor.Create().
 		SetProvider("fanza").SetSourceID("actor-1").SetName("Actor").SaveX(ctx)
@@ -47,23 +47,8 @@ func TestDisconnectAccountRemovesLibraryData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	shared := d.database.Movie.Create().SetCode("SHARED-001").SaveX(ctx)
-	for _, src := range []struct{ account, id string }{{testSource.AccountID, "stale"}, {"other-account", "active"}} {
-		d.database.File.Create().SetFileID(src.id).SetName("same.mp4").SetSize(1).SetAccountID(src.account).SetMovieID(shared.ID).ExecX(ctx)
-	}
-	sharedDir := export.EmbyMovieDir(exportDir, shared.Code)
-	if err := os.MkdirAll(sharedDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(sharedDir, "SHARED-001.strm")
-	if err := os.WriteFile(link, export.STRMContent("http://local", "stale", ""), 0644); err != nil {
-		t.Fatal(err)
-	}
 	if err := d.DisconnectAccount(ctx, testSource.AccountID); err != nil {
 		t.Fatal(err)
-	}
-	if body, err := os.ReadFile(link); err != nil || export.ParseSTRMFileID(string(body)) != "active" {
-		t.Fatal("surviving movie lost playback", err)
 	}
 	if d.database.Movie.Query().Where(movie.IDEQ(owned.ID)).ExistX(ctx) {
 		t.Fatal("owned movie survived disconnect")

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/export"
+	"github.com/ppxb/miyabi/internal/settings"
 )
 
 func TestConstructorRestoresExportConfigAndInjectsScanScheduler(t *testing.T) {
@@ -22,30 +23,111 @@ func TestConstructorRestoresExportConfigAndInjectsScanScheduler(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	saved := Config{LocalDir: t.TempDir(), PublicURL: "http://saved.example"}
+	saved := Config{LocalDir: t.TempDir()}
 	if err := database.SaveSetting(ctx, store.Client, SettingKey, saved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := settings.SaveServer(ctx, store.Client, settings.Server{PublicURL: "http://saved.example"}); err != nil {
 		t.Fatal(err)
 	}
 	mgr := export.NewManager(export.Config{EmbyDir: t.TempDir(), PublicURL: "http://default.example", STRMToken: "playback-token"})
 	var scheduled []export.Config
-	svc, err := NewService(ctx, store.Client, Config{LocalDir: mgr.Config().EmbyDir, PublicURL: mgr.Config().PublicURL}, Dependencies{
+	svc, err := NewService(ctx, store.Client, Config{LocalDir: mgr.Config().EmbyDir}, Dependencies{
 		ExportManager:     mgr,
+		DefaultPublicURL:  mgr.Config().PublicURL,
 		ScheduleLocalScan: func(context.Context) error { scheduled = append(scheduled, mgr.Config()); return nil },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer svc.Close()
-	want := export.Config{EmbyDir: saved.LocalDir, PublicURL: saved.PublicURL, STRMToken: "playback-token"}
+	want := export.Config{EmbyDir: saved.LocalDir, PublicURL: "http://saved.example", STRMToken: "playback-token"}
 	if got := mgr.Config(); got != want {
 		t.Fatalf("constructor returned with stale export config: %+v", got)
 	}
 	want.EmbyDir = t.TempDir()
-	if err := svc.UpdateConfig(ctx, Config{LocalDir: want.EmbyDir, PublicURL: want.PublicURL}); err != nil {
+	if err := svc.UpdateConfig(ctx, Config{LocalDir: want.EmbyDir}); err != nil {
 		t.Fatal(err)
 	}
 	if len(scheduled) != 1 || scheduled[0] != want {
 		t.Fatalf("scheduler saw incomplete dependencies or stale configuration: %+v", scheduled)
+	}
+}
+
+func TestConstructorMigratesLegacyPublicURL(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := database.SaveSetting(ctx, store.Client, SettingKey, legacyPublicURLConfig{PublicURL: "http://legacy.example"}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := export.NewManager(export.Config{EmbyDir: t.TempDir(), PublicURL: "http://default.example"})
+	svc, err := NewService(ctx, store.Client, Config{LocalDir: mgr.Config().EmbyDir}, Dependencies{
+		ExportManager:    mgr,
+		DefaultPublicURL: "http://default.example",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	if svc.PublicURL() != "http://legacy.example" || mgr.Config().PublicURL != "http://legacy.example" {
+		t.Fatalf("public url = %q, export = %q", svc.PublicURL(), mgr.Config().PublicURL)
+	}
+	serverCfg, found, err := settings.LoadServer(ctx, store.Client)
+	if err != nil || !found || serverCfg.PublicURL != "http://legacy.example" {
+		t.Fatalf("migrated setting = %+v, found = %v, err = %v", serverCfg, found, err)
+	}
+	effective, err := svc.UpdatePublicURL(ctx, "")
+	if err != nil || effective != "http://default.example" || svc.PublicURL() != "http://default.example" {
+		t.Fatalf("reset public url = %q, err = %v", effective, err)
+	}
+}
+
+func TestUpdateConfigCancelsRewriteBeforeWaitingForExportLock(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := Config{LocalDir: t.TempDir()}
+	mgr := export.NewManager(export.Config{})
+	svc, err := NewService(ctx, store.Client, cfg, Dependencies{
+		ExportManager:    mgr,
+		DefaultPublicURL: "http://original.example",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	previous, cancel := context.WithCancel(ctx)
+	defer cancel()
+	svc.rewriteCancel = cancel
+	locked := make(chan struct{})
+	released := make(chan error, 1)
+	go func() {
+		released <- mgr.WithConfig(func(export.Config) error {
+			close(locked)
+			select {
+			case <-previous.Done():
+				return nil
+			case <-time.After(3 * time.Second):
+				return context.DeadlineExceeded
+			}
+		})
+	}()
+	<-locked
+	if err := svc.UpdateConfig(ctx, cfg); err != nil || previous.Err() != nil {
+		t.Fatalf("unchanged export interrupted rewrite: %v", err)
+	}
+	if _, err := svc.UpdatePublicURL(ctx, "http://latest.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-released; err != nil || mgr.Config().PublicURL != "http://latest.example" {
+		t.Fatalf("rewrite was not canceled before updating export config: %v", err)
 	}
 }
 
@@ -58,7 +140,7 @@ func TestSwitchLocalDirectoryRewritesSTRMWithoutChangingPublicURL(t *testing.T) 
 	defer store.Close()
 	oldRoot, newRoot := t.TempDir(), t.TempDir()
 	mgr := export.NewManager(export.Config{EmbyDir: oldRoot, PublicURL: "http://current.example", STRMToken: "current-token"})
-	svc, err := NewService(ctx, store.Client, Config{LocalDir: oldRoot, PublicURL: mgr.Config().PublicURL}, Dependencies{ExportManager: mgr})
+	svc, err := NewService(ctx, store.Client, Config{LocalDir: oldRoot}, Dependencies{ExportManager: mgr})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +151,7 @@ func TestSwitchLocalDirectoryRewritesSTRMWithoutChangingPublicURL(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	if err := svc.UpdateConfig(ctx, Config{LocalDir: newRoot, PublicURL: mgr.Config().PublicURL}); err != nil {
+	if err := svc.UpdateConfig(ctx, Config{LocalDir: newRoot}); err != nil {
 		t.Fatal(err)
 	}
 	want := export.STRMContent("http://current.example", "123", "current-token")
@@ -135,6 +217,17 @@ func TestEmbyConfig_Normalize(t *testing.T) {
 	}
 
 	// Disabled does not require URL or key
+	for _, address := range []string{"ftp://example.org", "http://:8096", "example.org"} {
+		invalid := cfg
+		invalid.ServerURL = address
+		if err := invalid.Normalize(); err == nil {
+			t.Errorf("save accepted invalid address %q", address)
+		}
+		invalid.Enabled = false
+		if _, err := new(Service).Test(t.Context(), invalid); err == nil {
+			t.Errorf("test accepted invalid address %q", address)
+		}
+	}
 	disabled := Config{Enabled: false}
 	if err := disabled.Normalize(); err != nil {
 		t.Errorf("expected no error for disabled config, got %v", err)
@@ -142,6 +235,20 @@ func TestEmbyConfig_Normalize(t *testing.T) {
 }
 
 func TestEmbyService_TranslatePath(t *testing.T) {
+	root, err := filepath.Abs("data/emby")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := translatePath(root, "data/emby", "/media/"); got != "/media" {
+		t.Errorf("mapped root = %q", got)
+	}
+	if got := translatePath("data/emby/movie", root, "/"); got != "/movie" {
+		t.Errorf("mapped relative file = %q", got)
+	}
+	if filepath.Separator == '\\' && translatePath(`D:\movies\file`, `C:\movies`, "/media") != "" {
+		t.Error("mapped a file from another volume")
+	}
+
 	// Standard relative inside localDir
 	got := translatePath("/app/data/emby/IPX/IPX-123", "/app/data/emby", "/media")
 	if got != "/media/IPX/IPX-123" {
@@ -226,20 +333,6 @@ func TestEmbyService_Ping(t *testing.T) {
 	_, err = svc.Test(context.Background(), Config{ServerURL: server.URL, APIKey: "wrong-token"})
 	if err == nil {
 		t.Error("expected unauthorized error for invalid token")
-	}
-}
-
-func TestTranslatePathToWindowsEmby(t *testing.T) {
-	const local = "/app/data/emby"
-	for _, tc := range []struct{ local, target, want string }{
-		{local + "/IPX/IPX-123", `D:\Movies`, "D:/Movies/IPX/IPX-123"},
-		{local + "/IPX/IPX-123", `\\EmbyServer\Movies`, "//EmbyServer/Movies/IPX/IPX-123"},
-		{local, `D:\`, "D:/"},
-		{local, "/", "/"},
-	} {
-		if got := translatePath(tc.local, local, tc.target); got != tc.want {
-			t.Errorf("translate %q: got %q, want %q", tc.target, got, tc.want)
-		}
 	}
 }
 

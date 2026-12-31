@@ -3,7 +3,6 @@ package javdb
 import (
 	"context"
 	"errors"
-	"net/url"
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -17,15 +16,6 @@ func (c *Client) Magnets(ctx context.Context, movieID string) ([]domain.Magnet, 
 	movieID = strings.TrimSpace(movieID)
 	if movieID == "" {
 		return nil, errors.New("JavDB movie ID is required")
-	}
-	if token, _ := c.categorySession.Load().(string); token != "" {
-		var data wireMagnetsData
-		if err := c.accountJSON(ctx, "/api/v4/movies/"+url.PathEscape(movieID)+"/magnets", nil, &data, token); err == nil && len(data.Magnets) > 0 {
-			return magnetsFromWire(data.Magnets), nil
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 	}
 	detail, err := c.movieDetailFromWeb(ctx, movieID, true)
 	if err != nil {
@@ -48,25 +38,4 @@ func (s *MagnetSource) Find(ctx context.Context, ref domain.MovieRef) ([]domain.
 		return nil, magnet.ErrSkipped
 	}
 	return s.client.Magnets(ctx, ref.JavdbID)
-}
-
-func magnetsFromWire(items []wireMagnet) []domain.Magnet {
-	magnets := make([]domain.Magnet, 0, len(items))
-	for _, item := range items {
-		hash := strings.ToLower(strings.TrimSpace(item.Hash))
-		if hash == "" {
-			continue
-		}
-		magnets = append(magnets, domain.Magnet{
-			Hash:        hash,
-			Name:        item.Name,
-			Size:        item.SizeMiB << 20,
-			HasSubtitle: item.CNSub,
-			HD:          item.HD,
-			FilesCount:  item.FilesCount,
-			CreatedAt:   item.CreatedAt,
-			Sources:     []string{domain.MagnetSourceJavDB},
-		})
-	}
-	return magnets
 }

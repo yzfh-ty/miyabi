@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
-	"path"
-	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -17,7 +17,7 @@ import (
 	"golang.org/x/net/html"
 )
 
-const defaultSubtitleCatOrigin = "https://subtitlecat.com"
+const defaultSubtitleCatOrigin = "https://www.subtitlecat.com"
 
 type SubtitleCatProvider struct {
 	origin string
@@ -27,7 +27,6 @@ type SubtitleCatProvider struct {
 func NewSubtitleCatProvider(proxyManager *netx.ProxyManager) *SubtitleCatProvider {
 	opts := netx.RestyOptions{Timeout: 15 * time.Second}
 	client := netx.NewRestyClient(proxyManager, opts)
-	client.SetRetryCount(2).SetRetryWaitTime(time.Second).SetHeader("User-Agent", "Mozilla/5.0")
 	return &SubtitleCatProvider{origin: defaultSubtitleCatOrigin, client: client}
 }
 
@@ -56,42 +55,50 @@ func (p *SubtitleCatProvider) Search(ctx context.Context, code string) ([]Candid
 		return nil, nil
 	}
 
-	filtered := entries[:0]
-	for _, entry := range entries {
-		if identifies(entry.Name, code) {
-			filtered = append(filtered, entry)
-		}
-	}
-	entries = filtered
 	if len(entries) > 5 {
 		entries = entries[:5]
 	}
 
-	var candidates []Candidate
-	var failures []error
-	for _, entry := range entries {
-		select {
-		case <-ctx.Done():
-			return candidates, ctx.Err()
-		default:
-		}
-
-		detailResp, err := p.client.R().SetContext(ctx).Get(entry.DetailURL)
+	// The detail pages are independent, so fetch them together: the worst case
+	// becomes one request timeout instead of one per entry.
+	results := make([][]Candidate, len(entries))
+	detailErrs := make([]error, len(entries))
+	var wg sync.WaitGroup
+	for i, entry := range entries {
+		wg.Go(func() {
+			detailResp, err := p.client.R().SetContext(ctx).Get(entry.DetailURL)
+			if err != nil {
+				detailErrs[i] = fmt.Errorf("subtitlecat detail request %s: %w", entry.DetailURL, err)
+				return
+			}
+			if detailResp.StatusCode() != 200 {
+				detailErrs[i] = fmt.Errorf("subtitlecat detail %s status %d", entry.DetailURL, detailResp.StatusCode())
+				return
+			}
+			results[i] = parseSubtitleCatDetail(detailResp.Body(), entry.Name, p.origin)
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var failed []error
+	for _, err := range detailErrs {
 		if err != nil {
-			failures = append(failures, err)
-			continue
+			failed = append(failed, err)
 		}
-		if detailResp.StatusCode() != 200 {
-			failures = append(failures, fmt.Errorf("subtitle detail HTTP %d", detailResp.StatusCode()))
-			continue
-		}
-
-		items := parseSubtitleCatDetail(detailResp.Body(), entry.Name, p.origin)
-		candidates = append(candidates, items...)
+	}
+	if len(failed) == len(entries) {
+		return nil, fmt.Errorf("subtitlecat detail pages failed: %w", errors.Join(failed...))
+	}
+	if len(failed) > 0 {
+		slog.WarnContext(ctx, "subtitlecat detail pages partially failed",
+			"failed", len(failed), "total", len(entries), "error", errors.Join(failed...))
 	}
 
-	if len(candidates) == 0 {
-		return nil, errors.Join(failures...)
+	var candidates []Candidate
+	for _, items := range results {
+		candidates = append(candidates, items...)
 	}
 	return candidates, nil
 }
@@ -192,42 +199,7 @@ func parseSubtitleCatDetail(body []byte, movieName string, origin string) []Cand
 		}
 	}
 	walk(doc)
-	seen := make(map[string]bool)
-	for _, candidate := range candidates {
-		seen[candidate.URL] = true
-	}
-	var links func(*html.Node)
-	links = func(n *html.Node) {
-		if n.Type == html.ElementNode && n.Data == "a" {
-			href := getAttr(n, "href")
-			u, err := url.Parse(href)
-			if err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".srt") {
-				base, _ := url.Parse(origin + "/")
-				u = base.ResolveReference(u)
-				filename, _ := url.PathUnescape(path.Base(u.Path))
-				language := catLanguage(filename)
-				if chinese(language) && !seen[u.String()] && (u.Hostname() == "subtitlecat.com" || u.Hostname() == "www.subtitlecat.com") {
-					seen[u.String()] = true
-					candidates = append(candidates, Candidate{Provider: "SubtitleCat", Name: movieName, URL: u.String(), Format: "srt", Language: language, Version: subtitlemeta.DetectVersion(movieName)})
-				}
-			}
-		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			links(c)
-		}
-	}
-	links(doc)
 	return candidates
-}
-
-var catLanguageTag = regexp.MustCompile(`(?i)zh[-_]?(?:cn|tw|hans|hant)`)
-
-func catLanguage(name string) subtitlemeta.Language {
-	matches := catLanguageTag.FindAllString(name, -1)
-	if len(matches) == 0 {
-		return subtitlemeta.LangUnknown
-	}
-	return subtitlemeta.LanguageHint(matches[len(matches)-1])
 }
 
 func getAttr(n *html.Node, key string) string {

@@ -113,6 +113,11 @@ func (s *Service) applyProfiles(ctx context.Context, pid int, found []providerPr
 		if merged == nil {
 			merged = make(map[string]string, len(urls))
 		}
+		for provider := range merged {
+			if retiredActorSourceProviders[provider] {
+				delete(merged, provider)
+			}
+		}
 		for provider, url := range urls {
 			merged[provider] = url
 		}
@@ -155,7 +160,7 @@ func (s *Service) applyProfiles(ctx context.Context, pid int, found []providerPr
 	}
 	var images []imageItem
 	for _, item := range found {
-		if item.profile.Avatar != "" {
+		if item.profile.Avatar != "" && !isPlaceholderAvatarURL(item.profile.Avatar) {
 			images = append(images, imageItem{url: item.profile.Avatar, provider: item.name, role: "avatar"})
 		}
 		for _, url := range item.profile.Images {
@@ -475,13 +480,14 @@ func newerGroupName(group *actorNameGroup, profileName string) string {
 // and every spelling becomes an alias for catalog search. Translation-only
 // providers may join an existing profile by an exact spelling but stay unlinked
 // otherwise. It only touches the database, so it runs in the transaction that
-// writes the actors.
+// writes the actors. Male performers are skipped: the catalog lists actresses
+// only.
 func LinkProfiles(ctx context.Context, tx *ent.Tx, actorIDs []int) error {
 	if len(actorIDs) == 0 {
 		return nil
 	}
 	rows, err := tx.Actor.Query().
-		Where(actor.IDIn(actorIDs...)).
+		Where(actor.IDIn(actorIDs...), actor.GenderNEQ(actor.GenderMale)).
 		WithProfile(func(q *ent.ActorProfileQuery) { q.Select(actorprofile.FieldID) }).
 		Order(ent.Asc(actor.FieldID)).
 		All(ctx)
@@ -521,7 +527,7 @@ func LinkProfiles(ctx context.Context, tx *ent.Tx, actorIDs []int) error {
 	}
 	if len(idSet) > 0 {
 		rows, err := tx.Actor.Query().
-			Where(actor.ProviderIn(actorIDProviders()...), actor.SourceIDIn(slices.Sorted(maps.Keys(idSet))...)).
+			Where(actor.ProviderIn(domain.ActorIDProviders()...), actor.SourceIDIn(slices.Sorted(maps.Keys(idSet))...), actor.GenderNEQ(actor.GenderMale)).
 			WithProfile(func(q *ent.ActorProfileQuery) { q.Select(actorprofile.FieldID) }).
 			All(ctx)
 		if err != nil {
@@ -858,4 +864,14 @@ func nonEmpty(v *string) *string {
 		return nil
 	}
 	return v
+}
+
+// sharedActorID returns the namespace-qualified id that links actor rows
+// across providers; see domain.SharedActorID. r18.dev lists actresses only, so
+// a numeric id match with a male performer is coincidental and never bridges.
+func sharedActorID(provider, sourceID string, gender actor.Gender) string {
+	if gender == actor.GenderMale {
+		return ""
+	}
+	return domain.SharedActorID(provider, sourceID)
 }

@@ -17,14 +17,18 @@ import (
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"github.com/ppxb/miyabi/internal/ent/actor"
 	"github.com/ppxb/miyabi/internal/ent/actoralias"
+	"github.com/ppxb/miyabi/internal/ent/actorfilm"
 	"github.com/ppxb/miyabi/internal/ent/actorimage"
 	"github.com/ppxb/miyabi/internal/ent/actorprofile"
+	"github.com/ppxb/miyabi/internal/ent/actorwork"
 	"github.com/ppxb/miyabi/internal/ent/embynotification"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/metadatacache"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
+	"github.com/ppxb/miyabi/internal/ent/panmount"
+	"github.com/ppxb/miyabi/internal/ent/scancheckpoint"
 	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/ent/storagesource"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
@@ -46,10 +50,14 @@ type Client struct {
 	Actor *ActorClient
 	// ActorAlias is the client for interacting with the ActorAlias builders.
 	ActorAlias *ActorAliasClient
+	// ActorFilm is the client for interacting with the ActorFilm builders.
+	ActorFilm *ActorFilmClient
 	// ActorImage is the client for interacting with the ActorImage builders.
 	ActorImage *ActorImageClient
 	// ActorProfile is the client for interacting with the ActorProfile builders.
 	ActorProfile *ActorProfileClient
+	// ActorWork is the client for interacting with the ActorWork builders.
+	ActorWork *ActorWorkClient
 	// EmbyNotification is the client for interacting with the EmbyNotification builders.
 	EmbyNotification *EmbyNotificationClient
 	// File is the client for interacting with the File builders.
@@ -62,6 +70,10 @@ type Client struct {
 	OfflineDownload *OfflineDownloadClient
 	// PanAccount is the client for interacting with the PanAccount builders.
 	PanAccount *PanAccountClient
+	// PanMount is the client for interacting with the PanMount builders.
+	PanMount *PanMountClient
+	// ScanCheckpoint is the client for interacting with the ScanCheckpoint builders.
+	ScanCheckpoint *ScanCheckpointClient
 	// Setting is the client for interacting with the Setting builders.
 	Setting *SettingClient
 	// StorageSource is the client for interacting with the StorageSource builders.
@@ -91,14 +103,18 @@ func (c *Client) init() {
 	c.Schema = migrate.NewSchema(c.driver)
 	c.Actor = NewActorClient(c.config)
 	c.ActorAlias = NewActorAliasClient(c.config)
+	c.ActorFilm = NewActorFilmClient(c.config)
 	c.ActorImage = NewActorImageClient(c.config)
 	c.ActorProfile = NewActorProfileClient(c.config)
+	c.ActorWork = NewActorWorkClient(c.config)
 	c.EmbyNotification = NewEmbyNotificationClient(c.config)
 	c.File = NewFileClient(c.config)
 	c.MetadataCache = NewMetadataCacheClient(c.config)
 	c.Movie = NewMovieClient(c.config)
 	c.OfflineDownload = NewOfflineDownloadClient(c.config)
 	c.PanAccount = NewPanAccountClient(c.config)
+	c.PanMount = NewPanMountClient(c.config)
+	c.ScanCheckpoint = NewScanCheckpointClient(c.config)
 	c.Setting = NewSettingClient(c.config)
 	c.StorageSource = NewStorageSourceClient(c.config)
 	c.Subscription = NewSubscriptionClient(c.config)
@@ -201,14 +217,18 @@ func (c *Client) Tx(ctx context.Context) (*Tx, error) {
 		config:           cfg,
 		Actor:            NewActorClient(cfg),
 		ActorAlias:       NewActorAliasClient(cfg),
+		ActorFilm:        NewActorFilmClient(cfg),
 		ActorImage:       NewActorImageClient(cfg),
 		ActorProfile:     NewActorProfileClient(cfg),
+		ActorWork:        NewActorWorkClient(cfg),
 		EmbyNotification: NewEmbyNotificationClient(cfg),
 		File:             NewFileClient(cfg),
 		MetadataCache:    NewMetadataCacheClient(cfg),
 		Movie:            NewMovieClient(cfg),
 		OfflineDownload:  NewOfflineDownloadClient(cfg),
 		PanAccount:       NewPanAccountClient(cfg),
+		PanMount:         NewPanMountClient(cfg),
+		ScanCheckpoint:   NewScanCheckpointClient(cfg),
 		Setting:          NewSettingClient(cfg),
 		StorageSource:    NewStorageSourceClient(cfg),
 		Subscription:     NewSubscriptionClient(cfg),
@@ -238,14 +258,18 @@ func (c *Client) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) 
 		config:           cfg,
 		Actor:            NewActorClient(cfg),
 		ActorAlias:       NewActorAliasClient(cfg),
+		ActorFilm:        NewActorFilmClient(cfg),
 		ActorImage:       NewActorImageClient(cfg),
 		ActorProfile:     NewActorProfileClient(cfg),
+		ActorWork:        NewActorWorkClient(cfg),
 		EmbyNotification: NewEmbyNotificationClient(cfg),
 		File:             NewFileClient(cfg),
 		MetadataCache:    NewMetadataCacheClient(cfg),
 		Movie:            NewMovieClient(cfg),
 		OfflineDownload:  NewOfflineDownloadClient(cfg),
 		PanAccount:       NewPanAccountClient(cfg),
+		PanMount:         NewPanMountClient(cfg),
+		ScanCheckpoint:   NewScanCheckpointClient(cfg),
 		Setting:          NewSettingClient(cfg),
 		StorageSource:    NewStorageSourceClient(cfg),
 		Subscription:     NewSubscriptionClient(cfg),
@@ -283,10 +307,10 @@ func (c *Client) Close() error {
 // In order to add hooks to a specific client, call: `client.Node.Use(...)`.
 func (c *Client) Use(hooks ...Hook) {
 	for _, n := range []interface{ Use(...Hook) }{
-		c.Actor, c.ActorAlias, c.ActorImage, c.ActorProfile, c.EmbyNotification, c.File,
-		c.MetadataCache, c.Movie, c.OfflineDownload, c.PanAccount, c.Setting,
-		c.StorageSource, c.Subscription, c.Subtitle, c.Tag, c.Task, c.ViewedMovie,
-		c.WatchHistory,
+		c.Actor, c.ActorAlias, c.ActorFilm, c.ActorImage, c.ActorProfile, c.ActorWork,
+		c.EmbyNotification, c.File, c.MetadataCache, c.Movie, c.OfflineDownload,
+		c.PanAccount, c.PanMount, c.ScanCheckpoint, c.Setting, c.StorageSource,
+		c.Subscription, c.Subtitle, c.Tag, c.Task, c.ViewedMovie, c.WatchHistory,
 	} {
 		n.Use(hooks...)
 	}
@@ -296,10 +320,10 @@ func (c *Client) Use(hooks ...Hook) {
 // In order to add interceptors to a specific client, call: `client.Node.Intercept(...)`.
 func (c *Client) Intercept(interceptors ...Interceptor) {
 	for _, n := range []interface{ Intercept(...Interceptor) }{
-		c.Actor, c.ActorAlias, c.ActorImage, c.ActorProfile, c.EmbyNotification, c.File,
-		c.MetadataCache, c.Movie, c.OfflineDownload, c.PanAccount, c.Setting,
-		c.StorageSource, c.Subscription, c.Subtitle, c.Tag, c.Task, c.ViewedMovie,
-		c.WatchHistory,
+		c.Actor, c.ActorAlias, c.ActorFilm, c.ActorImage, c.ActorProfile, c.ActorWork,
+		c.EmbyNotification, c.File, c.MetadataCache, c.Movie, c.OfflineDownload,
+		c.PanAccount, c.PanMount, c.ScanCheckpoint, c.Setting, c.StorageSource,
+		c.Subscription, c.Subtitle, c.Tag, c.Task, c.ViewedMovie, c.WatchHistory,
 	} {
 		n.Intercept(interceptors...)
 	}
@@ -312,10 +336,14 @@ func (c *Client) Mutate(ctx context.Context, m Mutation) (Value, error) {
 		return c.Actor.mutate(ctx, m)
 	case *ActorAliasMutation:
 		return c.ActorAlias.mutate(ctx, m)
+	case *ActorFilmMutation:
+		return c.ActorFilm.mutate(ctx, m)
 	case *ActorImageMutation:
 		return c.ActorImage.mutate(ctx, m)
 	case *ActorProfileMutation:
 		return c.ActorProfile.mutate(ctx, m)
+	case *ActorWorkMutation:
+		return c.ActorWork.mutate(ctx, m)
 	case *EmbyNotificationMutation:
 		return c.EmbyNotification.mutate(ctx, m)
 	case *FileMutation:
@@ -328,6 +356,10 @@ func (c *Client) Mutate(ctx context.Context, m Mutation) (Value, error) {
 		return c.OfflineDownload.mutate(ctx, m)
 	case *PanAccountMutation:
 		return c.PanAccount.mutate(ctx, m)
+	case *PanMountMutation:
+		return c.PanMount.mutate(ctx, m)
+	case *ScanCheckpointMutation:
+		return c.ScanCheckpoint.mutate(ctx, m)
 	case *SettingMutation:
 		return c.Setting.mutate(ctx, m)
 	case *StorageSourceMutation:
@@ -663,6 +695,155 @@ func (c *ActorAliasClient) mutate(ctx context.Context, m *ActorAliasMutation) (V
 	}
 }
 
+// ActorFilmClient is a client for the ActorFilm schema.
+type ActorFilmClient struct {
+	config
+}
+
+// NewActorFilmClient returns a client for the ActorFilm from the given config.
+func NewActorFilmClient(c config) *ActorFilmClient {
+	return &ActorFilmClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `actorfilm.Hooks(f(g(h())))`.
+func (c *ActorFilmClient) Use(hooks ...Hook) {
+	c.hooks.ActorFilm = append(c.hooks.ActorFilm, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `actorfilm.Intercept(f(g(h())))`.
+func (c *ActorFilmClient) Intercept(interceptors ...Interceptor) {
+	c.inters.ActorFilm = append(c.inters.ActorFilm, interceptors...)
+}
+
+// Create returns a builder for creating a ActorFilm entity.
+func (c *ActorFilmClient) Create() *ActorFilmCreate {
+	mutation := newActorFilmMutation(c.config, OpCreate)
+	return &ActorFilmCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of ActorFilm entities.
+func (c *ActorFilmClient) CreateBulk(builders ...*ActorFilmCreate) *ActorFilmCreateBulk {
+	return &ActorFilmCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *ActorFilmClient) MapCreateBulk(slice any, setFunc func(*ActorFilmCreate, int)) *ActorFilmCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &ActorFilmCreateBulk{err: fmt.Errorf("calling to ActorFilmClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*ActorFilmCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &ActorFilmCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for ActorFilm.
+func (c *ActorFilmClient) Update() *ActorFilmUpdate {
+	mutation := newActorFilmMutation(c.config, OpUpdate)
+	return &ActorFilmUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *ActorFilmClient) UpdateOne(_m *ActorFilm) *ActorFilmUpdateOne {
+	mutation := newActorFilmMutation(c.config, OpUpdateOne, withActorFilm(_m))
+	return &ActorFilmUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *ActorFilmClient) UpdateOneID(id int) *ActorFilmUpdateOne {
+	mutation := newActorFilmMutation(c.config, OpUpdateOne, withActorFilmID(id))
+	return &ActorFilmUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for ActorFilm.
+func (c *ActorFilmClient) Delete() *ActorFilmDelete {
+	mutation := newActorFilmMutation(c.config, OpDelete)
+	return &ActorFilmDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *ActorFilmClient) DeleteOne(_m *ActorFilm) *ActorFilmDeleteOne {
+	return c.DeleteOneID(_m.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *ActorFilmClient) DeleteOneID(id int) *ActorFilmDeleteOne {
+	builder := c.Delete().Where(actorfilm.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &ActorFilmDeleteOne{builder}
+}
+
+// Query returns a query builder for ActorFilm.
+func (c *ActorFilmClient) Query() *ActorFilmQuery {
+	return &ActorFilmQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeActorFilm},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a ActorFilm entity by its id.
+func (c *ActorFilmClient) Get(ctx context.Context, id int) (*ActorFilm, error) {
+	return c.Query().Where(actorfilm.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *ActorFilmClient) GetX(ctx context.Context, id int) *ActorFilm {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// QueryActor queries the actor edge of a ActorFilm.
+func (c *ActorFilmClient) QueryActor(_m *ActorFilm) *ActorProfileQuery {
+	query := (&ActorProfileClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(actorfilm.Table, actorfilm.FieldID, id),
+			sqlgraph.To(actorprofile.Table, actorprofile.FieldID),
+			sqlgraph.Edge(sqlgraph.M2O, true, actorfilm.ActorTable, actorfilm.ActorColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
+// Hooks returns the client hooks.
+func (c *ActorFilmClient) Hooks() []Hook {
+	return c.hooks.ActorFilm
+}
+
+// Interceptors returns the client interceptors.
+func (c *ActorFilmClient) Interceptors() []Interceptor {
+	return c.inters.ActorFilm
+}
+
+func (c *ActorFilmClient) mutate(ctx context.Context, m *ActorFilmMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&ActorFilmCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&ActorFilmUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&ActorFilmUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&ActorFilmDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown ActorFilm mutation op: %q", m.Op())
+	}
+}
+
 // ActorImageClient is a client for the ActorImage schema.
 type ActorImageClient struct {
 	config
@@ -968,6 +1149,22 @@ func (c *ActorProfileClient) QueryImages(_m *ActorProfile) *ActorImageQuery {
 	return query
 }
 
+// QueryFilms queries the films edge of a ActorProfile.
+func (c *ActorProfileClient) QueryFilms(_m *ActorProfile) *ActorFilmQuery {
+	query := (&ActorFilmClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(actorprofile.Table, actorprofile.FieldID, id),
+			sqlgraph.To(actorfilm.Table, actorfilm.FieldID),
+			sqlgraph.Edge(sqlgraph.O2M, false, actorprofile.FilmsTable, actorprofile.FilmsColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
 // Hooks returns the client hooks.
 func (c *ActorProfileClient) Hooks() []Hook {
 	return c.hooks.ActorProfile
@@ -990,6 +1187,139 @@ func (c *ActorProfileClient) mutate(ctx context.Context, m *ActorProfileMutation
 		return (&ActorProfileDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
 	default:
 		return nil, fmt.Errorf("ent: unknown ActorProfile mutation op: %q", m.Op())
+	}
+}
+
+// ActorWorkClient is a client for the ActorWork schema.
+type ActorWorkClient struct {
+	config
+}
+
+// NewActorWorkClient returns a client for the ActorWork from the given config.
+func NewActorWorkClient(c config) *ActorWorkClient {
+	return &ActorWorkClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `actorwork.Hooks(f(g(h())))`.
+func (c *ActorWorkClient) Use(hooks ...Hook) {
+	c.hooks.ActorWork = append(c.hooks.ActorWork, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `actorwork.Intercept(f(g(h())))`.
+func (c *ActorWorkClient) Intercept(interceptors ...Interceptor) {
+	c.inters.ActorWork = append(c.inters.ActorWork, interceptors...)
+}
+
+// Create returns a builder for creating a ActorWork entity.
+func (c *ActorWorkClient) Create() *ActorWorkCreate {
+	mutation := newActorWorkMutation(c.config, OpCreate)
+	return &ActorWorkCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of ActorWork entities.
+func (c *ActorWorkClient) CreateBulk(builders ...*ActorWorkCreate) *ActorWorkCreateBulk {
+	return &ActorWorkCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *ActorWorkClient) MapCreateBulk(slice any, setFunc func(*ActorWorkCreate, int)) *ActorWorkCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &ActorWorkCreateBulk{err: fmt.Errorf("calling to ActorWorkClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*ActorWorkCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &ActorWorkCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for ActorWork.
+func (c *ActorWorkClient) Update() *ActorWorkUpdate {
+	mutation := newActorWorkMutation(c.config, OpUpdate)
+	return &ActorWorkUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *ActorWorkClient) UpdateOne(_m *ActorWork) *ActorWorkUpdateOne {
+	mutation := newActorWorkMutation(c.config, OpUpdateOne, withActorWork(_m))
+	return &ActorWorkUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *ActorWorkClient) UpdateOneID(id int) *ActorWorkUpdateOne {
+	mutation := newActorWorkMutation(c.config, OpUpdateOne, withActorWorkID(id))
+	return &ActorWorkUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for ActorWork.
+func (c *ActorWorkClient) Delete() *ActorWorkDelete {
+	mutation := newActorWorkMutation(c.config, OpDelete)
+	return &ActorWorkDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *ActorWorkClient) DeleteOne(_m *ActorWork) *ActorWorkDeleteOne {
+	return c.DeleteOneID(_m.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *ActorWorkClient) DeleteOneID(id int) *ActorWorkDeleteOne {
+	builder := c.Delete().Where(actorwork.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &ActorWorkDeleteOne{builder}
+}
+
+// Query returns a query builder for ActorWork.
+func (c *ActorWorkClient) Query() *ActorWorkQuery {
+	return &ActorWorkQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeActorWork},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a ActorWork entity by its id.
+func (c *ActorWorkClient) Get(ctx context.Context, id int) (*ActorWork, error) {
+	return c.Query().Where(actorwork.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *ActorWorkClient) GetX(ctx context.Context, id int) *ActorWork {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// Hooks returns the client hooks.
+func (c *ActorWorkClient) Hooks() []Hook {
+	return c.hooks.ActorWork
+}
+
+// Interceptors returns the client interceptors.
+func (c *ActorWorkClient) Interceptors() []Interceptor {
+	return c.inters.ActorWork
+}
+
+func (c *ActorWorkClient) mutate(ctx context.Context, m *ActorWorkMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&ActorWorkCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&ActorWorkUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&ActorWorkUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&ActorWorkDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown ActorWork mutation op: %q", m.Op())
 	}
 }
 
@@ -1888,6 +2218,288 @@ func (c *PanAccountClient) mutate(ctx context.Context, m *PanAccountMutation) (V
 	}
 }
 
+// PanMountClient is a client for the PanMount schema.
+type PanMountClient struct {
+	config
+}
+
+// NewPanMountClient returns a client for the PanMount from the given config.
+func NewPanMountClient(c config) *PanMountClient {
+	return &PanMountClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `panmount.Hooks(f(g(h())))`.
+func (c *PanMountClient) Use(hooks ...Hook) {
+	c.hooks.PanMount = append(c.hooks.PanMount, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `panmount.Intercept(f(g(h())))`.
+func (c *PanMountClient) Intercept(interceptors ...Interceptor) {
+	c.inters.PanMount = append(c.inters.PanMount, interceptors...)
+}
+
+// Create returns a builder for creating a PanMount entity.
+func (c *PanMountClient) Create() *PanMountCreate {
+	mutation := newPanMountMutation(c.config, OpCreate)
+	return &PanMountCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of PanMount entities.
+func (c *PanMountClient) CreateBulk(builders ...*PanMountCreate) *PanMountCreateBulk {
+	return &PanMountCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *PanMountClient) MapCreateBulk(slice any, setFunc func(*PanMountCreate, int)) *PanMountCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &PanMountCreateBulk{err: fmt.Errorf("calling to PanMountClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*PanMountCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &PanMountCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for PanMount.
+func (c *PanMountClient) Update() *PanMountUpdate {
+	mutation := newPanMountMutation(c.config, OpUpdate)
+	return &PanMountUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *PanMountClient) UpdateOne(_m *PanMount) *PanMountUpdateOne {
+	mutation := newPanMountMutation(c.config, OpUpdateOne, withPanMount(_m))
+	return &PanMountUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *PanMountClient) UpdateOneID(id int) *PanMountUpdateOne {
+	mutation := newPanMountMutation(c.config, OpUpdateOne, withPanMountID(id))
+	return &PanMountUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for PanMount.
+func (c *PanMountClient) Delete() *PanMountDelete {
+	mutation := newPanMountMutation(c.config, OpDelete)
+	return &PanMountDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *PanMountClient) DeleteOne(_m *PanMount) *PanMountDeleteOne {
+	return c.DeleteOneID(_m.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *PanMountClient) DeleteOneID(id int) *PanMountDeleteOne {
+	builder := c.Delete().Where(panmount.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &PanMountDeleteOne{builder}
+}
+
+// Query returns a query builder for PanMount.
+func (c *PanMountClient) Query() *PanMountQuery {
+	return &PanMountQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypePanMount},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a PanMount entity by its id.
+func (c *PanMountClient) Get(ctx context.Context, id int) (*PanMount, error) {
+	return c.Query().Where(panmount.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *PanMountClient) GetX(ctx context.Context, id int) *PanMount {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// Hooks returns the client hooks.
+func (c *PanMountClient) Hooks() []Hook {
+	return c.hooks.PanMount
+}
+
+// Interceptors returns the client interceptors.
+func (c *PanMountClient) Interceptors() []Interceptor {
+	return c.inters.PanMount
+}
+
+func (c *PanMountClient) mutate(ctx context.Context, m *PanMountMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&PanMountCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&PanMountUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&PanMountUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&PanMountDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown PanMount mutation op: %q", m.Op())
+	}
+}
+
+// ScanCheckpointClient is a client for the ScanCheckpoint schema.
+type ScanCheckpointClient struct {
+	config
+}
+
+// NewScanCheckpointClient returns a client for the ScanCheckpoint from the given config.
+func NewScanCheckpointClient(c config) *ScanCheckpointClient {
+	return &ScanCheckpointClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `scancheckpoint.Hooks(f(g(h())))`.
+func (c *ScanCheckpointClient) Use(hooks ...Hook) {
+	c.hooks.ScanCheckpoint = append(c.hooks.ScanCheckpoint, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `scancheckpoint.Intercept(f(g(h())))`.
+func (c *ScanCheckpointClient) Intercept(interceptors ...Interceptor) {
+	c.inters.ScanCheckpoint = append(c.inters.ScanCheckpoint, interceptors...)
+}
+
+// Create returns a builder for creating a ScanCheckpoint entity.
+func (c *ScanCheckpointClient) Create() *ScanCheckpointCreate {
+	mutation := newScanCheckpointMutation(c.config, OpCreate)
+	return &ScanCheckpointCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of ScanCheckpoint entities.
+func (c *ScanCheckpointClient) CreateBulk(builders ...*ScanCheckpointCreate) *ScanCheckpointCreateBulk {
+	return &ScanCheckpointCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *ScanCheckpointClient) MapCreateBulk(slice any, setFunc func(*ScanCheckpointCreate, int)) *ScanCheckpointCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &ScanCheckpointCreateBulk{err: fmt.Errorf("calling to ScanCheckpointClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*ScanCheckpointCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &ScanCheckpointCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for ScanCheckpoint.
+func (c *ScanCheckpointClient) Update() *ScanCheckpointUpdate {
+	mutation := newScanCheckpointMutation(c.config, OpUpdate)
+	return &ScanCheckpointUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *ScanCheckpointClient) UpdateOne(_m *ScanCheckpoint) *ScanCheckpointUpdateOne {
+	mutation := newScanCheckpointMutation(c.config, OpUpdateOne, withScanCheckpoint(_m))
+	return &ScanCheckpointUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *ScanCheckpointClient) UpdateOneID(id int) *ScanCheckpointUpdateOne {
+	mutation := newScanCheckpointMutation(c.config, OpUpdateOne, withScanCheckpointID(id))
+	return &ScanCheckpointUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for ScanCheckpoint.
+func (c *ScanCheckpointClient) Delete() *ScanCheckpointDelete {
+	mutation := newScanCheckpointMutation(c.config, OpDelete)
+	return &ScanCheckpointDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *ScanCheckpointClient) DeleteOne(_m *ScanCheckpoint) *ScanCheckpointDeleteOne {
+	return c.DeleteOneID(_m.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *ScanCheckpointClient) DeleteOneID(id int) *ScanCheckpointDeleteOne {
+	builder := c.Delete().Where(scancheckpoint.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &ScanCheckpointDeleteOne{builder}
+}
+
+// Query returns a query builder for ScanCheckpoint.
+func (c *ScanCheckpointClient) Query() *ScanCheckpointQuery {
+	return &ScanCheckpointQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeScanCheckpoint},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a ScanCheckpoint entity by its id.
+func (c *ScanCheckpointClient) Get(ctx context.Context, id int) (*ScanCheckpoint, error) {
+	return c.Query().Where(scancheckpoint.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *ScanCheckpointClient) GetX(ctx context.Context, id int) *ScanCheckpoint {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// QueryTask queries the task edge of a ScanCheckpoint.
+func (c *ScanCheckpointClient) QueryTask(_m *ScanCheckpoint) *TaskQuery {
+	query := (&TaskClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(scancheckpoint.Table, scancheckpoint.FieldID, id),
+			sqlgraph.To(task.Table, task.FieldID),
+			sqlgraph.Edge(sqlgraph.O2O, true, scancheckpoint.TaskTable, scancheckpoint.TaskColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
+// Hooks returns the client hooks.
+func (c *ScanCheckpointClient) Hooks() []Hook {
+	return c.hooks.ScanCheckpoint
+}
+
+// Interceptors returns the client interceptors.
+func (c *ScanCheckpointClient) Interceptors() []Interceptor {
+	return c.inters.ScanCheckpoint
+}
+
+func (c *ScanCheckpointClient) mutate(ctx context.Context, m *ScanCheckpointMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&ScanCheckpointCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&ScanCheckpointUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&ScanCheckpointUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&ScanCheckpointDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown ScanCheckpoint mutation op: %q", m.Op())
+	}
+}
+
 // SettingClient is a client for the Setting schema.
 type SettingClient struct {
 	config
@@ -2693,6 +3305,22 @@ func (c *TaskClient) GetX(ctx context.Context, id int) *Task {
 	return obj
 }
 
+// QueryScanCheckpoint queries the scan_checkpoint edge of a Task.
+func (c *TaskClient) QueryScanCheckpoint(_m *Task) *ScanCheckpointQuery {
+	query := (&ScanCheckpointClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(task.Table, task.FieldID, id),
+			sqlgraph.To(scancheckpoint.Table, scancheckpoint.FieldID),
+			sqlgraph.Edge(sqlgraph.O2O, false, task.ScanCheckpointTable, task.ScanCheckpointColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
 // Hooks returns the client hooks.
 func (c *TaskClient) Hooks() []Hook {
 	return c.hooks.Task
@@ -3003,14 +3631,16 @@ func (c *WatchHistoryClient) mutate(ctx context.Context, m *WatchHistoryMutation
 // hooks and interceptors per client, for fast access.
 type (
 	hooks struct {
-		Actor, ActorAlias, ActorImage, ActorProfile, EmbyNotification, File,
-		MetadataCache, Movie, OfflineDownload, PanAccount, Setting, StorageSource,
-		Subscription, Subtitle, Tag, Task, ViewedMovie, WatchHistory []ent.Hook
+		Actor, ActorAlias, ActorFilm, ActorImage, ActorProfile, ActorWork,
+		EmbyNotification, File, MetadataCache, Movie, OfflineDownload, PanAccount,
+		PanMount, ScanCheckpoint, Setting, StorageSource, Subscription, Subtitle, Tag,
+		Task, ViewedMovie, WatchHistory []ent.Hook
 	}
 	inters struct {
-		Actor, ActorAlias, ActorImage, ActorProfile, EmbyNotification, File,
-		MetadataCache, Movie, OfflineDownload, PanAccount, Setting, StorageSource,
-		Subscription, Subtitle, Tag, Task, ViewedMovie, WatchHistory []ent.Interceptor
+		Actor, ActorAlias, ActorFilm, ActorImage, ActorProfile, ActorWork,
+		EmbyNotification, File, MetadataCache, Movie, OfflineDownload, PanAccount,
+		PanMount, ScanCheckpoint, Setting, StorageSource, Subscription, Subtitle, Tag,
+		Task, ViewedMovie, WatchHistory []ent.Interceptor
 	}
 )
 

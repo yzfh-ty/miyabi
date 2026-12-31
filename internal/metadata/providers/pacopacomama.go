@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/netx"
@@ -60,20 +60,26 @@ type pacopacomamaMovie struct {
 	Series, SeriesEn                string
 }
 
+func (movie *pacopacomamaMovie) identity() (string, int) {
+	return movie.MovieID, movie.SiteID
+}
+
 func (s *Pacopacomama) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	if !s.Supports(ref.Code) {
+	code := codeid.Normalize(ref.Code)
+	if !s.Supports(code) {
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
-	id := strings.ReplaceAll(ref.Code, "-", "_")
+	id := strings.ReplaceAll(code, "-", "_")
 	body, err := fetchPondoBody(ctx, &s.client, id)
 	if err != nil {
 		return domain.MovieMetadata{}, err
 	}
 	var movie pacopacomamaMovie
-	if err := json.Unmarshal(body, &movie); err != nil {
+	matched, err := decodePondoMovie(body, &movie, id, 2469)
+	if err != nil {
 		return domain.MovieMetadata{}, fmt.Errorf("解析 Pacopacomama 影片资料: %w", err)
 	}
-	if movie.MovieID != id || movie.SiteID != 2469 {
+	if !matched {
 		return domain.MovieMetadata{}, fmt.Errorf("Pacopacomama 影片身份与请求不一致")
 	}
 	if !movie.Status {
@@ -104,17 +110,12 @@ func (s *Pacopacomama) Fetch(ctx context.Context, ref domain.MovieRef) (domain.M
 }
 
 func pacopacomamaMetadata(source pacopacomamaMovie) domain.MovieMetadata {
-	title := (pacopacomamaName{source.Title, source.TitleEn}).name()
-	m := domain.MovieDetail{Movie: domain.Movie{
-		Code: source.MovieID, Title: title, OriginTitle: title,
-		Plot:        strings.TrimSpace(source.Desc),
-		Sources:     []domain.SourceID{{Provider: "pacopacomama", ID: source.MovieID}},
-		ReleaseDate: releaseDate(source.Release), Duration: source.Duration / 60,
-		Maker: &domain.Maker{Provider: "pacopacomama", ID: strconv.Itoa(source.SiteID), Name: "Pacopacomama"},
-	}, Zone: domain.ZoneUncensored}
-	if source.AvgRating > 0 && source.AvgRating <= 5 {
-		m.Rating, m.RatingMax, m.RatingSource = source.AvgRating, 5, "pacopacomama"
+	details := pondoDetails{
+		title: (pacopacomamaName{source.Title, source.TitleEn}).name(), plot: strings.TrimSpace(source.Desc),
+		release: source.Release, seconds: source.Duration, rating: source.AvgRating,
 	}
+	m := details.movie(source.MovieID, "pacopacomama")
+	m.Maker = &domain.Maker{Provider: "pacopacomama", ID: strconv.Itoa(source.SiteID), Name: "Pacopacomama"}
 	actors, tags := make(map[string]bool), make(map[string]bool)
 	for _, actorID := range source.ActorID {
 		id := strconv.Itoa(actorID)
@@ -149,13 +150,13 @@ func pacopacomamaMetadata(source pacopacomamaMovie) domain.MovieMetadata {
 	return result
 }
 
+func pacopacomamaHost(host string) bool {
+	return hostMatches(host, "pacopacomama.com")
+}
+
 func pacopacomamaCoverURL(ref, movieID string) string {
-	if ref == "" {
-		return ""
-	}
-	u, err := url.Parse(absolute(pacopacomamaBase, ref))
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" ||
-		(u.Hostname() != "pacopacomama.com" && !strings.HasSuffix(u.Hostname(), ".pacopacomama.com")) {
+	u := mediaURL(pacopacomamaBase, ref, pacopacomamaHost)
+	if u == nil {
 		return ""
 	}
 	for _, prefix := range []string{"/moviepages/" + movieID + "/images/", "/assets/sample/" + movieID + "/"} {

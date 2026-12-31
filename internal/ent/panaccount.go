@@ -25,8 +25,6 @@ type PanAccount struct {
 	AccountID string `json:"account_id,omitempty"`
 	// Provider holds the value of the "provider" field.
 	Provider string `json:"provider,omitempty"`
-	// Cookie holds the value of the "cookie" field.
-	Cookie string `json:"-"`
 	// AccessToken holds the value of the "access_token" field.
 	AccessToken string `json:"-"`
 	// RefreshToken holds the value of the "refresh_token" field.
@@ -49,7 +47,7 @@ func (*PanAccount) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case panaccount.FieldID:
 			values[i] = new(sql.NullInt64)
-		case panaccount.FieldAccountID, panaccount.FieldProvider, panaccount.FieldCookie, panaccount.FieldAccessToken, panaccount.FieldRefreshToken, panaccount.FieldDirectoryID, panaccount.FieldDirectoryName, panaccount.FieldDirectoryPath:
+		case panaccount.FieldAccountID, panaccount.FieldProvider, panaccount.FieldAccessToken, panaccount.FieldRefreshToken, panaccount.FieldDirectoryID, panaccount.FieldDirectoryName, panaccount.FieldDirectoryPath:
 			values[i] = new(sql.NullString)
 		case panaccount.FieldCreatedAt, panaccount.FieldUpdatedAt, panaccount.FieldExpiresAt:
 			values[i] = new(sql.NullTime)
@@ -97,12 +95,6 @@ func (_m *PanAccount) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field provider", values[i])
 			} else if value.Valid {
 				_m.Provider = value.String
-			}
-		case panaccount.FieldCookie:
-			if value, ok := values[i].(*sql.NullString); !ok {
-				return fmt.Errorf("unexpected type %T for field cookie", values[i])
-			} else if value.Valid {
-				_m.Cookie = value.String
 			}
 		case panaccount.FieldAccessToken:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -187,8 +179,6 @@ func (_m *PanAccount) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("provider=")
 	builder.WriteString(_m.Provider)
-	builder.WriteString(", ")
-	builder.WriteString("cookie=<sensitive>")
 	builder.WriteString(", ")
 	builder.WriteString("access_token=<sensitive>")
 	builder.WriteString(", ")

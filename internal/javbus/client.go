@@ -2,9 +2,9 @@ package javbus
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math/rand/v2"
 	"net/url"
 	"strings"
@@ -24,7 +24,7 @@ const (
 	defaultTimeout = 15 * time.Second
 	defaultRate    = 1
 	defaultBurst   = 2
-	userAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+	maxBodyBytes   = 2 << 20
 
 	detailCacheTTL = 5 * time.Minute
 	detailCacheCap = 256
@@ -42,16 +42,31 @@ type Options struct {
 
 // Client accesses JavBus for movie magnets and metadata.
 type Client struct {
-	limiter *rate.Limiter
-
-	client      HTTPClient
-	fingerprint *netx.ProxiedFingerprintClient
-
-	ctx    context.Context
-	cancel context.CancelFunc
+	fetch *netx.Client
 
 	cache *ttlcache.Cache[string, string]
 	group singleflight.Group
+}
+
+// javbusStatus leaves response semantics to validateResponse except for
+// redirects, whose bodies must not be consumed.
+func javbusStatus(response *netx.Response) error {
+	if response.StatusCode == 301 || response.StatusCode == 302 {
+		return netx.ErrSkipBody
+	}
+	return nil
+}
+
+func javbusFetchConfig(limiter *rate.Limiter) netx.Config {
+	return netx.Config{
+		Source:  "javbus",
+		Limiter: limiter,
+		MaxBody: maxBodyBytes,
+		Status:  javbusStatus,
+		CloudflareError: func() error {
+			return domain.Blocked("JavBus 触发了 Cloudflare 验证")
+		},
+	}
 }
 
 type defaultTestHTTPClient struct{}
@@ -72,46 +87,32 @@ func New(options Options) (*Client, error) {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	client := &Client{
-		limiter: rate.NewLimiter(rate.Limit(defaultRate), defaultBurst),
-		ctx:     ctx,
-		cancel:  cancel,
-		cache:   ttlcache.New[string, string](detailCacheTTL, detailCacheCap),
-	}
-
+	limiter := rate.NewLimiter(rate.Limit(defaultRate), defaultBurst)
 	if options.testClient != nil {
-		client.client = options.testClient
-		return client, nil
+		return &Client{
+			fetch: netx.NewFingerprintWithHTTP(options.testClient, javbusFetchConfig(limiter)),
+			cache: ttlcache.New[string, string](detailCacheTTL, detailCacheCap),
+		}, nil
 	}
-
-	initialClient, err := netx.NewProxiedFingerprintClient(options.Proxy, netx.FingerprintOptions{Timeout: timeout, CookieJar: true})
+	fetch, err := netx.NewFingerprint(options.Proxy, timeout, javbusFetchConfig(limiter))
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("create JavBus fingerprint client: %w", err)
 	}
-	client.client = initialClient
-	client.fingerprint = initialClient
-
-	go client.runProxyWatch()
-
-	return client, nil
+	return &Client{
+		fetch: fetch,
+		cache: ttlcache.New[string, string](detailCacheTTL, detailCacheCap),
+	}, nil
 }
 
 // NewForTest creates a JavBus client for testing.
 func NewForTest(testClients ...HTTPClient) *Client {
-	ctx, cancel := context.WithCancel(context.Background())
 	var cl HTTPClient = defaultTestHTTPClient{}
 	if len(testClients) > 0 && testClients[0] != nil {
 		cl = testClients[0]
 	}
 	return &Client{
-		client:  cl,
-		limiter: rate.NewLimiter(rate.Inf, 0),
-		ctx:     ctx,
-		cancel:  cancel,
-		cache:   ttlcache.New[string, string](detailCacheTTL, detailCacheCap),
+		fetch: netx.NewFingerprintWithHTTP(cl, javbusFetchConfig(rate.NewLimiter(rate.Inf, 0))),
+		cache: ttlcache.New[string, string](detailCacheTTL, detailCacheCap),
 	}
 }
 
@@ -194,27 +195,22 @@ func (c *Client) MoviePage(ctx context.Context, code string) (string, error) {
 // fetchPage performs the detail request without consulting the cache.
 func (c *Client) fetchPage(ctx context.Context, code string) (string, error) {
 	detailURL := fmt.Sprintf("%s/%s?existmag=all", baseURL, url.PathEscape(code))
-	resp, err := c.get(ctx, detailURL, "detail", http.Header{
+	resp, err := c.get(ctx, detailURL, "详情页", http.Header{
 		"Accept": {"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
 	})
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode == 301 || resp.StatusCode == 302 {
 		location := resp.Header.Get("Location")
 		if strings.Contains(location, "driver-verify") {
-			return "", domain.Blocked("JavBus driver verify required")
+			return "", domain.Blocked("JavBus 需要进行驱动验证")
 		}
-		return "", domain.E(domain.KindUpstream, fmt.Sprintf("JavBus unexpected redirect to %s", location), nil)
+		return "", domain.E(domain.KindUpstream, fmt.Sprintf("JavBus 发生了意外重定向：%s", location), nil)
 	}
 
-	body, err := readResponse(resp.Body, "detail")
-	if err != nil {
-		return "", err
-	}
-
+	body := string(resp.Body)
 	if resp.StatusCode == 404 || isNotFoundPage(body) {
 		return "", nil
 	}
@@ -231,23 +227,19 @@ func (c *Client) fetchMagnets(ctx context.Context, code, gid, uc, img string) ([
 	ajaxURL := fmt.Sprintf("%s/ajax/uncledatoolsbyajax.php?gid=%s&lang=zh&img=%s&uc=%s&floor=%d",
 		baseURL, url.QueryEscape(gid), url.QueryEscape(img), url.QueryEscape(uc), floor)
 
-	resp, err := c.get(ctx, ajaxURL, "ajax magnets", http.Header{
+	resp, err := c.get(ctx, ajaxURL, "磁力列表", http.Header{
 		"Referer":          {fmt.Sprintf("%s/%s", baseURL, url.PathEscape(code))},
 		"X-Requested-With": {"XMLHttpRequest"},
 	})
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode == 301 || resp.StatusCode == 302 {
-		return nil, domain.Blocked("JavBus driver verify required")
+		return nil, domain.Blocked("JavBus 需要进行驱动验证")
 	}
 
-	body, err := readResponse(resp.Body, "ajax magnets")
-	if err != nil {
-		return nil, err
-	}
+	body := string(resp.Body)
 	if err := c.validateResponse(resp.StatusCode, body); err != nil {
 		return nil, err
 	}
@@ -255,66 +247,54 @@ func (c *Client) fetchMagnets(ctx context.Context, code, gid, uc, img string) ([
 	return parseMagnetsHTML(body)
 }
 
-// get shares transport handling; callers own response bodies and endpoint semantics.
-func (c *Client) get(ctx context.Context, requestURL, operation string, headers http.Header) (*http.Response, error) {
-	if err := c.limiter.Wait(ctx); err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
-	if err != nil {
-		return nil, err
+// get shares transport handling; the shared client reads the bounded body so
+// callers only interpret status/headers/content.
+func (c *Client) get(ctx context.Context, requestURL, operation string, headers http.Header) (*netx.Response, error) {
+	request := netx.Request{
+		Method: "GET",
+		URL:    requestURL,
+		Header: make(map[string][]string, len(headers)+2),
 	}
 	for key, values := range headers {
-		req.Header[key] = values
+		request.Header[key] = values
 	}
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Cookie", "dv=1; existmag=all")
-
-	resp, err := c.client.Do(req)
+	request.Header["Cookie"] = []string{"dv=1; existmag=all"}
+	resp, err := c.fetch.Do(ctx, request, netx.Call{})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, domain.E(domain.KindUpstream, "JavBus "+operation+" request failed", err)
+		if errors.Is(err, netx.ErrBodyTooLarge) {
+			return nil, domain.E(domain.KindUpstream, "读取 JavBus "+operation+"响应失败", err)
+		}
+		var readErr *netx.ReadError
+		if errors.As(err, &readErr) {
+			return nil, domain.E(domain.KindUpstream, "读取 JavBus "+operation+"响应失败", readErr.Err)
+		}
+		if errors.Is(err, domain.ErrBlocked) {
+			return nil, err
+		}
+		return nil, domain.E(domain.KindUpstream, "JavBus "+operation+"请求失败", err)
 	}
 	return resp, nil
 }
 
-func readResponse(body io.Reader, operation string) (string, error) {
-	data, err := io.ReadAll(io.LimitReader(body, 2<<20))
-	if err != nil {
-		return "", domain.E(domain.KindUpstream, "read JavBus "+operation+" response", err)
-	}
-	return string(data), nil
-}
-
 func (c *Client) validateResponse(status int, body string) error {
 	if isCloudflareChallenge(body) || status == 403 || status == 503 {
-		return domain.Blocked("JavBus Cloudflare challenge encountered")
+		return domain.Blocked("JavBus 触发了 Cloudflare 验证")
 	}
 	if isDriverVerify(body) {
-		return domain.Blocked("JavBus driver verify required")
+		return domain.Blocked("JavBus 需要进行驱动验证")
 	}
 	if status < 200 || status >= 300 {
-		return domain.E(domain.KindUpstream, fmt.Sprintf("JavBus returned unexpected status %d", status), nil)
+		return domain.E(domain.KindUpstream, fmt.Sprintf("JavBus 返回了异常状态码 %d", status), nil)
 	}
 	return nil
 }
 
-func (c *Client) runProxyWatch() {
-	c.fingerprint.Watch(c.ctx.Done(), func() {
-		if err := c.fingerprint.Refresh(); err != nil {
-			slog.WarnContext(c.ctx, "JavBus transport keeps previous proxy after change", "error", err)
-		}
-	})
-}
-
-// Close releases network resources and proxy subscription.
+// Close releases network resources and proxy watching.
 func (c *Client) Close() {
-	c.cancel()
-	if c.fingerprint != nil {
-		c.fingerprint.Close()
-	} else {
-		c.client.CloseIdleConnections()
+	if c.fetch != nil {
+		c.fetch.Close()
 	}
 }

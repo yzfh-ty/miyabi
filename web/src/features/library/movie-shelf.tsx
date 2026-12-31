@@ -77,14 +77,14 @@ function MovieShelfContent({
   return (
     <section className="min-w-0 space-y-3">
       <div className="flex items-end justify-between gap-3">
-        <h2 className="text-lg font-semibold tracking-normal">{title}</h2>
+        <h2 className="text-xl font-semibold tracking-normal">{title}</h2>
         <div className="flex items-center gap-1">
           {overflow ? (
             <div className="hidden items-center gap-1 sm:flex">
               <Button
                 type="button"
                 variant="ghost"
-                size="icon-sm"
+                size="icon"
                 aria-label="向左滚动"
                 disabled={atStart}
                 onClick={() => scroll(-1)}
@@ -94,7 +94,7 @@ function MovieShelfContent({
               <Button
                 type="button"
                 variant="ghost"
-                size="icon-sm"
+                size="icon"
                 aria-label="向右滚动"
                 disabled={atEnd}
                 onClick={() => scroll(1)}
@@ -104,7 +104,7 @@ function MovieShelfContent({
             </div>
           ) : null}
           {href ? (
-            <Button variant="default" size="sm" nativeButton={false} render={<Link to={href} />}>
+            <Button variant="outline" nativeButton={false} render={<Link to={href} />}>
               查看全部
             </Button>
           ) : null}
@@ -112,7 +112,7 @@ function MovieShelfContent({
       </div>
       <div
         ref={listRef}
-        className="-mx-4 no-scrollbar flex snap-x snap-mandatory scroll-px-4 gap-3 overflow-x-auto px-4 pt-1 pb-4 sm:gap-4 sm:py-1"
+        className="-mx-4 no-scrollbar flex snap-x snap-mandatory scroll-px-4 gap-3 overflow-x-auto px-4 pt-1 pb-4 sm:gap-4 sm:py-1 lg:gap-6"
       >
         {children}
       </div>

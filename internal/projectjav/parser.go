@@ -4,11 +4,11 @@ import (
 	"html"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/scrapeparse"
 )
 
 const cardMarker = `<div class="col-md-4 mb-4 video-item"`
@@ -19,7 +19,7 @@ var (
 	rowRe        = regexp.MustCompile(`(?is)<tr[^>]*>(.*?)</tr>`)
 	magnetHrefRe = regexp.MustCompile(`(?i)href="(magnet:\?xt=urn:btih:[^"]+)"`)
 	hashRe       = regexp.MustCompile(`(?i)urn:btih:([0-9a-f]{40})`)
-	sizeRe       = regexp.MustCompile(`(?i)fa-weight-hanging"></i>\s*([0-9.]+)\s*(tb|gb|mb|kb)`)
+	sizeRe       = regexp.MustCompile(`(?i)fa-weight-hanging"></i>\s*([0-9]+(?:\.[0-9]+)?\s*(?:tb|gb|mb|kb))`)
 	dateRe       = regexp.MustCompile(`(?i)fa-calendar-alt"></i>\s*(\d{2})/(\d{2})/(\d{2})`)
 )
 
@@ -117,28 +117,13 @@ func decodeDn(href string) string {
 	return value
 }
 
-// parseSize converts a magnet row's size cell ("5.2gb") to bytes.
+// parseSize extracts a magnet row's size cell and converts it to bytes.
 func parseSize(cell string) int64 {
 	match := sizeRe.FindStringSubmatch(cell)
 	if match == nil {
 		return 0
 	}
-	value, err := strconv.ParseFloat(match[1], 64)
-	if err != nil {
-		return 0
-	}
-	factor := float64(1)
-	switch strings.ToLower(match[2]) {
-	case "tb":
-		factor = 1 << 40
-	case "gb":
-		factor = 1 << 30
-	case "mb":
-		factor = 1 << 20
-	case "kb":
-		factor = 1 << 10
-	}
-	return int64(value * factor)
+	return scrapeparse.ParseSize(match[1])
 }
 
 // parseDate converts a magnet row's dd/mm/yy date to ISO yyyy-mm-dd.
@@ -147,5 +132,5 @@ func parseDate(cell string) string {
 	if match == nil {
 		return ""
 	}
-	return "20" + match[3] + "-" + match[2] + "-" + match[1]
+	return scrapeparse.ParseDate(match[1]+"/"+match[2]+"/20"+match[3], "02/01/2006")
 }

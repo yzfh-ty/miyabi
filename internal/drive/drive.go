@@ -6,14 +6,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
-	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/guangya"
+	"github.com/ppxb/miyabi/internal/netx"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/pikpak"
 	"github.com/ppxb/miyabi/internal/syncx"
+	"github.com/ppxb/miyabi/internal/ttlcache"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -23,18 +23,15 @@ const (
 	Provider115     = "115"
 	ProviderGuangya = "guangya"
 	ProviderPikPak  = "pikpak"
+
+	accountCommitShards = 64
 )
 
 // Client abstracts the upstream pan API calls shared by storage providers.
 type Client interface {
 	Close()
-	accountClient
-	OpenMedia(context.Context, string, string, http.Header) (*http.Response, error)
-}
-
-// accountClient contains operations on an already authenticated account.
-type accountClient interface {
 	Account(context.Context, string) (pan.Account, error)
+	RefreshToken(context.Context, string) (pan.Tokens, error)
 	List(context.Context, string, string, int, int) (pan.FilePage, error)
 	Info(context.Context, string, string) (pan.FileInfo, error)
 	ReadMetadata(context.Context, string, string, int64) ([]byte, error)
@@ -43,6 +40,16 @@ type accountClient interface {
 	OfflineTasks(context.Context, string, int) (pan.OfflinePage, error)
 	PlayURL(context.Context, string, string, string) ([]pan.PlaySource, error)
 	DownloadURL(context.Context, string, string, string) (string, error)
+	OpenMedia(context.Context, string, string, http.Header) (*http.Response, error)
+}
+
+type storageProvider struct {
+	client      Client
+	name        string
+	begin       func(context.Context) (loginStart, error)
+	sessionLock syncx.ContextLock
+	generation  uint64
+	session     *loginSession
 }
 
 type mountRecord struct {
@@ -64,36 +71,30 @@ func (r mountRecord) source() domain.LibrarySource {
 	}
 }
 
-// Drive coordinates the registry of 115 accounts and their mounts. Every account
+// Drive coordinates the registry of storage accounts and their mounts. Every account
 // is independent; there is no primary account.
 type Drive struct {
-	exportMgr      *export.Manager
-	exportNotifier export.MediaNotifier
-	database       *ent.Client
-	client         Client
-	providers      map[string]Client
-	guangya        *guangya.Client
-	pikpak         *pikpak.Client
+	database  *ent.Client
+	providers map[string]*storageProvider
 
-	mu     sync.Mutex
-	commit syncx.ContextLock
-	work   sync.WaitGroup
-	closed bool
+	mu             sync.Mutex
+	accountCommits [accountCommitShards]syncx.ContextLock
+	work           sync.WaitGroup
+	closed         bool
+	closeOnce      sync.Once
+	refreshOnce    sync.Once
 
-	login            qrLogin
-	guangyaLogin     guangyaLogin
-	pikpakLogin      pikpakLogin
-	mountListener    MountListener
-	media            mediaResolver
-	playbackCopyMu   sync.Mutex
-	playbackTempDirs map[string]string
+	mountListener MountListener
+	media         mediaResolver
+	exportDir     func() string
 
 	// Account profiles come from the provider; reuse them and invalidate when
 	// the stored account or mount changes.
-	statusMu         sync.Mutex
-	accountStatuses  map[string]accountStatusCacheEntry
-	statusGeneration uint64
-	now              func() time.Time
+	statusMu                 sync.Mutex
+	accountStatuses          map[string]accountStatusCacheEntry
+	accountStatusGenerations map[string]uint64
+	statusRefresh            singleflight.Group
+	now                      func() time.Time
 
 	// Credential/authorization versions are runtime invalidation counters for
 	// in-flight sessions; account data itself lives in PanAccount rows.
@@ -102,111 +103,111 @@ type Drive struct {
 	mountVersion        uint64
 	mountsCache         *mountsSnapshot
 	accountRefresh      singleflight.Group
+	folderRequests      singleflight.Group
+	emptyFolders        *ttlcache.Cache[string, bool]
 	refreshStop         chan struct{}
 }
 
-func New(ctx context.Context, db *ent.Client) (*Drive, error) {
-	// The shared token columns still serve Guangya. Retire only the legacy
-	// 115 credentials so account IDs, mounts and existing playback URLs survive.
-	if err := clearLegacy115Tokens(ctx, db); err != nil {
-		return nil, err
-	}
-	gy := guangya.New()
-	client := pan.New()
-	client.EnableDynamicUA()
-	client.SetFallbackStore(ctx, dbFallbackStore{db: db})
-	pk := pikpak.New()
-	d, err := newDrive(ctx, db, map[string]Client{
-		Provider115:     client,
-		ProviderGuangya: gy,
-		ProviderPikPak:  pk,
-	}, gy, pk)
-	if err != nil {
-		client.Close()
-		gy.Close()
-		pk.Close()
-	}
-	return d, err
-}
-
-type dbFallbackStore struct {
-	db *ent.Client
-}
-
-func (s dbFallbackStore) Load(ctx context.Context, name string) (pan.FallbackSnapshot, bool, error) {
-	return database.LoadSetting[pan.FallbackSnapshot](ctx, s.db, "pan.fallback."+name)
-}
-
-func (s dbFallbackStore) Save(ctx context.Context, name string, snap pan.FallbackSnapshot) error {
-	return database.SaveSetting(ctx, s.db, "pan.fallback."+name, snap)
+func New(_ context.Context, db *ent.Client, proxy *netx.ProxyManager) (*Drive, error) {
+	return newDrive(db, map[string]*storageProvider{
+		Provider115:     newQRProvider(pan.New()),
+		ProviderGuangya: newGuangyaProvider(guangya.New()),
+		ProviderPikPak:  newPikPakProvider(pikpak.New(proxy)),
+	}), nil
 }
 
 // NewWithClient keeps the 115-only constructor used by tests.
-func NewWithClient(ctx context.Context, db *ent.Client, client Client) (*Drive, error) {
-	return newDrive(ctx, db, map[string]Client{Provider115: client}, nil, nil)
+func NewWithClient(_ context.Context, db *ent.Client, client Client) (*Drive, error) {
+	return newDrive(db, map[string]*storageProvider{Provider115: newQRProvider(client)}), nil
 }
 
-func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy *guangya.Client, pk *pikpak.Client) (*Drive, error) {
-	d := &Drive{
-		database:            db,
-		client:              providers[Provider115],
-		providers:           providers,
-		guangya:             gy,
-		pikpak:              pk,
-		refreshStop:         make(chan struct{}),
-		accountCredVersions: make(map[string]uint64),
-		accountAuthVersions: make(map[string]uint64),
-		accountStatuses:     make(map[string]accountStatusCacheEntry),
-		now:                 time.Now,
+func newDrive(db *ent.Client, providers map[string]*storageProvider) *Drive {
+	return &Drive{
+		database:                 db,
+		providers:                providers,
+		refreshStop:              make(chan struct{}),
+		emptyFolders:             ttlcache.New[string, bool](30*time.Second, 256),
+		accountCredVersions:      make(map[string]uint64),
+		accountAuthVersions:      make(map[string]uint64),
+		accountStatuses:          make(map[string]accountStatusCacheEntry),
+		accountStatusGenerations: make(map[string]uint64),
+		now:                      time.Now,
 	}
-	d.login.drive = d
-	d.guangyaLogin.drive = d
-	d.pikpakLogin.drive = d
-	return d, nil
+}
+
+func accountCommitShard(accountID string) int {
+	hash := uint32(2166136261)
+	for i := 0; i < len(accountID); i++ {
+		hash ^= uint32(accountID[i])
+		hash *= 16777619
+	}
+	return int(hash & (accountCommitShards - 1))
+}
+
+func (d *Drive) accountCommitLock(accountID string) *syncx.ContextLock {
+	return &d.accountCommits[accountCommitShard(accountID)]
+}
+
+func (d *Drive) withAccountCommit(ctx context.Context, accountID string, fn func() error) error {
+	lock := d.accountCommitLock(accountID)
+	if err := lock.Lock(ctx); err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	return fn()
+}
+
+func (d *Drive) withAllAccountCommits(ctx context.Context, fn func() error) error {
+	locked := 0
+	for i := range d.accountCommits {
+		if err := d.accountCommits[i].Lock(ctx); err != nil {
+			for j := locked - 1; j >= 0; j-- {
+				d.accountCommits[j].Unlock()
+			}
+			return err
+		}
+		locked++
+	}
+	defer func() {
+		for i := locked - 1; i >= 0; i-- {
+			d.accountCommits[i].Unlock()
+		}
+	}()
+	return fn()
 }
 
 func (d *Drive) providerClient(provider string) (Client, bool) {
 	if provider == "" {
 		provider = Provider115
 	}
-	client, ok := d.providers[provider]
-	return client, ok
+	entry := d.providers[provider]
+	if entry == nil || entry.client == nil {
+		return nil, false
+	}
+	return entry.client, true
+}
+
+// SetExportDir configures the live Emby export directory used for cleanup.
+func (d *Drive) SetExportDir(dir func() string) {
+	d.exportDir = dir
 }
 
 func (d *Drive) Close() {
-	d.mu.Lock()
-	if !d.closed {
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
 		d.closed = true
 		if d.refreshStop != nil {
 			close(d.refreshStop)
+			d.refreshStop = nil
 		}
-	}
-	d.mu.Unlock()
-	d.work.Wait()
-	if d.client != nil {
-		d.client.Close()
-	}
-	if d.guangya != nil && Client(d.guangya) != d.client {
-		d.guangya.Close()
-	}
-	if d.pikpak != nil {
-		d.pikpak.Close()
-	}
-}
-
-var preClosedCh = func() chan struct{} {
-	ch := make(chan struct{})
-	close(ch)
-	return ch
-}()
-
-func (d *Drive) closedCh() <-chan struct{} {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return preClosedCh
-	}
-	return d.refreshStop
+		d.mu.Unlock()
+		d.work.Wait()
+		for _, provider := range d.providers {
+			if provider.client != nil {
+				provider.client.Close()
+			}
+		}
+	})
 }
 
 func (d *Drive) closedState() bool {
@@ -230,21 +231,9 @@ func (d *Drive) StartWork() (func(), bool) {
 
 // Commit executes a database transaction under the drive commit lock.
 func (d *Drive) Commit(ctx context.Context, fn func(tx *ent.Tx) error) error {
-	if err := d.commit.Lock(ctx); err != nil {
-		return err
-	}
-	defer d.commit.Unlock()
-	return ent.WithTx(ctx, d.database, fn)
-}
-
-// OpenMedia streams media from the default 115 client. Callers that may handle
-// other providers should use OpenMediaFor.
-func (d *Drive) OpenMedia(ctx context.Context, method, address string, headers http.Header) (*http.Response, error) {
-	client, ok := d.providerClient(Provider115)
-	if !ok {
-		return nil, domain.E(domain.KindInvalid, "115 client is not configured", nil)
-	}
-	return client.OpenMedia(ctx, method, address, headers)
+	return d.withAllAccountCommits(ctx, func() error {
+		return ent.WithTx(ctx, d.database, fn)
+	})
 }
 
 // OpenMediaFor streams media through the client that owns accountID.
@@ -264,10 +253,4 @@ func (d *Drive) OpenMediaByProvider(ctx context.Context, provider, method, addre
 		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 	}
 	return client.OpenMedia(ctx, method, address, headers)
-}
-
-// SetExportCleanup connects explicit account removal to the current Emby export configuration.
-func (d *Drive) SetExportCleanup(mgr *export.Manager, notifier export.MediaNotifier) {
-	d.exportMgr = mgr
-	d.exportNotifier = notifier
 }

@@ -1,8 +1,6 @@
 package export
 
 import (
-	"bytes"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +29,7 @@ func TestWriteMedia_WritesSTRMLast(t *testing.T) {
 		t.Fatalf("WriteMedia failed: %v", err)
 	}
 
-	movieDir := filepath.Join(embyDir, "Miyabi", "SSIS", "SSIS-999")
+	movieDir := filepath.Join(embyDir, "SSIS", "SSIS-999")
 	posterStat, err := os.Stat(filepath.Join(movieDir, "poster.jpg"))
 	if err != nil {
 		t.Fatalf("poster not found: %v", err)
@@ -39,6 +37,9 @@ func TestWriteMedia_WritesSTRMLast(t *testing.T) {
 	nfoStat, err := os.Stat(filepath.Join(movieDir, "SSIS-999.nfo"))
 	if err != nil {
 		t.Fatalf("nfo not found: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(movieDir, "movie.nfo")); err != nil {
+		t.Fatalf("movie.nfo not found: %v", err)
 	}
 	strmStat, err := os.Stat(filepath.Join(movieDir, "SSIS-999.strm"))
 	if err != nil {
@@ -106,7 +107,7 @@ func TestWriteMedia_CleansObsoleteSTRM(t *testing.T) {
 		t.Fatalf("first export failed: %v", err)
 	}
 
-	movieDir := filepath.Join(embyDir, "Miyabi", "MIDE", "MIDE-123")
+	movieDir := filepath.Join(embyDir, "MIDE", "MIDE-123")
 	if _, err := os.Stat(filepath.Join(movieDir, "MIDE-123.strm")); err != nil {
 		t.Fatalf("expected MIDE-123.strm to exist: %v", err)
 	}
@@ -161,25 +162,7 @@ func TestWriteMedia_MultiVideoOrder(t *testing.T) {
 		t.Fatalf("WriteMedia failed: %v", err)
 	}
 
-	movieDir := filepath.Join(embyDir, "Miyabi", "STARS", "STARS-001")
-	shared, err := os.ReadFile(filepath.Join(movieDir, "STARS-001.nfo"))
-	if err != nil || len(shared) == 0 {
-		t.Fatalf("shared NFO missing: %v", err)
-	}
-	folderNFO := filepath.Join(movieDir, "movie.nfo")
-	body, err := os.ReadFile(folderNFO)
-	if err != nil || !bytes.HasPrefix(body, shared) || !bytes.HasSuffix(body, []byte(stackNFOMarker+"\n")) {
-		t.Fatalf("folder NFO does not carry exported metadata: %v", err)
-	}
-	if err := os.WriteFile(folderNFO, []byte("user NFO"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := WriteMedia(Config{EmbyDir: embyDir, PublicURL: "http://localhost:8080", STRMToken: "tok"}, "STARS-001", doc, videos, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if body, err := os.ReadFile(folderNFO); err != nil || string(body) != "user NFO" {
-		t.Fatalf("custom folder NFO was changed: %v", err)
-	}
+	movieDir := filepath.Join(embyDir, "STARS", "STARS-001")
 	cd1Bytes, err := os.ReadFile(filepath.Join(movieDir, "STARS-001-cd1.strm"))
 	if err != nil {
 		t.Fatalf("cd1 strm missing: %v", err)
@@ -194,48 +177,6 @@ func TestWriteMedia_MultiVideoOrder(t *testing.T) {
 	}
 	if !strings.Contains(string(cd2Bytes), "vid-part2") {
 		t.Fatalf("expected cd2 strm to contain vid-part2, got %s", string(cd2Bytes))
-	}
-}
-
-func TestSingleSTRMExportIgnoresNonregularFolderNFO(t *testing.T) {
-	cfg := Config{EmbyDir: t.TempDir(), PublicURL: "http://localhost:8080"}
-	const code = "TEST-123"
-	dir := EmbyMovieDir(cfg.EmbyDir, code)
-	if err := os.MkdirAll(filepath.Join(dir, "movie.nfo"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	video := pan.File{ID: "original", Name: code + ".mp4"}
-	if _, err := WriteMedia(cfg, code, nfo.Movie{Code: code}, []pan.File{video}, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, code+".strm")); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestWriteMediaPreservesLateDiscNumber(t *testing.T) {
-	cfg := Config{EmbyDir: t.TempDir(), PublicURL: "http://localhost:8080", STRMToken: "fixture"}
-	code := "TEST-123"
-	late := pan.File{ID: "second", Name: code + "-cd2.mp4"}
-	first := pan.File{ID: "first", Name: code + ".mp4"}
-	for _, files := range [][]pan.File{{late}, {late, first}} {
-		if _, err := WriteMedia(cfg, code, nfo.Movie{Code: code}, files, nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		dir := EmbyMovieDir(cfg.EmbyDir, code)
-		for i, id := range []string{"first", "second"} {
-			p := filepath.Join(dir, fmt.Sprintf("%s-cd%d.strm", code, i+1))
-			b, err := os.ReadFile(p)
-			if i == 0 && len(files) == 1 {
-				if !os.IsNotExist(err) {
-					t.Fatal("cd1 must not exist before first disc arrives")
-				}
-				continue
-			}
-			if err != nil || string(b) != string(STRMContent(cfg.PublicURL, id, cfg.STRMToken)) {
-				t.Fatalf("disc %d has wrong target: err=%v", i+1, err)
-			}
-		}
 	}
 }
 
@@ -254,7 +195,7 @@ func TestWriteMedia_WritesMovieNFOForMultiPart(t *testing.T) {
 		t.Fatalf("WriteMedia failed: %v", err)
 	}
 
-	movieDir := EmbyMovieDir(embyDir, "ABP-123")
+	movieDir := filepath.Join(embyDir, "ABP", "ABP-123")
 	for _, name := range []string{"ABP-123.nfo", "movie.nfo"} {
 		body, err := os.ReadFile(filepath.Join(movieDir, name))
 		if err != nil {

@@ -75,6 +75,64 @@ func TestLocalScanRemovesDeletedFilesThroughTheTaskFlow(t *testing.T) {
 	}
 }
 
+func TestLocalScanPublishesOneLibraryRevision(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	registry := tasks.NewRegistry()
+	queue := tasks.NewService(store.Client, registry)
+	root := t.TempDir()
+	mgr := export.NewManager(export.Config{EmbyDir: root})
+	lib := New(store.Client, nil, queue, nil, Options{ExportManager: mgr})
+	registry.Register(tasks.NewHandler(tasks.KindScan, lib.Scan, lib.Finished))
+	if err := os.WriteFile(filepath.Join(root, "ABC-123.strm"), []byte("https://example.com/video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.startLocalScan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, err := queue.Queue().Claim(ctx, []tasks.Kind{tasks.KindScan})
+	if err != nil || job == nil {
+		t.Fatalf("claim: %v %v", job, err)
+	}
+	before := queue.Revisions().Library
+	if err := lib.Scan(ctx, *job); err != nil {
+		t.Fatal(err)
+	}
+	if got := queue.Revisions().Library; got != before+1 {
+		t.Fatalf("library revision after scan = %d, want %d", got, before+1)
+	}
+	if err := queue.Queue().Finish(ctx, job.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := queue.Revisions().Library; got != before+1 {
+		t.Fatalf("library revision after finish = %d, want %d", got, before+1)
+	}
+}
+
+func TestLocalMetadataModeSkipsReferencesToOtherRoots(t *testing.T) {
+	lib, queued, _ := libraryFixture(t)
+	ctx := t.Context()
+	film := lib.database.Movie.Create().SetCode("LOC-001").SetScrapeStatus(movie.ScrapeStatusPending).SaveX(ctx)
+	lib.database.File.Create().SetFileID("local-video").SetName("LOC-001.mp4").SetSize(1).
+		SetAccountID(domain.LocalAccountID).SetRootID(t.TempDir()).SetMovieID(film.ID).ExecX(ctx)
+	payload := domain.ScanPayload{Source: domain.LibrarySource{
+		AccountID: domain.LocalAccountID, Directory: domain.LibraryDirectory{ID: t.TempDir()},
+	}}
+	for _, metadataOnly := range []bool{true, false} {
+		payload.MetadataOnly = metadataOnly
+		if err := lib.applyLocalMetadataMode(ctx, queued.ID, payload, []int{film.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if lib.database.Movie.GetX(ctx, film.ID).ScrapeStatus != movie.ScrapeStatusPending || len(scrapePayloadsByMovie(t, lib)) != 0 {
+			t.Fatalf("another root changed the movie, metadataOnly=%t", metadataOnly)
+		}
+	}
+}
+
 func TestLocalScanWorkflow(t *testing.T) {
 	ctx := t.Context()
 	store, err := database.Open(ctx, t.TempDir())

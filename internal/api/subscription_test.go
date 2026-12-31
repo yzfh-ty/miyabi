@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 	"github.com/ppxb/miyabi/internal/monitor"
+	"github.com/ppxb/miyabi/internal/settings"
 )
 
 type subscriptionStub struct {
@@ -22,6 +23,8 @@ type subscriptionStub struct {
 	actorFeedPage     int
 	actorFeedLimit    int
 	actorFeedCalls    int
+	actorFeedItems    []monitor.Item
+	actorFeedTotal    int
 	addedActor        string
 }
 
@@ -33,14 +36,20 @@ func (s *subscriptionStub) Targets(_ context.Context, kind string) ([]monitor.Ta
 	}, nil
 }
 
-func (s *subscriptionStub) ActorFeed(_ context.Context, actorID, page, limit int) ([]monitor.Item, error) {
+func (s *subscriptionStub) ActorFeedPage(_ context.Context, actorID, page, limit int) (monitor.ItemPage, error) {
 	s.actorFeedCalls++
 	s.actorFeedID = actorID
 	s.actorFeedPage = page
 	s.actorFeedLimit = limit
-	return []monitor.Item{
-		{ID: 3, Kind: "movie", TargetID: "m-spawned", Title: "Spawned"},
-	}, nil
+	items := s.actorFeedItems
+	if items == nil {
+		items = []monitor.Item{{ID: 3, Kind: "movie", TargetID: "m-spawned", Title: "Spawned"}}
+	}
+	total := s.actorFeedTotal
+	if total == 0 {
+		total = len(items)
+	}
+	return monitor.ItemPage{Items: items, Total: total, Page: page, Limit: limit}, nil
 }
 
 func (s *subscriptionStub) AddActor(_ context.Context, actorKey string) (monitor.Item, error) {
@@ -71,9 +80,16 @@ func TestSubscriptionCreateOnlyAcceptsActors(t *testing.T) {
 	}
 }
 
-func (s *subscriptionStub) UpdateConfig(_ context.Context, cfg monitor.Config) (monitor.Config, error) {
-	if cfg.CheckTime == "" {
-		cfg.CheckTime = "00:00"
+type subscriptionSettingsStub struct{}
+
+func (s *subscriptionSettingsStub) Subscription(context.Context) (settings.Subscription, error) {
+	return settings.DefaultSubscription(), nil
+}
+
+func (s *subscriptionSettingsStub) UpdateSubscription(_ context.Context, cfg settings.Subscription) (settings.Subscription, error) {
+	cfg = cfg.Normalized()
+	if err := cfg.Validate(); err != nil {
+		return settings.Subscription{}, err
 	}
 	return cfg, nil
 }
@@ -108,12 +124,12 @@ func TestSubscriptionActorFeedEndpoint(t *testing.T) {
 		status          int
 		id, page, limit int
 	}{
-		{"/feed", http.StatusOK, 0, 1, 50},
+		{"/feed", http.StatusOK, 0, 1, 20},
 		{"/feed?page=2&limit=20", http.StatusOK, 0, 2, 20},
-		{"/42/feed", http.StatusOK, 42, 1, 50},
+		{"/42/feed", http.StatusOK, 42, 1, 20},
 		{"/42/feed?page=3&limit=100", http.StatusOK, 42, 3, 100},
-		{"/feed?kind=unused", http.StatusOK, 0, 1, 50},
-		{"/42/feed?kind=unused", http.StatusOK, 42, 1, 50},
+		{"/feed?kind=unused", http.StatusOK, 0, 1, 20},
+		{"/42/feed?kind=unused", http.StatusOK, 42, 1, 20},
 		{"/abc/feed", http.StatusBadRequest, 0, 0, 0},
 		{"/0/feed", http.StatusBadRequest, 0, 0, 0},
 		{"/-1/feed", http.StatusBadRequest, 0, 0, 0},
@@ -146,17 +162,58 @@ func TestSubscriptionActorFeedEndpoint(t *testing.T) {
 			if stub.actorFeedCalls != 1 || stub.actorFeedID != tc.id || stub.actorFeedPage != tc.page || stub.actorFeedLimit != tc.limit {
 				t.Fatalf("unexpected feed call: %+v", stub)
 			}
-			var items []monitor.Item
-			if err := json.Unmarshal(response.Body.Bytes(), &items); err != nil || len(items) != 1 || items[0].ID != 3 {
+			var page struct {
+				Items []monitor.Item `json:"items"`
+				Total int            `json:"total"`
+				Page  int            `json:"page"`
+				Limit int            `json:"limit"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || len(page.Items) != 1 || page.Items[0].ID != 3 ||
+				page.Total != 1 || page.Page != tc.page || page.Limit != tc.limit {
 				t.Fatalf("unexpected feed response: %s (%v)", response.Body, err)
 			}
 		})
 	}
 }
 
+func TestSubscriptionActorFeedReportsServerTotal(t *testing.T) {
+	stub := &subscriptionStub{
+		actorFeedItems: []monitor.Item{
+			{ID: 1, Kind: "movie", TargetID: "m-1", Title: "One"},
+			{ID: 2, Kind: "movie", TargetID: "m-2", Title: "Two"},
+		},
+		actorFeedTotal: 5,
+	}
+	router := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Monitor: stub, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/subscriptions/actors/feed?limit=2", nil))
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d: %s", response.Code, response.Body)
+	}
+	var page struct {
+		Items []monitor.Item `json:"items"`
+		Total int            `json:"total"`
+		Page  int            `json:"page"`
+		Limit int            `json:"limit"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 || page.Items[0].ID != 1 || page.Items[1].ID != 2 {
+		t.Fatalf("unexpected items: %s", response.Body)
+	}
+	if page.Total != 5 || page.Page != 1 || page.Limit != 2 {
+		t.Fatalf("expected total=5 page=1 limit=2: %s", response.Body)
+	}
+	if stub.actorFeedLimit != 2 {
+		t.Fatalf("handler requested limit %d, want 2", stub.actorFeedLimit)
+	}
+}
+
 func TestSubscriptionSettingsUpdateHandler_ReturnsNormalizedConfig(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	stub := &subscriptionStub{}
+	stub := &subscriptionSettingsStub{}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPut, "/api/settings/subscription", bytes.NewReader([]byte(`{"check_time":""}`)))
@@ -167,11 +224,14 @@ func TestSubscriptionSettingsUpdateHandler_ReturnsNormalizedConfig(t *testing.T)
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	var res monitor.Config
+	var res settings.Subscription
 	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
 		t.Fatal(err)
 	}
 	if res.CheckTime != "00:00" {
 		t.Fatalf("expected normalized check_time '00:00', got %q", res.CheckTime)
+	}
+	if res.AutoDownload.Mode != settings.AutoDownloadOff {
+		t.Fatalf("expected default auto download off, got %q", res.AutoDownload.Mode)
 	}
 }

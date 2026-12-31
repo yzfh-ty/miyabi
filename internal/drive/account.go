@@ -1,6 +1,8 @@
 package drive
 
 import (
+	"context"
+	"strings"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -12,14 +14,45 @@ const (
 	upstreamTimeout = 45 * time.Second
 )
 
-// AccountStatus describes one cloud account and its mounted library directory.
+// AccountStatus describes one cloud account and its mounted library directories.
 type AccountStatus struct {
-	AccountID             string                    `json:"account_id,omitempty"`
-	Provider              string                    `json:"provider,omitempty"`
-	Connected             bool                      `json:"connected"`
-	RateLimited           bool                      `json:"rate_limited,omitempty"`
-	Account               *pan.Account              `json:"account,omitempty"`
-	Directory             *domain.LibraryDirectory  `json:"directory,omitempty"`
-	DownloadDirectory     *domain.LibraryDirectory  `json:"download_directory,omitempty"`
-	PrescrapedDirectories []domain.LibraryDirectory `json:"prescraped_directories,omitempty"`
+	AccountID   string                    `json:"account_id,omitempty"`
+	Provider    string                    `json:"provider,omitempty"`
+	Connected   bool                      `json:"connected"`
+	Account     *pan.Account              `json:"account,omitempty"`
+	Directories []domain.LibraryDirectory `json:"directories,omitempty"`
+}
+
+func (d *Drive) acceptLogin(ctx context.Context, providerID string, session *loginSession, accountID string) (LoginStatus, error) {
+	provider := d.providers[providerID]
+	accountID = strings.TrimSpace(accountID)
+	if err := provider.sessionLock.Lock(ctx); err != nil {
+		return LoginStatus{}, err
+	}
+	defer provider.sessionLock.Unlock()
+	d.mu.Lock()
+	closed, current := d.closed, provider.session == session
+	d.mu.Unlock()
+	if closed {
+		return LoginStatus{}, context.Canceled
+	}
+	if !current {
+		return LoginStatus{State: pan.LoginCanceled}, nil
+	}
+	if accountID == "" {
+		// Never store an account without an id; finish the session so the
+		// frontend reports the missing identity instead of polling again.
+		return session.finish(pan.LoginAuthorized, ""), nil
+	}
+	if err := d.withAccountCommit(ctx, accountID, func() error {
+		if err := d.saveAccountTokensLocked(ctx, accountID, *session.tokens, providerID); err != nil {
+			return err
+		}
+		d.bumpAccountCredential(accountID)
+		d.bumpAccountAuthorization(accountID)
+		return nil
+	}); err != nil {
+		return LoginStatus{}, err
+	}
+	return session.finish(pan.LoginAuthorized, accountID), nil
 }

@@ -2,21 +2,22 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/ppxb/miyabi/internal/actors"
 	"github.com/ppxb/miyabi/internal/domain"
-	lib "github.com/ppxb/miyabi/internal/library"
 )
 
 // ActorManager exposes the canonical actor read model.
 type ActorManager interface {
 	Catalog(context.Context, actors.CatalogFilter) (actors.Page, error)
 	Detail(context.Context, int) (actors.Detail, error)
+	Works(context.Context, int, int, int) (actors.WorksPage, error)
 	FetchImage(context.Context, int, int) ([]byte, error)
-	FetchAvatar(context.Context, int) ([]byte, error)
+	FetchAvatar(context.Context, int, int) ([]byte, error)
 	Settings(context.Context) ([]domain.SourceToggle, error)
 	UpdateSettings(context.Context, []domain.SourceToggle) error
 	RebuildIdentities(context.Context) (int, error)
@@ -56,8 +57,9 @@ func actorListHandler(manager ActorManager) gin.HandlerFunc {
 		query, ok := bindQuery[struct {
 			Query  string `form:"q"`
 			Page   int    `form:"page,default=1" binding:"min=1"`
-			Limit  int    `form:"limit,default=24" binding:"min=1,max=100"`
+			Limit  int    `form:"limit,default=40" binding:"min=1,max=100"`
 			Follow string `form:"follow" binding:"omitempty,oneof=followed unfollowed"`
+			Sort   string `form:"sort" binding:"omitempty,oneof=name movie_count"`
 		}](c)
 		if !ok {
 			return
@@ -70,6 +72,7 @@ func actorListHandler(manager ActorManager) gin.HandlerFunc {
 		result, err := manager.Catalog(c.Request.Context(), actors.CatalogFilter{
 			Query:     query.Query,
 			Following: following,
+			Sort:      query.Sort,
 			Page:      query.Page,
 			Limit:     query.Limit,
 		})
@@ -82,33 +85,48 @@ type actorURI struct {
 	ID int `uri:"key" binding:"required,min=1"`
 }
 
-type actorDetailResponse struct {
-	actors.Detail
-	Films lib.Page `json:"films"`
-}
-
-func actorDetailHandler(manager ActorManager, library LibraryManager) gin.HandlerFunc {
+func actorDetailHandler(manager ActorManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[actorURI](c)
 		if !ok {
 			return
 		}
 		detail, err := manager.Detail(c.Request.Context(), uri.ID)
-		if err != nil {
-			c.Error(err)
+		respond(c, detail, err)
+	}
+}
+
+type filteredActorWorks interface {
+	WorksFiltered(context.Context, int, int, int, actors.WorksFilter) (actors.WorksPage, error)
+}
+
+func actorWorksHandler(manager ActorManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		uri, ok := bindURI[actorURI](c)
+		if !ok {
 			return
 		}
-		films, err := library.BrowseMovies(c.Request.Context(), lib.BrowseFilter{
-			ActorNames: detail.Names,
-			Sort:       "release",
-			Page:       1,
-			Limit:      100,
-		})
-		if err != nil {
-			c.Error(err)
+		query, ok := bindQuery[struct {
+			Page   int    `form:"page,default=1" binding:"min=1,max=100000000"`
+			Limit  int    `form:"limit,default=8" binding:"min=1,max=50"`
+			Filter string `form:"filter" binding:"omitempty,oneof=in_library not_in_library"`
+		}](c)
+		if !ok {
 			return
 		}
-		respond(c, actorDetailResponse{Detail: detail, Films: films}, nil)
+		filter := actors.WorksFilter(query.Filter)
+		var result actors.WorksPage
+		var err error
+		if filter != actors.WorksFilterAll {
+			if filtered, ok := manager.(filteredActorWorks); ok {
+				result, err = filtered.WorksFiltered(c.Request.Context(), uri.ID, query.Page, query.Limit, filter)
+			} else {
+				result, err = manager.Works(c.Request.Context(), uri.ID, query.Page, query.Limit)
+			}
+		} else {
+			result, err = manager.Works(c.Request.Context(), uri.ID, query.Page, query.Limit)
+		}
+		respond(c, result, err)
 	}
 }
 
@@ -126,14 +144,35 @@ func actorImageHandler(manager ActorManager) gin.HandlerFunc {
 	}
 }
 
+var errAvatarWidth = errors.New("头像宽度仅支持 128 或 256")
+
 func actorAvatarHandler(manager ActorManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[actorURI](c)
 		if !ok {
 			return
 		}
-		data, err := manager.FetchAvatar(c.Request.Context(), uri.ID)
+		width, ok := avatarWidth(c.Query("w"))
+		if !ok {
+			c.Error(badRequest(errAvatarWidth))
+			return
+		}
+		data, err := manager.FetchAvatar(c.Request.Context(), uri.ID, width)
 		writeActorImage(c, data, err)
+	}
+}
+
+// avatarWidth maps the requested variant to a width; zero means the original.
+func avatarWidth(raw string) (int, bool) {
+	switch raw {
+	case "":
+		return 0, true
+	case "128":
+		return 128, true
+	case "256":
+		return 256, true
+	default:
+		return 0, false
 	}
 }
 
@@ -149,6 +188,5 @@ func writeActorImage(c *gin.Context, data []byte, err error) {
 		c.Error(err)
 		return
 	}
-	c.Header("Cache-Control", "private, max-age=86400")
-	c.Data(http.StatusOK, http.DetectContentType(data), data)
+	writeCachedImage(c, data, http.DetectContentType(data), 86400)
 }

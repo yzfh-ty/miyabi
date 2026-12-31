@@ -4,7 +4,21 @@ import { apiGet } from './client'
 import { discoverKeys, findCachedJavdbID, findCachedMovieCard } from './movie-detail-cache'
 
 export type ReleaseStatus = 'unknown' | 'released' | 'upcoming'
-export type Zone = 'censored' | 'uncensored' | 'western' | 'fc2' | 'anime'
+
+export const ZONES = ['censored', 'uncensored', 'fc2', 'western', 'anime'] as const
+export type Zone = (typeof ZONES)[number]
+
+export const MAIN_CATEGORIES = ['p', 'z', 'k', 'm', 'c', 's', 'i', 'v'] as const
+export type MainCategory = (typeof MAIN_CATEGORIES)[number]
+
+export function isZone(value: unknown): value is Zone {
+  return typeof value === 'string' && (ZONES as readonly string[]).includes(value)
+}
+
+export function isMainCategory(value: unknown): value is MainCategory {
+  return typeof value === 'string' && (MAIN_CATEGORIES as readonly string[]).includes(value)
+}
+
 export type EntityType = 'actor' | 'series' | 'maker' | 'director'
 
 export type MovieReference = {
@@ -79,6 +93,11 @@ export type DiscoverMovieDetail = DiscoverMovie & {
   related_movies: MovieReference[]
 }
 
+export type DiscoverMoviePage = {
+  movies: DiscoverMovie[]
+  has_more: boolean
+}
+
 export type DiscoverMagnet = {
   hash: string
   name: string
@@ -103,7 +122,7 @@ export type BrowseMoviesParams = {
   zone?: Zone
   entityType?: EntityType
   entityID?: string
-  main?: string[]
+  main?: MainCategory[]
   tagIds?: string[]
   year?: string
   month?: string
@@ -121,7 +140,7 @@ export function discoverMoviesOptions(params: BrowseMoviesParams) {
     // reuses the response instead of asking again.
     staleTime: 60_000,
     queryFn: ({ signal }) =>
-      apiGet<DiscoverMovie[]>(
+      apiGet<DiscoverMoviePage>(
         '/api/discover/movies',
         {
           zone: params.zone,
@@ -143,6 +162,40 @@ export function discoverMoviesOptions(params: BrowseMoviesParams) {
 
 export function useDiscoverMovies(params: BrowseMoviesParams) {
   return useQuery(discoverMoviesOptions(params))
+}
+
+export type JavDBSearchParams = {
+  q: string
+  page: number
+  limit?: number
+}
+
+export function useJavDBSearch(params: JavDBSearchParams) {
+  return useQuery({
+    queryKey: discoverKeys.search(params),
+    queryFn: ({ signal }) =>
+      apiGet<DiscoverMoviePage>(
+        '/api/discover/search',
+        { q: params.q, page: params.page, limit: params.limit },
+        signal
+      ),
+    enabled: params.q.length > 0,
+    // Keep the previous page while paging, but never show another keyword's
+    // empty result as placeholder data.
+    placeholderData: (previousData, previousQuery) => {
+      const previous = previousQuery?.queryKey[2] as JavDBSearchParams | undefined
+      return previous?.q === params.q ? previousData : undefined
+    },
+    staleTime: 60_000
+  })
+}
+
+export function useDiscoverTags(zone: Zone) {
+  return useQuery({
+    queryKey: discoverKeys.tags(zone),
+    queryFn: ({ signal }) => apiGet<TagCategory[]>('/api/discover/tags', { zone }, signal),
+    staleTime: 24 * 60 * 60_000
+  })
 }
 
 export function useDiscoverMovie(id: string, code?: string, javdbId?: string) {
@@ -175,13 +228,13 @@ function cardToDetail(movie: DiscoverMovie): DiscoverMovieDetail {
   }
 }
 
-// JavDB magnets join only when the movie's JavDB id is known: from a cached
-// catalogue card here, or from the library record on the server.
+// Explicit IDs distinguish confirmed results from earlier code-only lookups.
+// Opportunistic cache hints should not restart an in-flight request.
 export function useDiscoverMagnets(id: string, code?: string, knownJavdbID?: string) {
   const client = useQueryClient()
   const javdbID = knownJavdbID ?? findCachedJavdbID(client, id)
   return useQuery({
-    queryKey: discoverKeys.magnets(id, code, javdbID),
+    queryKey: discoverKeys.magnets(id, code, knownJavdbID),
     queryFn: ({ signal }) =>
       apiGet<DiscoverMagnet[]>(
         `/api/discover/movies/${encodeURIComponent(id)}/magnets`,
@@ -191,16 +244,4 @@ export function useDiscoverMagnets(id: string, code?: string, knownJavdbID?: str
     staleTime: 60_000,
     enabled: Boolean(code)
   })
-}
-
-export function discoverTagsOptions(zone: Zone) {
-  return queryOptions({
-    queryKey: discoverKeys.tags(zone),
-    queryFn: ({ signal }) => apiGet<TagCategory[]>('/api/discover/tags', { zone }, signal),
-    staleTime: 24 * 60 * 60_000
-  })
-}
-
-export function useDiscoverTags(zone: Zone) {
-  return useQuery(discoverTagsOptions(zone))
 }

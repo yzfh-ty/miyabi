@@ -51,38 +51,6 @@ type wireMoviesData struct {
 	Movies []wireMovie `json:"movies"`
 }
 
-type wireMovieData struct {
-	Movie wireMovieDetail `json:"movie"`
-}
-
-type wireMovieDetail struct {
-	wireMovie
-	Type          *int                 `json:"type"`
-	ActorMovies   []wireMovieReference `json:"actor_movies"`
-	RelatedMovies []wireMovieReference `json:"relative_movies"`
-}
-
-type wireMovieReference struct {
-	ID       string `json:"id"`
-	Number   string `json:"number"`
-	ThumbURL string `json:"thumb_url"`
-	CoverURL string `json:"cover_url"`
-}
-
-type wireMagnetsData struct {
-	Magnets []wireMagnet `json:"magnets"`
-}
-
-type wireMagnet struct {
-	Hash       string `json:"hash"`
-	Name       string `json:"name"`
-	SizeMiB    int64  `json:"size"`
-	CNSub      bool   `json:"cnsub"`
-	HD         bool   `json:"hd"`
-	FilesCount int    `json:"files_count"`
-	CreatedAt  string `json:"created_at"`
-}
-
 // A score can be a JSON number or a quoted decimal; null means no rating.
 type wireRating float64
 
@@ -145,6 +113,7 @@ type wireActor struct {
 type wireTag struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
+	NameZHT    string `json:"name_zht"`
 	CategoryID string `json:"category_id"`
 }
 
@@ -153,7 +122,24 @@ type wireTagsData struct {
 }
 
 type wireTagCategory struct {
-	ID   string    `json:"category_id"`
-	Name string    `json:"category"`
-	Tags []wireTag `json:"tags"`
+	ID          string    `json:"category_id"`
+	Name        string    `json:"category"`
+	CategoryZHT string    `json:"category_zht"`
+	Tags        []wireTag `json:"tags"`
+}
+
+// tagCategoryDisplayName prefers the localized category name when present.
+func tagCategoryDisplayName(category wireTagCategory) string {
+	if category.CategoryZHT != "" {
+		return category.CategoryZHT
+	}
+	return category.Name
+}
+
+// tagDisplayName prefers JavDB's Traditional Chinese tag name.
+func tagDisplayName(tag wireTag) string {
+	if tag.NameZHT != "" {
+		return tag.NameZHT
+	}
+	return tag.Name
 }

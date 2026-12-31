@@ -1,6 +1,8 @@
 package database
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -8,8 +10,150 @@ import (
 	"testing"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/nfo"
 )
+
+func assertUserVersion(t *testing.T, store *Store, want int) {
+	t.Helper()
+	var version int
+	if err := store.db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != want {
+		t.Fatalf("user_version = %d, want %d", version, want)
+	}
+}
+
+func TestOpenSkipsCompletedLegacyMigration(t *testing.T) {
+	for _, version := range []int{mountMigrationVersion, mountMigrationVersion + 1} {
+		t.Run(fmt.Sprintf("version_%d", version), func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			store, err := Open(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertUserVersion(t, store, mountMigrationVersion)
+			if _, err := store.db.ExecContext(ctx, fmt.Sprintf(`
+				ALTER TABLE tags ADD COLUMN name_zht TEXT;
+				PRAGMA user_version = %d`, version)); err != nil {
+				_ = store.Close()
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			assertUserVersion(t, reopened, version)
+			if !hasColumn(t, reopened, "tags", "name_zht") {
+				t.Fatal("legacy cleanup ran again")
+			}
+		})
+	}
+}
+
+func TestLegacyStepRechecksVersionAfterAnotherWriterCommits(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	writer, err := store.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	for _, version := range []int{legacyMigrationVersion, legacyMigrationVersion + 1} {
+		if _, err := writer.ExecContext(ctx, `PRAGMA user_version = 0`); err != nil {
+			t.Fatal(err)
+		}
+		assertUserVersion(t, store, 0)
+		if _, err := writer.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", version)); err != nil {
+			t.Fatal(err)
+		}
+		if err := runLegacyStep(ctx, store.db, func(context.Context, *sql.Tx) error {
+			return fmt.Errorf("migration ran after another writer committed version %d", version)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertUserVersion(t, store, version)
+	}
+}
+
+func TestLegacyMigrationRollsBackAndRetries(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.db.ExecContext(ctx, `
+		PRAGMA user_version = 0;
+		ALTER TABLE actors ADD COLUMN name_zht TEXT;
+		ALTER TABLE tags ADD COLUMN name_zht TEXT;
+		CREATE INDEX block_cleanup ON tags(name_zht)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(ctx, store.db, store.Client); err == nil || !strings.Contains(err.Error(), "drop tags.name_zht") {
+		t.Fatalf("expected blocked column migration, got %v", err)
+	}
+	assertUserVersion(t, store, 0)
+	if !hasColumn(t, store, "actors", "name_zht") {
+		t.Fatal("earlier column change was not rolled back")
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP INDEX block_cleanup`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(ctx, store.db, store.Client); err != nil {
+		t.Fatal(err)
+	}
+	assertUserVersion(t, store, mountMigrationVersion)
+}
+
+func TestOpenMigratesLegacyMountToPanMounts(t *testing.T) {
+	ctx := t.Context()
+	directory := t.TempDir()
+	store, err := Open(ctx, directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Client.PanAccount.Create().
+		SetAccountID("A").
+		SetProvider("guangya").
+		SetAccessToken("token").
+		SetDirectoryID("10").
+		SetDirectoryName("Movies").
+		SetDirectoryPath("/Movies").
+		Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(ctx, directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	mounts, err := store.Client.PanMount.Query().All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mounts) != 1 || mounts[0].AccountID != "A" || mounts[0].Provider != "guangya" ||
+		mounts[0].DirectoryID != "10" || mounts[0].DirectoryName != "Movies" || mounts[0].DirectoryPath != "/Movies" {
+		t.Fatalf("migrated mounts = %+v", mounts)
+	}
+	assertUserVersion(t, store, mountMigrationVersion)
+}
 
 func TestOpenDropsLegacyNameZhtColumns(t *testing.T) {
 	directory := t.TempDir()
@@ -25,6 +169,10 @@ func TestOpenDropsLegacyNameZhtColumns(t *testing.T) {
 			_ = store.Close()
 			t.Fatal(err)
 		}
+	}
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA user_version = 0`); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -87,6 +235,57 @@ func hasColumn(t *testing.T, store *Store, table, column string) bool {
 	return count > 0
 }
 
+func TestSQLiteBoundsConnectionPool(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if got := store.db.Stats().MaxOpenConnections; got != 8 {
+		t.Fatalf("MaxOpenConnections = %d, want 8", got)
+	}
+}
+
+func TestMovieActorReverseIndex(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	movie := store.Client.Movie.Create().SetCode("BE05-001").SaveX(ctx)
+	profile := store.Client.ActorProfile.Create().SetMatchKey("be05").SetName("BE05 Actor").SaveX(ctx)
+	actor := store.Client.Actor.Create().SetProvider("fanza").SetSourceID("be05-1").SetName("BE05 Actor").
+		SetProfileID(profile.ID).SaveX(ctx)
+	movie.Update().AddActorIDs(actor.ID).ExecX(ctx)
+
+	rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN
+		SELECT actors.actor_profile, COUNT(DISTINCT movie_actors.movie_id)
+		FROM actors JOIN movie_actors ON movie_actors.actor_id = actors.id
+		WHERE actors.actor_profile IN (?)
+		GROUP BY actors.actor_profile`, profile.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(details, "\n")
+	if !strings.Contains(plan, "movie_actors_actor_id") || strings.Contains(plan, "SCAN movie_actors") {
+		t.Fatalf("movie_actors reverse index not used: %s", plan)
+	}
+}
+
 func TestSQLiteUsesWALSynchronousNormal(t *testing.T) {
 	store, err := Open(t.Context(), t.TempDir())
 	if err != nil {
@@ -130,6 +329,92 @@ func TestWatchHistoryCascadesWithMovieDeletion(t *testing.T) {
 	}
 	if count := store.Client.WatchHistory.Query().CountX(t.Context()); count != 0 {
 		t.Fatalf("watch history rows survived the movie delete: %d", count)
+	}
+}
+
+func TestScanCheckpointCascadesWithTaskDeletion(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	scanTask := store.Client.Task.Create().SetType("scan").SaveX(t.Context())
+	store.Client.ScanCheckpoint.Create().SetTaskID(scanTask.ID).SetDirectories([]byte("checkpoint")).SaveX(t.Context())
+	if err := store.Client.Task.DeleteOne(scanTask).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if count := store.Client.ScanCheckpoint.Query().CountX(t.Context()); count != 0 {
+		t.Fatalf("scan checkpoints survived the task delete: %d", count)
+	}
+}
+
+func TestClearRatingResetsNormalizedScore(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, withMetadata := range []bool{false, true} {
+		movie := store.Client.Movie.Create().SetCode(fmt.Sprintf("SCORE-%v", withMetadata)).SetRating(4.5).SaveX(t.Context())
+		if movie.Rating10 != 9 {
+			t.Fatalf("initial rating = %v", movie.Rating10)
+		}
+		update := movie.Update().ClearRating()
+		if withMetadata {
+			update.SetMetadata(&nfo.Movie{Rating: 4.5, RatingMax: 5})
+		}
+		updated := update.SaveX(t.Context())
+		if updated.Rating != nil || updated.Rating10 != 0 {
+			t.Fatalf("cleared rating retains score %v", updated.Rating10)
+		}
+	}
+}
+
+func TestActorImageOwnershipSurvivesUpgrade(t *testing.T) {
+	ctx := t.Context()
+	directory := t.TempDir()
+	store, err := Open(ctx, directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := store.Client.ActorProfile.Create().SetMatchKey("owner").SetName("Owner").SaveX(ctx)
+	_, err = store.db.ExecContext(ctx, `PRAGMA user_version = 0;
+		ALTER TABLE actor_images RENAME TO empty_images;
+		CREATE TABLE actor_images (
+			id integer PRIMARY KEY AUTOINCREMENT, created_at datetime NOT NULL, updated_at datetime NOT NULL,
+			provider text NOT NULL DEFAULT '', source_id text NOT NULL DEFAULT '', url text NOT NULL,
+			role text NOT NULL DEFAULT '', position integer NOT NULL DEFAULT 0, actor_profile_images integer NULL,
+			CONSTRAINT actor_images_actor_profiles_images FOREIGN KEY(actor_profile_images) REFERENCES actor_profiles(id) ON DELETE SET NULL
+		);
+		DROP TABLE empty_images;
+		INSERT INTO actor_images(created_at,updated_at,url,actor_profile_images) VALUES
+			(CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'portrait',?), (CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'orphan',NULL)`, profile.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(ctx, directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.Client.ActorImage.Create().SetURL("unowned").Save(ctx); err == nil {
+		t.Fatal("image without owner accepted")
+	}
+	if store.Client.ActorProfile.GetX(ctx, profile.ID).QueryImages().OnlyX(ctx).URL != "portrait" {
+		t.Fatal("image lost during upgrade")
+	}
+	var recycled string
+	if err := store.db.QueryRowContext(ctx, `SELECT url FROM actor_images_recycle`).Scan(&recycled); err != nil || recycled != "orphan" {
+		t.Fatalf("orphan image was not preserved: %v", err)
+	}
+	if err := store.Client.ActorProfile.DeleteOneID(profile.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if store.Client.ActorImage.Query().ExistX(ctx) {
+		t.Fatal("images survived profile removal")
 	}
 }
 
@@ -256,5 +541,36 @@ func TestStoredTaskJSONSurvivesReopenWithoutReencoding(t *testing.T) {
 	}
 	if kind != "object" || offlineID != 9007199254740993 {
 		t.Fatalf("stored task no longer supports JSON identity queries: %s %d", kind, offlineID)
+	}
+}
+
+func TestMigratePrescrapedMounts(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	db := store.Client
+	db.PanAccount.Create().SetAccountID("legacy").SetDirectoryID("10").SaveX(ctx)
+	if err := SaveSetting(ctx, db, "pan.download_directory.legacy", map[string]any{"id": "20", "prescraped_directories": []map[string]string{{"id": "30", "name": "Movies", "path": "/Movies"}, {"id": "40", "name": "Series", "path": "/Series"}}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := migratePanMounts(ctx, store.db, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mounts := db.PanMount.Query().Order(ent.Asc("id")).AllX(ctx)
+	if len(mounts) != 3 {
+		t.Fatalf("got %d mounts", len(mounts))
+	}
+	if mounts[0].DirectoryID != "10" {
+		t.Fatal("migration changed default download directory")
+	}
+	for _, mount := range mounts {
+		if mount.Prescraped != (mount.DirectoryID == "30" || mount.DirectoryID == "40") || mount.DirectoryID == "20" {
+			t.Fatal("wrong import mode", mount.DirectoryID)
+		}
 	}
 }

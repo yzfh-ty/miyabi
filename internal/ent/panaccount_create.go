@@ -70,20 +70,6 @@ func (_c *PanAccountCreate) SetNillableProvider(v *string) *PanAccountCreate {
 	return _c
 }
 
-// SetCookie sets the "cookie" field.
-func (_c *PanAccountCreate) SetCookie(v string) *PanAccountCreate {
-	_c.mutation.SetCookie(v)
-	return _c
-}
-
-// SetNillableCookie sets the "cookie" field if the given value is not nil.
-func (_c *PanAccountCreate) SetNillableCookie(v *string) *PanAccountCreate {
-	if v != nil {
-		_c.SetCookie(*v)
-	}
-	return _c
-}
-
 // SetAccessToken sets the "access_token" field.
 func (_c *PanAccountCreate) SetAccessToken(v string) *PanAccountCreate {
 	_c.mutation.SetAccessToken(v)
@@ -215,10 +201,6 @@ func (_c *PanAccountCreate) defaults() {
 		v := panaccount.DefaultProvider
 		_c.mutation.SetProvider(v)
 	}
-	if _, ok := _c.mutation.Cookie(); !ok {
-		v := panaccount.DefaultCookie
-		_c.mutation.SetCookie(v)
-	}
 	if _, ok := _c.mutation.AccessToken(); !ok {
 		v := panaccount.DefaultAccessToken
 		_c.mutation.SetAccessToken(v)
@@ -259,9 +241,6 @@ func (_c *PanAccountCreate) check() error {
 	}
 	if _, ok := _c.mutation.Provider(); !ok {
 		return &ValidationError{Name: "provider", err: errors.New(`ent: missing required field "PanAccount.provider"`)}
-	}
-	if _, ok := _c.mutation.Cookie(); !ok {
-		return &ValidationError{Name: "cookie", err: errors.New(`ent: missing required field "PanAccount.cookie"`)}
 	}
 	if _, ok := _c.mutation.AccessToken(); !ok {
 		return &ValidationError{Name: "access_token", err: errors.New(`ent: missing required field "PanAccount.access_token"`)}
@@ -320,10 +299,6 @@ func (_c *PanAccountCreate) createSpec() (*PanAccount, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.Provider(); ok {
 		_spec.SetField(panaccount.FieldProvider, field.TypeString, value)
 		_node.Provider = value
-	}
-	if value, ok := _c.mutation.Cookie(); ok {
-		_spec.SetField(panaccount.FieldCookie, field.TypeString, value)
-		_node.Cookie = value
 	}
 	if value, ok := _c.mutation.AccessToken(); ok {
 		_spec.SetField(panaccount.FieldAccessToken, field.TypeString, value)
@@ -410,18 +385,6 @@ func (u *PanAccountUpsert) SetUpdatedAt(v time.Time) *PanAccountUpsert {
 // UpdateUpdatedAt sets the "updated_at" field to the value that was provided on create.
 func (u *PanAccountUpsert) UpdateUpdatedAt() *PanAccountUpsert {
 	u.SetExcluded(panaccount.FieldUpdatedAt)
-	return u
-}
-
-// SetCookie sets the "cookie" field.
-func (u *PanAccountUpsert) SetCookie(v string) *PanAccountUpsert {
-	u.Set(panaccount.FieldCookie, v)
-	return u
-}
-
-// UpdateCookie sets the "cookie" field to the value that was provided on create.
-func (u *PanAccountUpsert) UpdateCookie() *PanAccountUpsert {
-	u.SetExcluded(panaccount.FieldCookie)
 	return u
 }
 
@@ -565,20 +528,6 @@ func (u *PanAccountUpsertOne) SetUpdatedAt(v time.Time) *PanAccountUpsertOne {
 func (u *PanAccountUpsertOne) UpdateUpdatedAt() *PanAccountUpsertOne {
 	return u.Update(func(s *PanAccountUpsert) {
 		s.UpdateUpdatedAt()
-	})
-}
-
-// SetCookie sets the "cookie" field.
-func (u *PanAccountUpsertOne) SetCookie(v string) *PanAccountUpsertOne {
-	return u.Update(func(s *PanAccountUpsert) {
-		s.SetCookie(v)
-	})
-}
-
-// UpdateCookie sets the "cookie" field to the value that was provided on create.
-func (u *PanAccountUpsertOne) UpdateCookie() *PanAccountUpsertOne {
-	return u.Update(func(s *PanAccountUpsert) {
-		s.UpdateCookie()
 	})
 }
 
@@ -901,20 +850,6 @@ func (u *PanAccountUpsertBulk) SetUpdatedAt(v time.Time) *PanAccountUpsertBulk {
 func (u *PanAccountUpsertBulk) UpdateUpdatedAt() *PanAccountUpsertBulk {
 	return u.Update(func(s *PanAccountUpsert) {
 		s.UpdateUpdatedAt()
-	})
-}
-
-// SetCookie sets the "cookie" field.
-func (u *PanAccountUpsertBulk) SetCookie(v string) *PanAccountUpsertBulk {
-	return u.Update(func(s *PanAccountUpsert) {
-		s.SetCookie(v)
-	})
-}
-
-// UpdateCookie sets the "cookie" field to the value that was provided on create.
-func (u *PanAccountUpsertBulk) UpdateCookie() *PanAccountUpsertBulk {
-	return u.Update(func(s *PanAccountUpsert) {
-		s.UpdateCookie()
 	})
 }
 

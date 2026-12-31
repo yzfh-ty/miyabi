@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -18,7 +17,9 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/htmlx"
 	"github.com/ppxb/miyabi/internal/netx"
+	"github.com/ppxb/miyabi/internal/syncx"
 	"golang.org/x/net/html"
+	"golang.org/x/time/rate"
 )
 
 // MinNano adapts minnano-av.com actress profiles (aliases, birthday, sizes,
@@ -29,27 +30,50 @@ type MinNano struct {
 	proxy *netx.ProxyManager
 	base  string
 
-	mu       sync.Mutex
-	scraper  *cloudscraper.Scraper
-	proxyKey string
-	// getMu serializes requests: the library swaps Transport.Proxy per request
-	// without synchronization, so concurrent Gets on one scraper race.
-	getMu sync.Mutex
+	mu             sync.Mutex
+	current        *minnanoSession
+	gate           *netx.RequestGate
+	newScraper     func(proxyURL string) (*cloudscraper.Scraper, error)
+	requestTimeout time.Duration
 }
 
+// minnanoSession serializes requests on one scraper because the library swaps
+// Transport.Proxy per request without synchronization, so concurrent Gets on
+// one scraper race. A cancelled request abandons its session; the next lookup
+// builds a fresh scraper instead of waiting behind the still-running call.
+type minnanoSession struct {
+	scraper  *cloudscraper.Scraper
+	proxyKey string
+	lock     syncx.ContextLock
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+func newMinNanoSession(scraper *cloudscraper.Scraper, proxyKey string) *minnanoSession {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &minnanoSession{scraper: scraper, proxyKey: proxyKey, ctx: ctx, cancel: cancel}
+}
+
+const minnanoRequestTimeout = 20 * time.Second
+
 func NewMinNano(proxy *netx.ProxyManager) *MinNano {
-	return &MinNano{proxy: proxy, base: "https://www.minnano-av.com/"}
+	return &MinNano{
+		proxy:          proxy,
+		base:           "https://www.minnano-av.com/",
+		gate:           netx.NewRequestGate(rate.NewLimiter(2, 2)),
+		requestTimeout: minnanoRequestTimeout,
+	}
 }
 
 func (*MinNano) Name() string { return "minnano-av" }
 
 func (m *MinNano) Lookup(ctx context.Context, name string) (*Profile, error) {
-	scraper, err := m.scraperFor()
+	session, err := m.sessionFor()
 	if err != nil {
 		return nil, err
 	}
 	searchURL := m.base + "search_result.php?search_scope=actress&search_word=" + url.QueryEscape(name) + "&search=search"
-	body, err := m.get(ctx, scraper, searchURL)
+	body, err := m.get(ctx, session, searchURL)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +94,7 @@ func (m *MinNano) Lookup(ctx context.Context, name string) (*Profile, error) {
 			return nil, ErrProviderNotFound
 		}
 		pageURL := m.base + "actress" + id + ".html"
-		body, err := m.get(ctx, scraper, pageURL)
+		body, err := m.get(ctx, session, pageURL)
 		if err != nil {
 			return nil, err
 		}
@@ -88,9 +112,9 @@ func (m *MinNano) Lookup(ctx context.Context, name string) (*Profile, error) {
 	return nil, fmt.Errorf("minnano-av search for %q returned an unrecognized page", name)
 }
 
-// scraperFor returns a scraper bound to the proxy currently configured, so a
+// sessionFor returns a session bound to the proxy currently configured, so a
 // proxy change (and its new egress address) gets a fresh solved session.
-func (m *MinNano) scraperFor() (*cloudscraper.Scraper, error) {
+func (m *MinNano) sessionFor() (*minnanoSession, error) {
 	proxyURL := ""
 	if m.proxy != nil {
 		if u := m.proxy.Resolve(); u != nil {
@@ -98,9 +122,29 @@ func (m *MinNano) scraperFor() (*cloudscraper.Scraper, error) {
 		}
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.scraper != nil && m.proxyKey == proxyURL {
-		return m.scraper, nil
+	if m.current != nil && m.current.proxyKey == proxyURL {
+		current := m.current
+		m.mu.Unlock()
+		return current, nil
+	}
+	scraper, err := m.buildScraper(proxyURL)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	replaced := m.current
+	session := newMinNanoSession(scraper, proxyURL)
+	m.current = session
+	m.mu.Unlock()
+	if replaced != nil && replaced.cancel != nil {
+		replaced.cancel()
+	}
+	return session, nil
+}
+
+func (m *MinNano) buildScraper(proxyURL string) (*cloudscraper.Scraper, error) {
+	if m.newScraper != nil {
+		return m.newScraper(proxyURL)
 	}
 	options := []cloudscraper.ScraperOption{
 		cloudscraper.WithBrowser(useragent.Config{Browser: "chrome", Platform: "windows", Desktop: true}),
@@ -112,32 +156,72 @@ func (m *MinNano) scraperFor() (*cloudscraper.Scraper, error) {
 	if proxyURL != "" {
 		options = append(options, cloudscraper.WithProxies([]string{proxyURL}, proxy.Sequential, 5*time.Minute))
 	}
-	scraper, err := cloudscraper.New(options...)
-	if err != nil {
-		return nil, err
-	}
-	m.scraper, m.proxyKey = scraper, proxyURL
-	return scraper, nil
+	return cloudscraper.New(options...)
 }
 
-func (m *MinNano) get(ctx context.Context, scraper *cloudscraper.Scraper, target string) ([]byte, error) {
-	m.getMu.Lock()
-	if err := ctx.Err(); err != nil {
-		m.getMu.Unlock()
-		return nil, err
+func (m *MinNano) abandon(session *minnanoSession) {
+	m.mu.Lock()
+	if m.current == session {
+		m.current = nil
+	}
+	m.mu.Unlock()
+	if session.cancel != nil {
+		session.cancel()
+	}
+}
+
+func (m *MinNano) get(ctx context.Context, session *minnanoSession, target string) ([]byte, error) {
+	if m.gate != nil {
+		if err := m.gate.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
+	for {
+		sessionCtx := session.ctx
+		if sessionCtx == nil {
+			sessionCtx = context.Background()
+		}
+		merged, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(sessionCtx, cancel)
+		lockErr := session.lock.Lock(merged)
+		stop()
+		cancel()
+		if lockErr == nil {
+			if sessionCtx.Err() != nil {
+				session.lock.Unlock()
+				next, err := m.sessionFor()
+				if err != nil {
+					return nil, err
+				}
+				session = next
+				continue
+			}
+			break
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if sessionCtx.Err() != nil {
+			next, err := m.sessionFor()
+			if err != nil {
+				return nil, err
+			}
+			session = next
+			continue
+		}
+		return nil, lockErr
 	}
 	type result struct {
 		body []byte
 		err  error
 	}
 	// cloudscraper cannot bind a request to a context, so the request itself
-	// keeps running after ctx ends. getMu is released only when the request
-	// actually finishes: the library swaps Transport.Proxy per request without
-	// synchronization, so overlapping Gets on one scraper race.
+	// keeps running after ctx ends. It releases this session's lock when done;
+	// a timeout abandons the session so later lookups use a fresh scraper.
 	done := make(chan result, 1)
 	go func() {
-		defer m.getMu.Unlock()
-		resp, err := scraper.Get(target)
+		defer session.lock.Unlock()
+		resp, err := session.scraper.Get(target)
 		if err != nil {
 			done <- result{err: err}
 			return
@@ -147,12 +231,27 @@ func (m *MinNano) get(ctx context.Context, scraper *cloudscraper.Scraper, target
 			done <- result{err: fmt.Errorf("minnano-av status %d", resp.StatusCode)}
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		done <- result{body: body, err: err}
+		body, err := netx.ReadBody(resp.Body, 4<<20)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		if netx.IsCloudflareInterstitial(body) {
+			done <- result{err: domain.Blocked("minnano-av 遇到 Cloudflare 挑战")}
+			return
+		}
+		done <- result{body: body}
 	}()
+	timeout := m.requestTimeout
+	if timeout <= 0 {
+		timeout = minnanoRequestTimeout
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-requestCtx.Done():
+		m.abandon(session)
+		return nil, requestCtx.Err()
 	case res := <-done:
 		return res.body, res.err
 	}
@@ -162,17 +261,17 @@ var minnanoActressURL = regexp.MustCompile(`actress(\d+)\.html`)
 
 // minnanoPageID reports the actress id of a profile page, empty on list pages.
 func minnanoPageID(doc *html.Node) string {
-	for _, link := range nodes(doc, func(n *html.Node) bool {
-		return n.Data == "link" && attr(n, "rel") == "canonical"
+	for _, link := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "link" && htmlx.Attr(n, "rel") == "canonical"
 	}) {
-		if m := minnanoActressURL.FindStringSubmatch(attr(link, "href")); m != nil {
+		if m := minnanoActressURL.FindStringSubmatch(htmlx.Attr(link, "href")); m != nil {
 			return m[1]
 		}
 	}
-	for _, meta := range nodes(doc, func(n *html.Node) bool {
-		return n.Data == "meta" && attr(n, "property") == "og:url"
+	for _, meta := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "meta" && htmlx.Attr(n, "property") == "og:url"
 	}) {
-		if m := minnanoActressURL.FindStringSubmatch(attr(meta, "content")); m != nil {
+		if m := minnanoActressURL.FindStringSubmatch(htmlx.Attr(meta, "content")); m != nil {
 			return m[1]
 		}
 	}
@@ -181,11 +280,11 @@ func minnanoPageID(doc *html.Node) string {
 
 // minnanoIsList reports whether the page is an actress result list.
 func minnanoIsList(doc *html.Node) bool {
-	if first(doc, func(n *html.Node) bool { return n.Data == "table" && hasClass(n, "tbllist") }) != nil {
+	if htmlx.First(doc, func(n *html.Node) bool { return n.Data == "table" && htmlx.HasClass(n, "tbllist") }) != nil {
 		return true
 	}
-	return first(doc, func(n *html.Node) bool {
-		return n.Data == "a" && minnanoActressURL.MatchString(attr(n, "href"))
+	return htmlx.First(doc, func(n *html.Node) bool {
+		return n.Data == "a" && minnanoActressURL.MatchString(htmlx.Attr(n, "href"))
 	}) != nil
 }
 
@@ -193,19 +292,19 @@ func minnanoIsList(doc *html.Node) bool {
 // name, tolerating the spacing variants NormalizeActorName drops.
 func minnanoListMatch(doc *html.Node, name string) string {
 	want := domain.NormalizeActorName(name)
-	for _, link := range nodes(doc, func(n *html.Node) bool {
-		return n.Data == "a" && minnanoActressURL.MatchString(attr(n, "href"))
+	for _, link := range htmlx.Nodes(doc, func(n *html.Node) bool {
+		return n.Data == "a" && minnanoActressURL.MatchString(htmlx.Attr(n, "href"))
 	}) {
-		label := text(link)
+		label := htmlx.Text(link)
 		if label == "" {
-			if img := first(link, func(n *html.Node) bool { return n.Data == "img" }); img != nil {
-				label = attr(img, "alt")
+			if img := htmlx.First(link, func(n *html.Node) bool { return n.Data == "img" }); img != nil {
+				label = htmlx.Attr(img, "alt")
 			}
 		}
 		if domain.NormalizeActorName(label) != want {
 			continue
 		}
-		if m := minnanoActressURL.FindStringSubmatch(attr(link, "href")); m != nil {
+		if m := minnanoActressURL.FindStringSubmatch(htmlx.Attr(link, "href")); m != nil {
 			return m[1]
 		}
 	}
@@ -214,31 +313,31 @@ func minnanoListMatch(doc *html.Node, name string) string {
 
 // minnanoProfile reads the act-profile table of one actress page.
 func minnanoProfile(doc *html.Node, pageURL, id string) (*Profile, error) {
-	prof := first(doc, func(n *html.Node) bool { return n.Data == "div" && hasClass(n, "act-profile") })
+	prof := htmlx.First(doc, func(n *html.Node) bool { return n.Data == "div" && htmlx.HasClass(n, "act-profile") })
 	if prof == nil {
 		return nil, fmt.Errorf("minnano-av actress page %s has no profile table", id)
 	}
 	p := &Profile{SourceID: id, SourceURL: pageURL}
-	if h2 := first(prof, func(n *html.Node) bool { return n.Data == "h2" }); h2 != nil {
-		p.Name = minnanoName(text(h2))
+	if h2 := htmlx.First(prof, func(n *html.Node) bool { return n.Data == "h2" }); h2 != nil {
+		p.Name = minnanoName(htmlx.Text(h2))
 	}
 	if p.Name == "" {
 		return nil, fmt.Errorf("minnano-av actress page %s has no name", id)
 	}
-	for _, tr := range nodes(prof, func(n *html.Node) bool { return n.Data == "tr" }) {
-		span := first(tr, func(n *html.Node) bool { return n.Data == "span" })
+	for _, tr := range htmlx.Nodes(prof, func(n *html.Node) bool { return n.Data == "tr" }) {
+		span := htmlx.First(tr, func(n *html.Node) bool { return n.Data == "span" })
 		if span == nil {
 			continue
 		}
-		label := text(span)
-		value := strings.TrimSpace(strings.TrimPrefix(text(tr), label))
+		label := htmlx.Text(span)
+		value := strings.TrimSpace(strings.TrimPrefix(htmlx.Text(tr), label))
 		switch label {
 		case "別名":
 			if alias := minnanoAlias(value); alias != "" && alias != p.Name {
 				p.Aliases = append(p.Aliases, alias)
 			}
 		case "生年月日":
-			p.Birthday = minnanoDate(value)
+			p.Birthday = htmlx.FindJapaneseDate(value)
 		case "サイズ":
 			p.Height, p.CupSize, p.Measurements = minnanoSizes(value)
 		case "血液型":
@@ -248,27 +347,16 @@ func minnanoProfile(doc *html.Node, pageURL, id string) (*Profile, error) {
 		case "趣味・特技":
 			p.Hobby = value
 		case "デビュー作品":
-			p.DebutDate = minnanoDate(value)
+			p.DebutDate = htmlx.FindJapaneseDate(value)
 		}
 	}
-	if images := minnanoImages(doc, p.Name, pageURL); len(images) > 0 {
+	if images := minnanoImages(doc, p.Name, pageURL); len(images) > 0 && !isPlaceholderAvatarURL(images[0]) {
 		p.Avatar = images[0]
 	}
 	return p, nil
 }
 
-var (
-	minnanoDateRe = regexp.MustCompile(`(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日`)
-	minnanoCupRe  = regexp.MustCompile(`([A-Z])カップ`)
-)
-
-func minnanoDate(s string) string {
-	m := minnanoDateRe.FindStringSubmatch(s)
-	if m == nil {
-		return ""
-	}
-	return fmt.Sprintf("%04d-%02d-%02d", integer(m[1]), integer(m[2]), integer(m[3]))
-}
+var minnanoCupRe = regexp.MustCompile(`([A-Z])カップ`)
 
 // minnanoSizes parses "T159 / B88(Gカップ) / W57 / H83 / S23.5".
 func minnanoSizes(s string) (height int, cup, measurements string) {
@@ -277,16 +365,16 @@ func minnanoSizes(s string) (height int, cup, measurements string) {
 		item = strings.TrimSpace(item)
 		switch {
 		case strings.HasPrefix(item, "T"):
-			height = integer(item)
+			height = htmlx.Integer(item)
 		case strings.HasPrefix(item, "B"):
-			b = integer(item)
+			b = htmlx.Integer(item)
 			if m := minnanoCupRe.FindStringSubmatch(item); m != nil {
 				cup = m[1]
 			}
 		case strings.HasPrefix(item, "W"):
-			w = integer(item)
+			w = htmlx.Integer(item)
 		case strings.HasPrefix(item, "H"):
-			h = integer(item)
+			h = htmlx.Integer(item)
 		}
 	}
 	if b > 0 && w > 0 && h > 0 {
@@ -316,8 +404,8 @@ func minnanoAlias(s string) string {
 // with her name over the first portrait on the page.
 func minnanoImages(doc *html.Node, name, base string) []string {
 	fallback := ""
-	for _, img := range nodes(doc, func(n *html.Node) bool { return n.Data == "img" }) {
-		src := attr(img, "src")
+	for _, img := range htmlx.Nodes(doc, func(n *html.Node) bool { return n.Data == "img" }) {
+		src := htmlx.Attr(img, "src")
 		if !strings.Contains(src, "p_actress_125_125/") {
 			continue
 		}
@@ -325,7 +413,7 @@ func minnanoImages(doc *html.Node, name, base string) []string {
 		if u == "" {
 			continue
 		}
-		if attr(img, "title") == name || attr(img, "alt") == name {
+		if htmlx.Attr(img, "title") == name || htmlx.Attr(img, "alt") == name {
 			return []string{u}
 		}
 		if fallback == "" {

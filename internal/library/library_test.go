@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +23,8 @@ func TestLibraryListingAndMatchingShareLocalAndMountedScope(t *testing.T) {
 	var codes []string
 	var visible []int
 	for i, source := range []struct{ account, root string }{
-		{domain.LocalAccountID, "local"},
-		{domain.LocalAccountID, "another-local-root"},
+		{domain.LocalAccountID, enableTestLocalRoot(t, lib.Service)},
+		{domain.LocalAccountID, enableTestLocalRoot(t, lib.Service)},
 		{payload.Source.AccountID, payload.Source.Directory.ID},
 		{payload.Source.AccountID, "other-root"},
 		{"other-account", payload.Source.Directory.ID},
@@ -109,16 +111,15 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if page.Source == nil || !page.Source.Equal(payload.Source) || page.Total != 2 || page.HasMore || len(page.Movies) != 2 {
+	if page.Source == nil || *page.Source != payload.Source || page.Total != 2 || page.Limit != 20 || len(page.Movies) != 2 {
 		t.Fatalf("library statistics escaped the mounted source: %#v", page)
 	}
 	// One movie query counts the scoped movies and one lists the page; one file
 	// query derives the source, subtitle, uncensored and cracked badges; a single
 	// subtitle query covers sidecar subtitle names. All are batched per page, so
 	// the count is constant regardless of the number of cards. Mounts and scope
-	// come from one PanAccount query and one download-directory setting read for
-	// this account, never a per-card read.
-	wantQueries := map[string]int{"*ent.PanAccountQuery": 1, "*ent.SettingQuery": 1, "*ent.FileQuery": 1, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 2, "*ent.ActorQuery": 1}
+	// come from one PanMount query per page, never a per-card read.
+	wantQueries := map[string]int{"*ent.PanMountQuery": 1, "*ent.FileQuery": 1, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 2, "*ent.ActorQuery": 1}
 	if !reflect.DeepEqual(queries, wantQueries) {
 		t.Fatalf("library cards made redundant queries: %#v", queries)
 	}
@@ -160,14 +161,14 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 		}
 	}
 	first, err := lib.Movies(ctx, 1, 1)
-	if err != nil || len(first.Movies) != 1 || !first.HasMore {
+	if err != nil || len(first.Movies) != 1 || first.Total != 2 || first.Limit != 1 {
 		t.Fatalf("first page: %#v, %v", first, err)
 	}
 	second, err := lib.Movies(ctx, 2, 1)
-	if err != nil || len(second.Movies) != 1 || second.HasMore || first.Movies[0].ID == second.Movies[0].ID {
+	if err != nil || len(second.Movies) != 1 || second.Total != 2 || second.Limit != 1 || first.Movies[0].ID == second.Movies[0].ID {
 		t.Fatalf("second page: %#v, %v", second, err)
 	}
-	if beyond, err := lib.Movies(ctx, 3, 1); err != nil || beyond.Page != 2 || len(beyond.Movies) != 1 || beyond.HasMore {
+	if beyond, err := lib.Movies(ctx, 3, 1); err != nil || beyond.Page != 2 || len(beyond.Movies) != 1 || beyond.Total != 2 || beyond.Limit != 1 {
 		t.Fatalf("out-of-range page was not clamped: %#v, %v", beyond, err)
 	}
 }
@@ -202,6 +203,88 @@ func TestLibraryListingReusesTheRecentTotalCount(t *testing.T) {
 	}
 }
 
+func TestLibraryListingCountCacheEvictsInsteadOfClearing(t *testing.T) {
+	lib, _, _ := libraryFixture(t)
+	version := lib.listingVersion()
+	for i := range listingCountCacheLimit {
+		lib.storeListingTotal(fmt.Sprintf("filter-%d", i), i, version, time.Minute+time.Duration(i)*time.Second)
+	}
+
+	total, err := lib.cachedListingCount(t.Context(), "new-filter", time.Minute, func(context.Context) (int, error) {
+		return 99, nil
+	})
+	if err != nil || total != 99 {
+		t.Fatalf("total = %d, err = %v", total, err)
+	}
+	for i := range listingCountCacheLimit {
+		value, ok := lib.cachedListingTotal(fmt.Sprintf("filter-%d", i), version)
+		if ok != (i != 0) || value != i {
+			t.Fatalf("filter-%d = %d, hit = %t", i, value, ok)
+		}
+	}
+	if value, ok := lib.cachedListingTotal("new-filter", version); !ok || value != 99 {
+		t.Fatalf("new entry = %d, ok = %t", value, ok)
+	}
+}
+
+func TestLibraryListingCountMergesConcurrentMisses(t *testing.T) {
+	lib, _, _ := libraryFixture(t)
+	failure := errors.New("count failed")
+	var mu sync.Mutex
+	calls := 0
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	count := func(context.Context) (int, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return 0, failure
+	}
+
+	// The count fails without caching, so every caller that does not join the
+	// in-flight query must run the count itself.
+	const callers = 4
+	start := make(chan struct{})
+	var ready, wait sync.WaitGroup
+	ready.Add(callers)
+	errs := make(chan error, callers)
+	for range callers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			ready.Done()
+			<-start
+			_, err := lib.cachedListingCount(context.Background(), "merge-key", time.Minute, count)
+			errs <- err
+		}()
+	}
+	ready.Wait()
+	close(start)
+	<-entered
+	// Let the other callers reach the in-flight query before it can finish;
+	// the failed count is not cached, so missing singleflight would show up as
+	// extra count calls.
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wait.Wait()
+	close(errs)
+	for err := range errs {
+		if !errors.Is(err, failure) {
+			t.Fatalf("error = %v", err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("count calls = %d, want 1", calls)
+	}
+}
+
 func TestLibraryPagesContainTwentyDistinctMoviesAndTheRemainder(t *testing.T) {
 	lib, _, _ := libraryFixture(t)
 	ctx := t.Context()
@@ -220,7 +303,7 @@ func TestLibraryPagesContainTwentyDistinctMoviesAndTheRemainder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if page.Page != pageNumber+1 || page.Total != 21 || len(page.Movies) != count || page.HasMore != (pageNumber == 0) {
+		if page.Page != pageNumber+1 || page.Total != 21 || page.Limit != 20 || len(page.Movies) != count {
 			t.Fatalf("incorrect page %d: %#v", pageNumber+1, page)
 		}
 		for _, film := range page.Movies {
@@ -231,7 +314,7 @@ func TestLibraryPagesContainTwentyDistinctMoviesAndTheRemainder(t *testing.T) {
 		}
 	}
 	beyond, err := lib.Movies(ctx, 3, 20)
-	if err != nil || beyond.Page != 2 || len(beyond.Movies) != 1 || beyond.HasMore {
+	if err != nil || beyond.Page != 2 || len(beyond.Movies) != 1 || beyond.Limit != 20 {
 		t.Fatalf("out-of-range page was not clamped: %#v, %v", beyond, err)
 	}
 	if len(seen) != 21 {
@@ -247,7 +330,7 @@ func TestLibraryPageKeepsEmptyAndUnmatchedSourcesUsable(t *testing.T) {
 				SetAccountID("100").SetRootID("10").ExecX(t.Context())
 		}
 		page, err := lib.Movies(t.Context(), 1, 24)
-		if err != nil || page.Total != 0 || page.Movies == nil || len(page.Movies) != 0 || page.HasMore {
+		if err != nil || page.Total != 0 || page.Movies == nil || len(page.Movies) != 0 || page.Limit != 24 {
 			t.Fatalf("empty/unmatched source: %#v, %v", page, err)
 		}
 	}
@@ -267,10 +350,11 @@ func TestLibraryOrdersByCreatedAtAndFlagsCloudSource(t *testing.T) {
 	// regardless of source; the upstream upload time does not reorder anything.
 	lowUpload := create("LOW-UPT", payload.Source.AccountID, payload.Source.Directory.ID, 100, base.Add(10*time.Hour))
 	highUpload := create("HIGH-UPT", payload.Source.AccountID, payload.Source.Directory.ID, 900, base)
-	local := create("LOC-001", domain.LocalAccountID, "local", 999999, base.Add(20*time.Hour))
+	localRoot := enableTestLocalRoot(t, lib.Service)
+	local := create("LOC-001", domain.LocalAccountID, localRoot, 999999, base.Add(20*time.Hour))
 	// A 115-account file outside the mounted root stays local: it must not be
 	// badged as 115.
-	stray := create("STRAY-001", domain.LocalAccountID, "local", 1, base.Add(6*time.Hour))
+	stray := create("STRAY-001", domain.LocalAccountID, localRoot, 1, base.Add(6*time.Hour))
 	lib.database.File.Create().SetFileID("stray-cloud").SetName("stray.mp4").SetSize(1).
 		SetAccountID(payload.Source.AccountID).SetRootID("other-root").SetUploadTime(9999999).SetMovieID(stray).ExecX(ctx)
 
@@ -289,11 +373,13 @@ func TestLibraryOrdersByCreatedAtAndFlagsCloudSource(t *testing.T) {
 	}
 	for _, movie := range page.Movies {
 		wantSource := ""
+		wantSources := []string(nil)
 		if movie.ID == highUpload || movie.ID == lowUpload {
 			wantSource = "115"
+			wantSources = []string{"115"}
 		}
-		if movie.Source != wantSource {
-			t.Fatalf("movie %d source = %q, want %q", movie.ID, movie.Source, wantSource)
+		if movie.Source != wantSource || !slices.Equal(movie.FileSources, wantSources) {
+			t.Fatalf("movie %d source = %q, sources = %v, want %q / %v", movie.ID, movie.Source, movie.FileSources, wantSource, wantSources)
 		}
 	}
 }
@@ -303,6 +389,7 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 	ctx := t.Context()
 	db := lib.database
 	cloudAccount, cloudRoot := payload.Source.AccountID, payload.Source.Directory.ID
+	localRoot := enableTestLocalRoot(t, lib.Service)
 
 	tagA := db.Tag.Create().SetProvider("javdb").SetSourceID("tag-a").SetName("A tag").SaveX(ctx)
 	tagB := db.Tag.Create().SetProvider("javdb").SetSourceID("tag-b").SetName("B tag").SaveX(ctx)
@@ -328,7 +415,7 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 		film := builder.SaveX(ctx)
 		account, root := cloudAccount, cloudRoot
 		if local {
-			account, root = domain.LocalAccountID, "local"
+			account, root = domain.LocalAccountID, localRoot
 		}
 		db.File.Create().SetFileID(code).SetName(code + ".mp4").SetSize(1).
 			SetAccountID(account).SetRootID(root).SetMovieID(film.ID).ExecX(ctx)
@@ -426,11 +513,11 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 	}
 
 	second, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 2, Limit: 2, Sort: "rating"})
-	if err != nil || second.Total != 4 || len(second.Movies) != 2 || second.HasMore {
+	if err != nil || second.Total != 4 || len(second.Movies) != 2 || second.Limit != 2 {
 		t.Fatalf("page 2: %+v err=%v", second, err)
 	}
 	clamped, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 9, Limit: 2, Sort: "rating"})
-	if err != nil || clamped.Page != 2 || len(clamped.Movies) != 2 || clamped.HasMore {
+	if err != nil || clamped.Page != 2 || len(clamped.Movies) != 2 || clamped.Limit != 2 {
 		t.Fatalf("clamped page: %+v err=%v", clamped, err)
 	}
 	bogus, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, Sort: "nope", Source: "nope", ScrapeStatus: "nope"})
@@ -564,6 +651,99 @@ func TestLibraryMatchingMovies(t *testing.T) {
 	}
 }
 
+func TestPendingCountCachesByLibraryVersion(t *testing.T) {
+	lib, _, payload := libraryFixture(t)
+	ctx := t.Context()
+	createPendingMovie := func(code, fileID string) {
+		film := lib.database.Movie.Create().SetCode(code).SaveX(ctx)
+		lib.database.File.Create().
+			SetFileID(fileID).
+			SetName(code + ".mp4").
+			SetSize(1024).
+			SetAccountID(payload.Source.AccountID).
+			SetRootID(payload.Source.Directory.ID).
+			SetMovie(film).
+			ExecX(ctx)
+	}
+
+	createPendingMovie("ABP-101", "pending-1")
+	first, err := lib.PendingCount(ctx)
+	if err != nil || first != 1 {
+		t.Fatalf("first pending count = %d, %v; want 1", first, err)
+	}
+
+	// A database change outside the task system stays cached until the TTL.
+	// Task progress must leave it cached; a library change must not.
+	createPendingMovie("ABP-102", "pending-2")
+	cached, err := lib.PendingCount(ctx)
+	if err != nil || cached != 1 {
+		t.Fatalf("cached pending count = %d, %v; want 1", cached, err)
+	}
+	lib.tasks.NotifyUI()
+	if progress, err := lib.PendingCount(ctx); err != nil || progress != 1 {
+		t.Fatalf("pending count after task progress = %d, %v; want cached 1", progress, err)
+	}
+
+	lib.tasks.NotifyLibraryChanged()
+	refreshed, err := lib.PendingCount(ctx)
+	if err != nil || refreshed != 2 {
+		t.Fatalf("refreshed pending count = %d, %v; want 2", refreshed, err)
+	}
+}
+
+func TestFilterOptionsCachesByLibraryVersion(t *testing.T) {
+	lib, _, payload := libraryFixture(t)
+	ctx := t.Context()
+	create := func(code, maker, series, actorName string) {
+		film := lib.database.Movie.Create().
+			SetCode(code).SetMakerName(maker).SetSeriesName(series).SaveX(ctx)
+		lib.database.File.Create().
+			SetFileID("file-" + code).SetName(code + ".mp4").SetSize(1024).
+			SetAccountID(payload.Source.AccountID).SetRootID(payload.Source.Directory.ID).
+			SetMovie(film).ExecX(ctx)
+		lib.database.Actor.Create().
+			SetProvider("javdb").SetSourceID(code).SetName(actorName).
+			AddMovies(film).ExecX(ctx)
+	}
+	names := func(options []FilterOption) []string {
+		result := make([]string, len(options))
+		for i, option := range options {
+			result[i] = option.Name
+		}
+		return result
+	}
+
+	create("ABP-201", "Studio One", "Series One", "Actor One")
+	first, err := lib.FilterOptions(ctx)
+	if err != nil || !reflect.DeepEqual(names(first.Actors), []string{"Actor One"}) ||
+		!reflect.DeepEqual(names(first.Makers), []string{"Studio One"}) ||
+		!reflect.DeepEqual(names(first.Series), []string{"Series One"}) {
+		t.Fatalf("first filter options = %+v, %v", first, err)
+	}
+
+	// Changes outside the task system stay cached until the TTL. Task progress
+	// must leave them cached; a library change must not.
+	create("ABP-202", "Studio Two", "Series Two", "Actor Two")
+	cached, err := lib.FilterOptions(ctx)
+	if err != nil || !reflect.DeepEqual(names(cached.Actors), []string{"Actor One"}) ||
+		!reflect.DeepEqual(names(cached.Makers), []string{"Studio One"}) ||
+		!reflect.DeepEqual(names(cached.Series), []string{"Series One"}) {
+		t.Fatalf("cached filter options = %+v, %v", cached, err)
+	}
+	lib.tasks.NotifyUI()
+	if progress, err := lib.FilterOptions(ctx); err != nil || !reflect.DeepEqual(names(progress.Actors), []string{"Actor One"}) {
+		t.Fatalf("filter options after task progress = %+v, %v", progress, err)
+	}
+
+	lib.tasks.NotifyLibraryChanged()
+	refreshed, err := lib.FilterOptions(ctx)
+	if err != nil || !reflect.DeepEqual(names(refreshed.Actors), []string{"Actor One", "Actor Two"}) ||
+		!reflect.DeepEqual(names(refreshed.Makers), []string{"Studio One", "Studio Two"}) ||
+		!reflect.DeepEqual(names(refreshed.Series), []string{"Series One", "Series Two"}) {
+		t.Fatalf("refreshed filter options = %+v, %v", refreshed, err)
+	}
+}
+
 func TestLibraryReadsSurfaceSourceLookupErrors(t *testing.T) {
 	lib, _, _ := libraryFixture(t)
 	sourceErr := errors.New("sources unavailable")
@@ -603,7 +783,7 @@ func TestLibraryReadsSurfaceSourceLookupErrors(t *testing.T) {
 func TestLibraryReadsSurfaceMountLookupErrors(t *testing.T) {
 	lib, _, _ := libraryFixture(t)
 	ctx := t.Context()
-	if _, err := lib.database.ExecContext(ctx, "DROP TABLE pan_accounts"); err != nil {
+	if _, err := lib.database.ExecContext(ctx, "DROP TABLE pan_mounts"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := lib.Movies(ctx, 1, 20); err == nil || !strings.Contains(err.Error(), "load mounted sources") {

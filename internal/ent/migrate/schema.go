@@ -44,6 +44,11 @@ var (
 				Unique:  false,
 				Columns: []*schema.Column{ActorsColumns[8]},
 			},
+			{
+				Name:    "actor_name",
+				Unique:  false,
+				Columns: []*schema.Column{ActorsColumns[5]},
+			},
 		},
 	}
 	// ActorAliasColumns holds the columns for the "actor_alias" table.
@@ -74,6 +79,51 @@ var (
 				Unique:  true,
 				Columns: []*schema.Column{ActorAliasColumns[4], ActorAliasColumns[5]},
 			},
+			{
+				Name:    "actoralias_actor_profile_aliases",
+				Unique:  false,
+				Columns: []*schema.Column{ActorAliasColumns[5]},
+			},
+		},
+	}
+	// ActorFilmsColumns holds the columns for the "actor_films" table.
+	ActorFilmsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+		{Name: "provider", Type: field.TypeString, Default: ""},
+		{Name: "code", Type: field.TypeString},
+		{Name: "title", Type: field.TypeString, Default: ""},
+		{Name: "cover", Type: field.TypeString, Default: ""},
+		{Name: "release_date", Type: field.TypeString, Default: ""},
+		{Name: "source_url", Type: field.TypeString, Default: ""},
+		{Name: "position", Type: field.TypeInt, Default: 0},
+		{Name: "actor_profile_films", Type: field.TypeInt},
+	}
+	// ActorFilmsTable holds the schema information for the "actor_films" table.
+	ActorFilmsTable = &schema.Table{
+		Name:       "actor_films",
+		Columns:    ActorFilmsColumns,
+		PrimaryKey: []*schema.Column{ActorFilmsColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "actor_films_actor_profiles_films",
+				Columns:    []*schema.Column{ActorFilmsColumns[10]},
+				RefColumns: []*schema.Column{ActorProfilesColumns[0]},
+				OnDelete:   schema.Cascade,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "actorfilm_actor_profile_films",
+				Unique:  false,
+				Columns: []*schema.Column{ActorFilmsColumns[10]},
+			},
+			{
+				Name:    "actorfilm_code",
+				Unique:  false,
+				Columns: []*schema.Column{ActorFilmsColumns[4]},
+			},
 		},
 	}
 	// ActorImagesColumns holds the columns for the "actor_images" table.
@@ -86,7 +136,7 @@ var (
 		{Name: "url", Type: field.TypeString},
 		{Name: "role", Type: field.TypeString, Default: ""},
 		{Name: "position", Type: field.TypeInt, Default: 0},
-		{Name: "actor_profile_images", Type: field.TypeInt, Nullable: true},
+		{Name: "actor_profile_images", Type: field.TypeInt},
 	}
 	// ActorImagesTable holds the schema information for the "actor_images" table.
 	ActorImagesTable = &schema.Table{
@@ -98,7 +148,14 @@ var (
 				Symbol:     "actor_images_actor_profiles_images",
 				Columns:    []*schema.Column{ActorImagesColumns[8]},
 				RefColumns: []*schema.Column{ActorProfilesColumns[0]},
-				OnDelete:   schema.SetNull,
+				OnDelete:   schema.Cascade,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "actorimage_actor_profile_images",
+				Unique:  false,
+				Columns: []*schema.Column{ActorImagesColumns[8]},
 			},
 		},
 	}
@@ -126,19 +183,52 @@ var (
 		{Name: "enriched_at", Type: field.TypeTime, Nullable: true},
 		{Name: "enriched_providers", Type: field.TypeString, Default: ""},
 		{Name: "enrich_retry_at", Type: field.TypeTime, Nullable: true},
+		{Name: "filmography_synced_at", Type: field.TypeTime, Nullable: true},
 	}
 	// ActorProfilesTable holds the schema information for the "actor_profiles" table.
 	ActorProfilesTable = &schema.Table{
 		Name:       "actor_profiles",
 		Columns:    ActorProfilesColumns,
 		PrimaryKey: []*schema.Column{ActorProfilesColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "actorprofile_name_id",
+				Unique:  false,
+				Columns: []*schema.Column{ActorProfilesColumns[4], ActorProfilesColumns[0]},
+			},
+		},
+	}
+	// ActorWorksColumns holds the columns for the "actor_works" table.
+	ActorWorksColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "actor_subscription_id", Type: field.TypeInt},
+		{Name: "movie_target_id", Type: field.TypeString},
+	}
+	// ActorWorksTable holds the schema information for the "actor_works" table.
+	ActorWorksTable = &schema.Table{
+		Name:       "actor_works",
+		Columns:    ActorWorksColumns,
+		PrimaryKey: []*schema.Column{ActorWorksColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "actorwork_actor_subscription_id_movie_target_id",
+				Unique:  true,
+				Columns: []*schema.Column{ActorWorksColumns[1], ActorWorksColumns[2]},
+			},
+			{
+				Name:    "actorwork_movie_target_id",
+				Unique:  false,
+				Columns: []*schema.Column{ActorWorksColumns[2]},
+			},
+		},
 	}
 	// EmbyNotificationsColumns holds the columns for the "emby_notifications" table.
 	EmbyNotificationsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeInt, Increment: true},
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
-		{Name: "path", Type: field.TypeString, Unique: true},
+		{Name: "target", Type: field.TypeString, Default: "emby"},
+		{Name: "path", Type: field.TypeString},
 		{Name: "revision", Type: field.TypeInt, Default: 1},
 		{Name: "attempts", Type: field.TypeInt, Default: 0},
 		{Name: "next_attempt_at", Type: field.TypeTime},
@@ -151,9 +241,14 @@ var (
 		PrimaryKey: []*schema.Column{EmbyNotificationsColumns[0]},
 		Indexes: []*schema.Index{
 			{
+				Name:    "embynotification_target_path",
+				Unique:  true,
+				Columns: []*schema.Column{EmbyNotificationsColumns[3], EmbyNotificationsColumns[4]},
+			},
+			{
 				Name:    "embynotification_next_attempt_at",
 				Unique:  false,
-				Columns: []*schema.Column{EmbyNotificationsColumns[6]},
+				Columns: []*schema.Column{EmbyNotificationsColumns[7]},
 			},
 		},
 	}
@@ -162,7 +257,8 @@ var (
 		{Name: "id", Type: field.TypeInt, Increment: true},
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
-		{Name: "file_id", Type: field.TypeString, Unique: true},
+		{Name: "file_id", Type: field.TypeString},
+		{Name: "is_folder", Type: field.TypeBool, Default: false},
 		{Name: "pick_code", Type: field.TypeString, Default: ""},
 		{Name: "sha1", Type: field.TypeString, Default: ""},
 		{Name: "name", Type: field.TypeString},
@@ -184,21 +280,36 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "files_movies_files",
-				Columns:    []*schema.Column{FilesColumns[15]},
+				Columns:    []*schema.Column{FilesColumns[16]},
 				RefColumns: []*schema.Column{MoviesColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
 		},
 		Indexes: []*schema.Index{
 			{
+				Name:    "file_account_id_file_id",
+				Unique:  true,
+				Columns: []*schema.Column{FilesColumns[10], FilesColumns[3]},
+			},
+			{
+				Name:    "file_file_id",
+				Unique:  false,
+				Columns: []*schema.Column{FilesColumns[3]},
+			},
+			{
 				Name:    "file_account_id_root_id_scan_id",
 				Unique:  false,
-				Columns: []*schema.Column{FilesColumns[9], FilesColumns[10], FilesColumns[13]},
+				Columns: []*schema.Column{FilesColumns[10], FilesColumns[11], FilesColumns[14]},
 			},
 			{
 				Name:    "file_movie_files_account_id_root_id",
 				Unique:  false,
-				Columns: []*schema.Column{FilesColumns[15], FilesColumns[9], FilesColumns[10]},
+				Columns: []*schema.Column{FilesColumns[16], FilesColumns[10], FilesColumns[11]},
+			},
+			{
+				Name:    "file_account_id_root_id_parent_id_is_folder",
+				Unique:  false,
+				Columns: []*schema.Column{FilesColumns[10], FilesColumns[11], FilesColumns[9], FilesColumns[4]},
 			},
 		},
 	}
@@ -220,6 +331,11 @@ var (
 				Name:    "metadatacache_provider_code",
 				Unique:  true,
 				Columns: []*schema.Column{MetadataCachesColumns[1], MetadataCachesColumns[2]},
+			},
+			{
+				Name:    "metadatacache_expires_at",
+				Unique:  false,
+				Columns: []*schema.Column{MetadataCachesColumns[4]},
 			},
 		},
 	}
@@ -341,7 +457,6 @@ var (
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "account_id", Type: field.TypeString, Unique: true},
 		{Name: "provider", Type: field.TypeString, Default: "115"},
-		{Name: "cookie", Type: field.TypeString, Default: ""},
 		{Name: "access_token", Type: field.TypeString, Default: ""},
 		{Name: "refresh_token", Type: field.TypeString, Default: ""},
 		{Name: "expires_at", Type: field.TypeTime, Nullable: true},
@@ -354,6 +469,51 @@ var (
 		Name:       "pan_accounts",
 		Columns:    PanAccountsColumns,
 		PrimaryKey: []*schema.Column{PanAccountsColumns[0]},
+	}
+	// PanMountsColumns holds the columns for the "pan_mounts" table.
+	PanMountsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+		{Name: "account_id", Type: field.TypeString},
+		{Name: "provider", Type: field.TypeString, Default: "115"},
+		{Name: "directory_id", Type: field.TypeString},
+		{Name: "directory_name", Type: field.TypeString, Default: ""},
+		{Name: "prescraped", Type: field.TypeBool, Default: false},
+		{Name: "directory_path", Type: field.TypeString, Default: ""},
+	}
+	// PanMountsTable holds the schema information for the "pan_mounts" table.
+	PanMountsTable = &schema.Table{
+		Name:       "pan_mounts",
+		Columns:    PanMountsColumns,
+		PrimaryKey: []*schema.Column{PanMountsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "panmount_account_id_directory_id",
+				Unique:  true,
+				Columns: []*schema.Column{PanMountsColumns[3], PanMountsColumns[5]},
+			},
+		},
+	}
+	// ScanCheckpointsColumns holds the columns for the "scan_checkpoints" table.
+	ScanCheckpointsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "directories", Type: field.TypeBytes},
+		{Name: "task_id", Type: field.TypeInt, Unique: true},
+	}
+	// ScanCheckpointsTable holds the schema information for the "scan_checkpoints" table.
+	ScanCheckpointsTable = &schema.Table{
+		Name:       "scan_checkpoints",
+		Columns:    ScanCheckpointsColumns,
+		PrimaryKey: []*schema.Column{ScanCheckpointsColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "scan_checkpoints_tasks_scan_checkpoint",
+				Columns:    []*schema.Column{ScanCheckpointsColumns[2]},
+				RefColumns: []*schema.Column{TasksColumns[0]},
+				OnDelete:   schema.Cascade,
+			},
+		},
 	}
 	// SettingsColumns holds the columns for the "settings" table.
 	SettingsColumns = []*schema.Column{
@@ -393,6 +553,8 @@ var (
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "kind", Type: field.TypeEnum, Enums: []string{"movie", "actor"}, Default: "movie"},
 		{Name: "target_id", Type: field.TypeString},
+		{Name: "source", Type: field.TypeString, Default: ""},
+		{Name: "work_key", Type: field.TypeString, Nullable: true},
 		{Name: "fanza_id", Type: field.TypeString, Default: ""},
 		{Name: "javdb_id", Type: field.TypeString, Default: ""},
 		{Name: "code", Type: field.TypeString, Default: ""},
@@ -405,7 +567,18 @@ var (
 		{Name: "next_check_at", Type: field.TypeTime, Nullable: true},
 		{Name: "last_checked_at", Type: field.TypeTime, Nullable: true},
 		{Name: "checks", Type: field.TypeInt, Default: 0},
+		{Name: "backfill_page", Type: field.TypeInt, Default: 0},
+		{Name: "backfill_done", Type: field.TypeBool, Default: false},
+		{Name: "javdb_backfill_page", Type: field.TypeInt, Default: 0},
+		{Name: "javdb_backfill_done", Type: field.TypeBool, Default: false},
+		{Name: "backfill_retry_at", Type: field.TypeTime, Nullable: true},
+		{Name: "javdb_resolved", Type: field.TypeBool, Default: false},
 		{Name: "error", Type: field.TypeString, Nullable: true},
+		{Name: "auto_download_state", Type: field.TypeEnum, Enums: []string{"none", "pending", "submitted", "skipped", "failed"}, Default: "none"},
+		{Name: "auto_download_origin", Type: field.TypeEnum, Enums: []string{"none", "new", "catalogue"}, Default: "none"},
+		{Name: "auto_download_next_at", Type: field.TypeTime, Nullable: true},
+		{Name: "auto_download_attempts", Type: field.TypeInt, Default: 0},
+		{Name: "auto_download_error", Type: field.TypeString, Nullable: true},
 	}
 	// SubscriptionsTable holds the schema information for the "subscriptions" table.
 	SubscriptionsTable = &schema.Table{
@@ -419,9 +592,29 @@ var (
 				Columns: []*schema.Column{SubscriptionsColumns[3], SubscriptionsColumns[4]},
 			},
 			{
+				Name:    "subscription_kind_work_key",
+				Unique:  true,
+				Columns: []*schema.Column{SubscriptionsColumns[3], SubscriptionsColumns[6]},
+			},
+			{
 				Name:    "subscription_status_next_check_at",
 				Unique:  false,
-				Columns: []*schema.Column{SubscriptionsColumns[12], SubscriptionsColumns[14]},
+				Columns: []*schema.Column{SubscriptionsColumns[14], SubscriptionsColumns[16]},
+			},
+			{
+				Name:    "subscription_kind_release_date_id",
+				Unique:  false,
+				Columns: []*schema.Column{SubscriptionsColumns[3], SubscriptionsColumns[12], SubscriptionsColumns[0]},
+			},
+			{
+				Name:    "subscription_origin_id_release_date_id",
+				Unique:  false,
+				Columns: []*schema.Column{SubscriptionsColumns[13], SubscriptionsColumns[12], SubscriptionsColumns[0]},
+			},
+			{
+				Name:    "subscription_auto_download_state_auto_download_next_at",
+				Unique:  false,
+				Columns: []*schema.Column{SubscriptionsColumns[26], SubscriptionsColumns[28]},
 			},
 		},
 	}
@@ -550,6 +743,8 @@ var (
 		{Name: "file_id", Type: field.TypeString, Default: ""},
 		{Name: "position", Type: field.TypeFloat64, Default: 0},
 		{Name: "duration", Type: field.TypeFloat64, Default: 0},
+		{Name: "progress_generation", Type: field.TypeString, Default: ""},
+		{Name: "progress_sequence", Type: field.TypeInt64, Default: 0},
 		{Name: "settings", Type: field.TypeJSON, Nullable: true},
 		{Name: "watched_at", Type: field.TypeTime},
 		{Name: "movie_id", Type: field.TypeInt, Unique: true},
@@ -562,7 +757,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "watch_histories_movies_watch_history",
-				Columns:    []*schema.Column{WatchHistoriesColumns[6]},
+				Columns:    []*schema.Column{WatchHistoriesColumns[8]},
 				RefColumns: []*schema.Column{MoviesColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
@@ -571,7 +766,7 @@ var (
 			{
 				Name:    "watchhistory_watched_at_id",
 				Unique:  false,
-				Columns: []*schema.Column{WatchHistoriesColumns[5], WatchHistoriesColumns[0]},
+				Columns: []*schema.Column{WatchHistoriesColumns[7], WatchHistoriesColumns[0]},
 			},
 		},
 	}
@@ -629,14 +824,18 @@ var (
 	Tables = []*schema.Table{
 		ActorsTable,
 		ActorAliasTable,
+		ActorFilmsTable,
 		ActorImagesTable,
 		ActorProfilesTable,
+		ActorWorksTable,
 		EmbyNotificationsTable,
 		FilesTable,
 		MetadataCachesTable,
 		MoviesTable,
 		OfflineDownloadsTable,
 		PanAccountsTable,
+		PanMountsTable,
+		ScanCheckpointsTable,
 		SettingsTable,
 		StorageSourcesTable,
 		SubscriptionsTable,
@@ -653,8 +852,10 @@ var (
 func init() {
 	ActorsTable.ForeignKeys[0].RefTable = ActorProfilesTable
 	ActorAliasTable.ForeignKeys[0].RefTable = ActorProfilesTable
+	ActorFilmsTable.ForeignKeys[0].RefTable = ActorProfilesTable
 	ActorImagesTable.ForeignKeys[0].RefTable = ActorProfilesTable
 	FilesTable.ForeignKeys[0].RefTable = MoviesTable
+	ScanCheckpointsTable.ForeignKeys[0].RefTable = TasksTable
 	SubtitlesTable.ForeignKeys[0].RefTable = MoviesTable
 	WatchHistoriesTable.ForeignKeys[0].RefTable = MoviesTable
 	MovieActorsTable.ForeignKeys[0].RefTable = MoviesTable

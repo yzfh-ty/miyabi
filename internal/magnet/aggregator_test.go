@@ -67,6 +67,28 @@ func TestAggregatorDeduplicationAndMerging(t *testing.T) {
 	}
 }
 
+func TestAggregatorSortsUncensoredAndCrackedFirst(t *testing.T) {
+	source := &stubSource{name: domain.MagnetSourceJavBus, magnets: []domain.Magnet{
+		{Hash: "1111111111111111111111111111111111111111", Name: "SSIS-001 4K", Size: 10000, Sources: []string{domain.MagnetSourceJavBus}},
+		{Hash: "2222222222222222222222222222222222222222", Name: "SSIS-001 中文字幕", Size: 9000, HasSubtitle: true, Sources: []string{domain.MagnetSourceJavBus}},
+		{Hash: "3333333333333333333333333333333333333333", Name: "SSIS-001-UC 4K", Size: 1000, Sources: []string{domain.MagnetSourceJavBus}},
+		{Hash: "4444444444444444444444444444444444444444", Name: "SSIS-001.Leaked.720p", Size: 2000, Sources: []string{domain.MagnetSourceJavBus}},
+	}}
+	results, err := NewAggregator([]Source{source}, time.Second).Find(t.Context(), domain.MovieRef{Code: "SSIS-001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 4 {
+		t.Fatalf("magnets = %d, want 4", len(results))
+	}
+	if !IsUncensored(results[0]) || !IsUncensored(results[1]) || IsUncensored(results[2]) || IsUncensored(results[3]) {
+		t.Fatalf("uncensored/cracked magnets are not first: %+v", results)
+	}
+	if !HasSubtitle(results[2]) || !IsHD(results[3]) {
+		t.Fatalf("remaining priority changed: %+v", results)
+	}
+}
+
 func TestAggregatorMarksInferredTags(t *testing.T) {
 	src := &stubSource{name: domain.MagnetSourceJavBus, magnets: []domain.Magnet{
 		{Hash: "3333333333333333333333333333333333333333", Name: "SSIS-001-C 4K", Sources: []string{domain.MagnetSourceJavBus}},
@@ -210,14 +232,16 @@ func TestAggregatorAllSourcesSkipped(t *testing.T) {
 	}
 }
 
-func TestAggregatorAllSourcesBlockedReturnsEmpty(t *testing.T) {
-	sources := []Source{
-		&stubSource{name: domain.MagnetSourceJavBus, err: domain.Blocked("challenge")},
-		&stubSource{name: domain.MagnetSourceSukebei, err: domain.Blocked("challenge")},
-	}
-	results, partial, err := NewAggregator(sources, time.Second).FindDetailed(t.Context(), domain.MovieRef{Code: "SSIS-001"})
-	if err != nil || len(results) != 0 || !partial {
-		t.Fatalf("expected 0 results, partial=true, nil err; got results=%d partial=%v err=%v", len(results), partial, err)
+func TestAggregatorBlockedWithoutSuccessfulSource(t *testing.T) {
+	for _, other := range []error{domain.Blocked("challenge"), ErrSkipped, errors.New("down")} {
+		sources := []Source{
+			&stubSource{name: domain.MagnetSourceJavBus, err: domain.Blocked("challenge")},
+			&stubSource{name: domain.MagnetSourceSukebei, err: other},
+		}
+		results, partial, err := NewAggregator(sources, time.Second).FindDetailed(t.Context(), domain.MovieRef{Code: "SSIS-001"})
+		if len(results) != 0 || partial || !domain.IsKind(err, domain.KindUpstream) || !errors.Is(err, domain.ErrBlocked) {
+			t.Errorf("blocked + %v: results=%d partial=%v err=%v", other, len(results), partial, err)
+		}
 	}
 }
 
@@ -242,7 +266,7 @@ func (s *countingSource) Find(context.Context, domain.MovieRef) ([]domain.Magnet
 func TestAggregatorBreakerCoolsDownFailingSource(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		healthy := &countingSource{name: "javdb"}
-		broken := &countingSource{name: domain.MagnetSourceJavBus, err: errors.New("connection refused")}
+		broken := &countingSource{name: domain.MagnetSourceJavBus, err: domain.Blocked("challenge")}
 		agg := NewAggregator([]Source{healthy, broken}, time.Second)
 		ref := domain.MovieRef{Code: "SSIS-001"}
 		find := func() bool {
@@ -255,7 +279,9 @@ func TestAggregatorBreakerCoolsDownFailingSource(t *testing.T) {
 		}
 
 		for range breakerThreshold {
-			find()
+			if !find() {
+				t.Fatal("a blocked source must make the healthy result partial")
+			}
 		}
 		if !find() || broken.calls != breakerThreshold {
 			t.Fatalf("open breaker still queried the source: %d calls", broken.calls)

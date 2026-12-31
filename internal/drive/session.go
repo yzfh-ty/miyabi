@@ -9,10 +9,10 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
-// Session represents controlled access to one 115 account during an operation.
+// Session represents controlled access to one storage account during an operation.
 type Session interface {
 	Source() domain.LibrarySource
-	// AuthorizationVersion changes on login, mount, or processing mode changes.
+	// AuthorizationVersion changes on login or mount changes for this account.
 	AuthorizationVersion() uint64
 	List(ctx context.Context, dirID string, offset int) (pan.FilePage, error)
 	Info(ctx context.Context, fileID string) (pan.FileInfo, error)
@@ -45,37 +45,23 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if err != nil {
 		return nil, err
 	}
-	if !record.authorized() {
+	if record.Tokens.AccessToken == "" {
 		return nil, pan.ErrUnauthorized
 	}
-	mounted, err := d.mountedSource(ctx, record.Directory)
-	if err != nil {
-		return nil, err
-	}
-	_, wasPrescraped := expected.PrescrapedRoot(expected.Directory.ID)
-	currentRoot, isPrescraped := mounted.PrescrapedRoot(expected.Directory.ID)
-	if mounted.Directory.ID == "" || wasPrescraped != isPrescraped || !isPrescraped && mounted.Directory.ID != expected.Directory.ID {
+	index := slices.IndexFunc(record.Mounts, func(mount mountRecord) bool {
+		return mount.ID == expected.Directory.ID
+	})
+	if index < 0 {
 		return nil, ErrSourceChanged
 	}
-	if isPrescraped {
-		expected.Directory = currentRoot
+	client, ok := d.providerClient(record.Provider)
+	if !ok {
+		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 	}
-	downloadDirectory := mounted.DownloadDirectory
-	expected.PrescrapedDirectories = mounted.PrescrapedDirectories
-	if expected.DownloadDirectory != nil && (downloadDirectory == nil || expected.DownloadDirectory.ID != downloadDirectory.ID) {
-		return nil, ErrSourceChanged
-	}
-	expected.DownloadDirectory = downloadDirectory
-	client, err := d.clientFor(record)
-	if err != nil {
-		return nil, err
-	}
-	if record.Provider != Provider115 {
-		expected.Provider = record.Provider
-	}
+	expected.Provider = record.Provider
+	expected.Directory = record.Mounts[index].LibraryDirectory
 	return &accountSession{
 		drive:       d,
-		primaryRoot: record.Directory.ID,
 		client:      client,
 		provider:    record.Provider,
 		accountID:   expected.AccountID,
@@ -85,33 +71,14 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	}, nil
 }
 
-// OpenOfflineSource keeps pre-existing single-directory downloads bound to
-// their original directory after the account is configured with two directories.
-func (d *Drive) OpenOfflineSource(ctx context.Context, source domain.LibrarySource, directoryID string) (Session, error) {
-	if directoryID != source.Directory.ID && directoryID != source.OfflineDirectory().ID {
-		return nil, ErrSourceChanged
-	}
-	sess, err := d.OpenSource(ctx, source)
-	if err != nil {
-		return nil, err
-	}
-	if directoryID == source.Directory.ID {
-		sess.(*accountSession).source.DownloadDirectory = nil
-	}
-	return sess, nil
-}
-
 // OpenFileSource opens the session that owns an indexed file after verifying
 // its account is still mounted at the recorded root.
 func (d *Drive) OpenFileSource(ctx context.Context, accountID, rootID string) (Session, domain.LibrarySource, error) {
-	source, ok, err := d.Mount(ctx, accountID)
+	source, ok, err := d.MountFor(ctx, accountID, rootID)
 	if err != nil {
 		return nil, domain.LibrarySource{}, err
 	}
-	if dir, found := source.PrescrapedRoot(rootID); found {
-		source.Directory = dir
-	}
-	if !ok || source.Directory.ID != rootID {
+	if !ok {
 		return nil, domain.LibrarySource{}, ErrSourceChanged
 	}
 	sess, err := d.OpenSource(ctx, source)

@@ -3,12 +3,12 @@ import { useNavigate } from '@tanstack/react-router'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { ArrowRightIcon, SearchIcon, UserIcon } from 'lucide-react'
 
-import { apiGet, imageURL } from '@/api/client'
+import { apiGet } from '@/api/client'
 import type { ActorPage } from '@/api/actors'
 import { headerSearchKeys } from '@/api/keys'
 import type { LibraryPage } from '@/api/library'
 import { MediaImage } from '@/components/media-image'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { ActorAvatar } from '@/components/actor-avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -69,12 +69,12 @@ function ResultRow({ item }: { item: SearchItem }) {
   return (
     <div className="flex w-full min-w-0 items-center gap-3">
       {isActor ? (
-        <Avatar size="lg">
-          <AvatarImage src={item.image ? imageURL(item.image) : undefined} alt={item.label} />
-          <AvatarFallback>
-            <UserIcon className="size-4 text-muted-foreground" />
-          </AvatarFallback>
-        </Avatar>
+        <ActorAvatar
+          name={item.label}
+          avatar={item.image}
+          className="size-10"
+          fallback={<UserIcon className="size-4 text-muted-foreground" />}
+        />
       ) : (
         <div className="h-24 w-36 shrink-0 overflow-hidden rounded-md">
           <MediaImage source={item.image ?? ''} width={288} className="object-cover" />
@@ -152,7 +152,7 @@ export function SearchDialog({
   const actorItem = (actor: ActorPage['actors'][number]): SearchItem => ({
     id: `actor:${actor.key}`,
     label: actor.name,
-    details: actor.movie_count > 0 ? [`${actor.movie_count} 部作品`] : undefined,
+    details: actor.movie_count > 0 ? [`库内 ${actor.movie_count} 部作品`] : undefined,
     image: actor.avatar,
     kind: 'actor',
     run: () => {
@@ -203,7 +203,7 @@ export function SearchDialog({
     >
       <Command shouldFilter={false} vimBindings={false}>
         <CommandInput
-          placeholder="输入番号、影片名或演员进行搜索"
+          placeholder="输入番号、影片名或演员进行本地搜索"
           value={query}
           onValueChange={setQuery}
         />
@@ -223,7 +223,8 @@ export function SearchDialog({
                   <ResultRow item={item} />
                 </CommandItem>
               ))}
-              {!movies.isPlaceholderData && movies.data?.has_more ? (
+              {!movies.isPlaceholderData &&
+              (movies.data?.total ?? 0) > (movies.data?.limit ?? SEARCH_LIMIT) ? (
                 <CommandItem
                   value="view-all:movies"
                   onSelect={viewAllMovies}
@@ -245,7 +246,8 @@ export function SearchDialog({
                   <ResultRow item={item} />
                 </CommandItem>
               ))}
-              {!actors.isPlaceholderData && actors.data?.has_more ? (
+              {!actors.isPlaceholderData &&
+              (actors.data?.total ?? 0) > (actors.data?.limit ?? SEARCH_LIMIT) ? (
                 <CommandItem
                   value="view-all:actors"
                   onSelect={viewAllActors}

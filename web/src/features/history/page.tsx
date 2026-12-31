@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 
-import { HISTORY_PAGE_SIZE, useClearHistory, useHistory } from '@/api/history'
+import { describeApiError } from '@/api/client'
+import { HISTORY_PAGE_SIZE, useClearHistory, useDeleteHistory, useHistory } from '@/api/history'
 import { AppPage } from '@/components/app-page'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyState } from '@/components/empty-state'
@@ -10,9 +11,10 @@ import { MovieGridLayout } from '@/components/movie/movie-grid-layout'
 import { MovieGridSkeleton } from '@/components/movie/movie-grid-skeleton'
 import { PageHeader } from '@/components/page-header'
 import { Button } from '@/components/ui/button'
+import { useListPagination } from '@/hooks/use-list-pagination'
 import { historyToCard } from '@/features/library/history-card'
 import { LibraryMovieCard } from '@/features/library/movie-card'
-import { LazyLibraryPlayerDialog } from '@/features/library/player-dialog-lazy'
+import { usePlayMovie } from '@/features/library/player-dialog-lazy'
 import { TrashIcon } from 'lucide-react'
 
 export function HistoryPage({
@@ -23,10 +25,19 @@ export function HistoryPage({
   onPageChange: (page: number, options?: { replace?: boolean }) => void
 }) {
   const history = useHistory(page)
+  const pagination = useListPagination(page, history.data, history, onPageChange)
   const clear = useClearHistory()
+  const removeHistory = useDeleteHistory()
   const [confirming, setConfirming] = useState(false)
-  const [playingId, setPlayingId] = useState<number | null>(null)
-  const totalPages = Math.max(1, Math.ceil((history.data?.total ?? 0) / HISTORY_PAGE_SIZE))
+  const playMovie = usePlayMovie()
+  const cards = useMemo(
+    () =>
+      (history.data?.items ?? []).map(item => ({
+        key: item.movie_id,
+        ...historyToCard(item)
+      })),
+    [history.data]
+  )
 
   return (
     <AppPage>
@@ -43,34 +54,26 @@ export function HistoryPage({
         <MovieGridSkeleton count={HISTORY_PAGE_SIZE} />
       ) : history.isError ? (
         <ErrorState
-          message="无法读取观看历史，请检查后端服务后重试"
+          message={describeApiError(history.error)}
           onRetry={() => void history.refetch()}
           retrying={history.isFetching}
         />
-      ) : history.data.items.length === 0 ? (
-        <EmptyState fill title="还没有观看记录" />
+      ) : history.data.items.length === 0 && page === 1 ? (
+        <EmptyState title="还没有观看记录" />
       ) : (
         <>
           <MovieGridLayout>
-            {history.data.items.map(item => {
-              const { movie, progress } = historyToCard(item)
-              return (
-                <LibraryMovieCard
-                  key={item.movie_id}
-                  movie={movie}
-                  progress={progress}
-                  onPlay={() => setPlayingId(item.movie_id)}
-                />
-              )
-            })}
+            {cards.map(card => (
+              <LibraryMovieCard
+                key={card.key}
+                movie={card.movie}
+                progress={card.progress}
+                onPlay={playMovie}
+                onRemoveHistory={removeHistory.mutate}
+              />
+            ))}
           </MovieGridLayout>
-          <ListPagination
-            page={page}
-            totalPages={totalPages}
-            hasMore={history.data.has_more}
-            disabled={history.isFetching}
-            onPageChange={onPageChange}
-          />
+          <ListPagination {...pagination} />
         </>
       )}
 
@@ -83,12 +86,15 @@ export function HistoryPage({
         pending={clear.isPending}
         onConfirm={() =>
           clear.mutate(undefined, {
-            onSuccess: () => setConfirming(false)
+            onSuccess: () => {
+              setConfirming(false)
+              // An emptied page above the first one has no pagination left;
+              // return to the canonical /history view instead.
+              if (page > 1) onPageChange(1, { replace: true })
+            }
           })
         }
       />
-
-      <LazyLibraryPlayerDialog movieId={playingId} onClose={() => setPlayingId(null)} />
     </AppPage>
   )
 }

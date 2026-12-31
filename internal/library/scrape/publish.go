@@ -14,103 +14,9 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/export"
-	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
-
-func isOrganizedSource(sess drive.Session) bool {
-	if sess == nil {
-		return false
-	}
-	source := sess.Source()
-	return (source.Provider == "" || source.Provider == drive.Provider115) && source.DownloadDirectory != nil
-}
-
-func (service *Service) indexedVideos(ctx context.Context, input MetadataPayload) ([]pan.File, error) {
-	files, err := service.db.File.Query().Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	videos := make([]pan.File, 0, len(files))
-	for _, entry := range files {
-		videos = append(videos, pan.File{ID: entry.FileID, ParentID: entry.ParentID, Name: entry.Name, Size: entry.Size, SHA1: entry.Sha1})
-	}
-	if len(videos) == 0 {
-		return nil, domain.E(domain.KindConflict, "媒体文件索引已变化，请重新扫描", nil)
-	}
-	return videos, nil
-}
-
-// Publish the organized index before contacting metadata providers. The first
-// export directory is recorded so a later confirmed code can use the usual rename flow.
-func (service *Service) publishSTRM(ctx context.Context, sess drive.Session, input MetadataPayload) error {
-	directories, err := service.movieDirectories(ctx, sess, input, true)
-	if err != nil {
-		return err
-	}
-	videos := directoryVideos(directories)
-	fingerprint := VideoFingerprint(videos)
-	return service.exportMgr.WithConfig(func(cfg export.Config) error {
-		return sess.WithSource(ctx, func() error {
-			record, err := service.db.Movie.Get(ctx, input.MovieID)
-			if err != nil {
-				return err
-			}
-			if record.ManualCode != input.ManualCode {
-				return domain.E(domain.KindConflict, "影片番号已纠正，请使用新的刮削任务", nil)
-			}
-			code := record.Code
-			if record.MetadataSnapshot != nil && record.MetadataSnapshot.Code != "" && record.MetadataSnapshot.Code != code {
-				oldCode := record.MetadataSnapshot.Code
-				claimed, err := service.db.Movie.Query().Where(movie.CodeEQ(oldCode), movie.IDNEQ(record.ID)).Exist(ctx)
-				if err != nil {
-					return err
-				}
-				if !claimed {
-					code = oldCode
-				}
-			}
-			indexed, err := service.indexedVideos(ctx, input)
-			if err != nil {
-				return err
-			}
-			if VideoFingerprint(indexed) != fingerprint {
-				return &domain.RetryError{Cause: domain.E(domain.KindConflict, "媒体文件索引已更新，等待重新导出", nil)}
-			}
-			if _, err := export.WriteSTRM(cfg, code, videos); err != nil {
-				return fmt.Errorf("publish organized STRM: %w", err)
-			}
-			return ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
-				if record.MetadataSnapshot == nil || record.MetadataSnapshot.Code != code {
-					snapshot := &domain.MetadataSnapshot{Code: code, AccountID: input.Source.AccountID, DirectoryID: input.Source.Directory.ID, Videos: fingerprint}
-					if err := tx.Movie.UpdateOneID(input.MovieID).SetMetadataSnapshot(snapshot).Exec(ctx); err != nil {
-						return err
-					}
-				}
-				// The Emby queue is keyed by path, so retrying also repairs a failed notification.
-				if service.mediaNotifier != nil {
-					return service.mediaNotifier.NotifyUpdatedTx(ctx, tx, export.EmbyMovieDir(cfg.EmbyDir, code))
-				}
-				return nil
-			})
-		})
-	})
-}
-
-func directoryVideos(directories []MovieDirectory) []pan.File {
-	var videos []pan.File
-	seen := make(map[string]bool)
-	for _, directory := range directories {
-		for _, entry := range directory.Files {
-			if directory.VideoIDs[entry.ID] && !seen[entry.ID] {
-				seen[entry.ID] = true
-				videos = append(videos, entry)
-			}
-		}
-	}
-	return videos
-}
 
 func (service *Service) publishMovie(ctx context.Context, sess drive.Session, job tasks.Job, input Payload) error {
 	// The unfinished task retains these cache files during remote queries
@@ -124,21 +30,39 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 	if err != nil {
 		return fmt.Errorf("read cached fanart: %w", err)
 	}
+	// Reuse the short-lived directory cache to avoid re-listing shared folders,
+	// while verifying each target video's live remote position before export.
+	directories, err := service.Directories(ctx, sess, input.MetadataPayload)
+	if err != nil {
+		return err
+	}
 	snapshot := &domain.MetadataSnapshot{
 		Code:          input.Code,
 		AccountID:     input.Source.AccountID,
 		DirectoryID:   input.Source.Directory.ID,
 		PosterVersion: input.PosterVersion,
 	}
-	directories, err := service.movieDirectories(ctx, sess, input.MetadataPayload, true)
-	if err != nil {
-		return err
+	var videos []pan.File
+	for i, directory := range directories {
+		for _, entry := range directory.Files {
+			if directory.VideoIDs[entry.ID] {
+				videos = append(videos, entry)
+			}
+		}
+		if err := service.db.Task.UpdateOneID(job.ID).SetProgress((i + 1) * 100 / len(directories)).Exec(ctx); err != nil {
+			return err
+		}
 	}
-	videos := directoryVideos(directories)
-	if err := service.db.Task.UpdateOneID(job.ID).SetProgress(100).Exec(ctx); err != nil {
-		return err
+	// Deduplicate and sort all videos across all directories
+	seenVideos := make(map[string]bool, len(videos))
+	uniqueVideos := make([]pan.File, 0, len(videos))
+	for _, v := range videos {
+		if !seenVideos[v.ID] {
+			seenVideos[v.ID] = true
+			uniqueVideos = append(uniqueVideos, v)
+		}
 	}
-
+	videos = uniqueVideos
 	snapshot.Videos = VideoFingerprint(videos)
 
 	input.Completed = true
@@ -158,9 +82,16 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 			}
 			// A scan may have reconciled the index while artwork was downloading.
 			// Check again under the source/export locks before creating any sidecars.
-			current, err := service.indexedVideos(ctx, input.MetadataPayload)
+			files, err := service.db.File.Query().Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
 			if err != nil {
 				return err
+			}
+			current := make([]pan.File, 0, len(files))
+			for _, entry := range files {
+				current = append(current, pan.File{ID: entry.FileID, ParentID: entry.ParentID, Name: entry.Name, Size: entry.Size, SHA1: entry.Sha1})
+			}
+			if len(current) == 0 {
+				return domain.E(domain.KindConflict, "媒体文件索引已变化，请重新扫描", nil)
 			}
 			if VideoFingerprint(current) != snapshot.Videos {
 				// A shared task may overlap a rescan that adds or moves a part.
@@ -173,6 +104,10 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 			exportDoc, err := canonicalExportDocument(ctx, service.db, input.MovieID, input.Document)
 			if err != nil {
 				return err
+			}
+			// Scope only the relay links. Snapshot fingerprints use provider IDs.
+			for i := range videos {
+				videos[i].ID = domain.FileReference(input.Source.AccountID, videos[i].ID)
 			}
 			if _, err := export.WriteMedia(cfg, input.Code, exportDoc, videos, poster, fanart); err != nil {
 				return err
@@ -220,7 +155,7 @@ func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input P
 		if record.ManualCode != input.ManualCode {
 			return domain.E(domain.KindConflict, "影片番号已纠正，请使用新的刮削任务", nil)
 		}
-		files, err := service.db.File.Query().Where(movieFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
+		files, err := service.db.File.Query().Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
 		if err != nil {
 			return err
 		}
@@ -314,10 +249,6 @@ func (service *Service) commitPublished(ctx context.Context, cfg export.Config, 
 				return err
 			}
 		}
-		dir := export.EmbyMovieDir(cfg.EmbyDir, input.Code)
-		if err := service.mediaNotifier.NotifyUpdatedTx(ctx, tx, dir); err != nil {
-			return err
-		}
-		return service.mediaNotifier.NotifyUpdatedTx(ctx, tx, filepath.Join(dir, nfo.FileStem(input.Code)+".nfo"))
+		return service.mediaNotifier.NotifyUpdatedTx(ctx, tx, export.EmbyMovieDir(cfg.EmbyDir, input.Code))
 	})
 }

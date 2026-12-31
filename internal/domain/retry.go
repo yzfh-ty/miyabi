@@ -34,6 +34,9 @@ func (e *RetryError) RetryWait() time.Duration { return e.After }
 
 func (e *HTTPError) Error() string    { return fmt.Sprintf("%s returned HTTP %d", e.Source, e.StatusCode) }
 func (e *HTTPError) DomainKind() Kind { return KindUpstream }
+func (e *HTTPError) PublicMessage() string {
+	return fmt.Sprintf("上游服务返回了异常状态（HTTP %d），请稍后重试", e.StatusCode)
+}
 func (e *HTTPError) Retryable() bool {
 	return e.StatusCode == 408 || e.StatusCode == 429 || e.StatusCode >= 500 && e.StatusCode < 600
 }
@@ -62,6 +65,11 @@ func ParseRetryAfter(value string, now time.Time) time.Duration {
 	return 0
 }
 
+type retryHint interface {
+	Retryable() bool
+	RetryWait() time.Duration
+}
+
 // RetryDelay only admits known transient failures. Permanent domain errors
 // stop traversal; joined candidate failures may recover if any candidate can.
 func RetryDelay(err error) (time.Duration, bool) {
@@ -73,13 +81,14 @@ func RetryDelay(err error) (time.Duration, bool) {
 		case KindInvalid, KindUnauthorized, KindNotFound, KindConflict, KindCanceled:
 			return 0, false
 		case KindRateLimited:
+			var hint retryHint
+			if errors.As(err, &hint) {
+				return hint.RetryWait(), true
+			}
 			return 0, true
 		}
 	}
-	if hint, ok := err.(interface {
-		Retryable() bool
-		RetryWait() time.Duration
-	}); ok {
+	if hint, ok := err.(retryHint); ok {
 		return hint.RetryWait(), hint.Retryable()
 	}
 	if err == context.DeadlineExceeded || err == io.EOF || err == io.ErrUnexpectedEOF {

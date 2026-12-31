@@ -12,11 +12,17 @@ type Actor func(*sql.Selector)
 // ActorAlias is the predicate function for actoralias builders.
 type ActorAlias func(*sql.Selector)
 
+// ActorFilm is the predicate function for actorfilm builders.
+type ActorFilm func(*sql.Selector)
+
 // ActorImage is the predicate function for actorimage builders.
 type ActorImage func(*sql.Selector)
 
 // ActorProfile is the predicate function for actorprofile builders.
 type ActorProfile func(*sql.Selector)
+
+// ActorWork is the predicate function for actorwork builders.
+type ActorWork func(*sql.Selector)
 
 // EmbyNotification is the predicate function for embynotification builders.
 type EmbyNotification func(*sql.Selector)
@@ -35,6 +41,12 @@ type OfflineDownload func(*sql.Selector)
 
 // PanAccount is the predicate function for panaccount builders.
 type PanAccount func(*sql.Selector)
+
+// PanMount is the predicate function for panmount builders.
+type PanMount func(*sql.Selector)
+
+// ScanCheckpoint is the predicate function for scancheckpoint builders.
+type ScanCheckpoint func(*sql.Selector)
 
 // Setting is the predicate function for setting builders.
 type Setting func(*sql.Selector)

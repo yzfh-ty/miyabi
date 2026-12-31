@@ -70,6 +70,34 @@ func (_c *SubscriptionCreate) SetTargetID(v string) *SubscriptionCreate {
 	return _c
 }
 
+// SetSource sets the "source" field.
+func (_c *SubscriptionCreate) SetSource(v string) *SubscriptionCreate {
+	_c.mutation.SetSource(v)
+	return _c
+}
+
+// SetNillableSource sets the "source" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableSource(v *string) *SubscriptionCreate {
+	if v != nil {
+		_c.SetSource(*v)
+	}
+	return _c
+}
+
+// SetWorkKey sets the "work_key" field.
+func (_c *SubscriptionCreate) SetWorkKey(v string) *SubscriptionCreate {
+	_c.mutation.SetWorkKey(v)
+	return _c
+}
+
+// SetNillableWorkKey sets the "work_key" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableWorkKey(v *string) *SubscriptionCreate {
+	if v != nil {
+		_c.SetWorkKey(*v)
+	}
+	return _c
+}
+
 // SetFanzaID sets the "fanza_id" field.
 func (_c *SubscriptionCreate) SetFanzaID(v string) *SubscriptionCreate {
 	_c.mutation.SetFanzaID(v)
@@ -238,6 +266,90 @@ func (_c *SubscriptionCreate) SetNillableChecks(v *int) *SubscriptionCreate {
 	return _c
 }
 
+// SetBackfillPage sets the "backfill_page" field.
+func (_c *SubscriptionCreate) SetBackfillPage(v int) *SubscriptionCreate {
+	_c.mutation.SetBackfillPage(v)
+	return _c
+}
+
+// SetNillableBackfillPage sets the "backfill_page" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableBackfillPage(v *int) *SubscriptionCreate {
+	if v != nil {
+		_c.SetBackfillPage(*v)
+	}
+	return _c
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (_c *SubscriptionCreate) SetBackfillDone(v bool) *SubscriptionCreate {
+	_c.mutation.SetBackfillDone(v)
+	return _c
+}
+
+// SetNillableBackfillDone sets the "backfill_done" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableBackfillDone(v *bool) *SubscriptionCreate {
+	if v != nil {
+		_c.SetBackfillDone(*v)
+	}
+	return _c
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (_c *SubscriptionCreate) SetJavdbBackfillPage(v int) *SubscriptionCreate {
+	_c.mutation.SetJavdbBackfillPage(v)
+	return _c
+}
+
+// SetNillableJavdbBackfillPage sets the "javdb_backfill_page" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableJavdbBackfillPage(v *int) *SubscriptionCreate {
+	if v != nil {
+		_c.SetJavdbBackfillPage(*v)
+	}
+	return _c
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (_c *SubscriptionCreate) SetJavdbBackfillDone(v bool) *SubscriptionCreate {
+	_c.mutation.SetJavdbBackfillDone(v)
+	return _c
+}
+
+// SetNillableJavdbBackfillDone sets the "javdb_backfill_done" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableJavdbBackfillDone(v *bool) *SubscriptionCreate {
+	if v != nil {
+		_c.SetJavdbBackfillDone(*v)
+	}
+	return _c
+}
+
+// SetBackfillRetryAt sets the "backfill_retry_at" field.
+func (_c *SubscriptionCreate) SetBackfillRetryAt(v time.Time) *SubscriptionCreate {
+	_c.mutation.SetBackfillRetryAt(v)
+	return _c
+}
+
+// SetNillableBackfillRetryAt sets the "backfill_retry_at" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableBackfillRetryAt(v *time.Time) *SubscriptionCreate {
+	if v != nil {
+		_c.SetBackfillRetryAt(*v)
+	}
+	return _c
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (_c *SubscriptionCreate) SetJavdbResolved(v bool) *SubscriptionCreate {
+	_c.mutation.SetJavdbResolved(v)
+	return _c
+}
+
+// SetNillableJavdbResolved sets the "javdb_resolved" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableJavdbResolved(v *bool) *SubscriptionCreate {
+	if v != nil {
+		_c.SetJavdbResolved(*v)
+	}
+	return _c
+}
+
 // SetError sets the "error" field.
 func (_c *SubscriptionCreate) SetError(v string) *SubscriptionCreate {
 	_c.mutation.SetError(v)
@@ -248,6 +360,76 @@ func (_c *SubscriptionCreate) SetError(v string) *SubscriptionCreate {
 func (_c *SubscriptionCreate) SetNillableError(v *string) *SubscriptionCreate {
 	if v != nil {
 		_c.SetError(*v)
+	}
+	return _c
+}
+
+// SetAutoDownloadState sets the "auto_download_state" field.
+func (_c *SubscriptionCreate) SetAutoDownloadState(v subscription.AutoDownloadState) *SubscriptionCreate {
+	_c.mutation.SetAutoDownloadState(v)
+	return _c
+}
+
+// SetNillableAutoDownloadState sets the "auto_download_state" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableAutoDownloadState(v *subscription.AutoDownloadState) *SubscriptionCreate {
+	if v != nil {
+		_c.SetAutoDownloadState(*v)
+	}
+	return _c
+}
+
+// SetAutoDownloadOrigin sets the "auto_download_origin" field.
+func (_c *SubscriptionCreate) SetAutoDownloadOrigin(v subscription.AutoDownloadOrigin) *SubscriptionCreate {
+	_c.mutation.SetAutoDownloadOrigin(v)
+	return _c
+}
+
+// SetNillableAutoDownloadOrigin sets the "auto_download_origin" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableAutoDownloadOrigin(v *subscription.AutoDownloadOrigin) *SubscriptionCreate {
+	if v != nil {
+		_c.SetAutoDownloadOrigin(*v)
+	}
+	return _c
+}
+
+// SetAutoDownloadNextAt sets the "auto_download_next_at" field.
+func (_c *SubscriptionCreate) SetAutoDownloadNextAt(v time.Time) *SubscriptionCreate {
+	_c.mutation.SetAutoDownloadNextAt(v)
+	return _c
+}
+
+// SetNillableAutoDownloadNextAt sets the "auto_download_next_at" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableAutoDownloadNextAt(v *time.Time) *SubscriptionCreate {
+	if v != nil {
+		_c.SetAutoDownloadNextAt(*v)
+	}
+	return _c
+}
+
+// SetAutoDownloadAttempts sets the "auto_download_attempts" field.
+func (_c *SubscriptionCreate) SetAutoDownloadAttempts(v int) *SubscriptionCreate {
+	_c.mutation.SetAutoDownloadAttempts(v)
+	return _c
+}
+
+// SetNillableAutoDownloadAttempts sets the "auto_download_attempts" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableAutoDownloadAttempts(v *int) *SubscriptionCreate {
+	if v != nil {
+		_c.SetAutoDownloadAttempts(*v)
+	}
+	return _c
+}
+
+// SetAutoDownloadError sets the "auto_download_error" field.
+func (_c *SubscriptionCreate) SetAutoDownloadError(v string) *SubscriptionCreate {
+	_c.mutation.SetAutoDownloadError(v)
+	return _c
+}
+
+// SetNillableAutoDownloadError sets the "auto_download_error" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableAutoDownloadError(v *string) *SubscriptionCreate {
+	if v != nil {
+		_c.SetAutoDownloadError(*v)
 	}
 	return _c
 }
@@ -299,6 +481,10 @@ func (_c *SubscriptionCreate) defaults() {
 		v := subscription.DefaultKind
 		_c.mutation.SetKind(v)
 	}
+	if _, ok := _c.mutation.Source(); !ok {
+		v := subscription.DefaultSource
+		_c.mutation.SetSource(v)
+	}
 	if _, ok := _c.mutation.FanzaID(); !ok {
 		v := subscription.DefaultFanzaID
 		_c.mutation.SetFanzaID(v)
@@ -335,6 +521,38 @@ func (_c *SubscriptionCreate) defaults() {
 		v := subscription.DefaultChecks
 		_c.mutation.SetChecks(v)
 	}
+	if _, ok := _c.mutation.BackfillPage(); !ok {
+		v := subscription.DefaultBackfillPage
+		_c.mutation.SetBackfillPage(v)
+	}
+	if _, ok := _c.mutation.BackfillDone(); !ok {
+		v := subscription.DefaultBackfillDone
+		_c.mutation.SetBackfillDone(v)
+	}
+	if _, ok := _c.mutation.JavdbBackfillPage(); !ok {
+		v := subscription.DefaultJavdbBackfillPage
+		_c.mutation.SetJavdbBackfillPage(v)
+	}
+	if _, ok := _c.mutation.JavdbBackfillDone(); !ok {
+		v := subscription.DefaultJavdbBackfillDone
+		_c.mutation.SetJavdbBackfillDone(v)
+	}
+	if _, ok := _c.mutation.JavdbResolved(); !ok {
+		v := subscription.DefaultJavdbResolved
+		_c.mutation.SetJavdbResolved(v)
+	}
+	if _, ok := _c.mutation.AutoDownloadState(); !ok {
+		v := subscription.DefaultAutoDownloadState
+		_c.mutation.SetAutoDownloadState(v)
+	}
+	if _, ok := _c.mutation.AutoDownloadOrigin(); !ok {
+		v := subscription.DefaultAutoDownloadOrigin
+		_c.mutation.SetAutoDownloadOrigin(v)
+	}
+	if _, ok := _c.mutation.AutoDownloadAttempts(); !ok {
+		v := subscription.DefaultAutoDownloadAttempts
+		_c.mutation.SetAutoDownloadAttempts(v)
+	}
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -360,6 +578,9 @@ func (_c *SubscriptionCreate) check() error {
 		if err := subscription.TargetIDValidator(v); err != nil {
 			return &ValidationError{Name: "target_id", err: fmt.Errorf(`ent: validator failed for field "Subscription.target_id": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.Source(); !ok {
+		return &ValidationError{Name: "source", err: errors.New(`ent: missing required field "Subscription.source"`)}
 	}
 	if _, ok := _c.mutation.FanzaID(); !ok {
 		return &ValidationError{Name: "fanza_id", err: errors.New(`ent: missing required field "Subscription.fanza_id"`)}
@@ -396,6 +617,55 @@ func (_c *SubscriptionCreate) check() error {
 	if v, ok := _c.mutation.Checks(); ok {
 		if err := subscription.ChecksValidator(v); err != nil {
 			return &ValidationError{Name: "checks", err: fmt.Errorf(`ent: validator failed for field "Subscription.checks": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.BackfillPage(); !ok {
+		return &ValidationError{Name: "backfill_page", err: errors.New(`ent: missing required field "Subscription.backfill_page"`)}
+	}
+	if v, ok := _c.mutation.BackfillPage(); ok {
+		if err := subscription.BackfillPageValidator(v); err != nil {
+			return &ValidationError{Name: "backfill_page", err: fmt.Errorf(`ent: validator failed for field "Subscription.backfill_page": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.BackfillDone(); !ok {
+		return &ValidationError{Name: "backfill_done", err: errors.New(`ent: missing required field "Subscription.backfill_done"`)}
+	}
+	if _, ok := _c.mutation.JavdbBackfillPage(); !ok {
+		return &ValidationError{Name: "javdb_backfill_page", err: errors.New(`ent: missing required field "Subscription.javdb_backfill_page"`)}
+	}
+	if v, ok := _c.mutation.JavdbBackfillPage(); ok {
+		if err := subscription.JavdbBackfillPageValidator(v); err != nil {
+			return &ValidationError{Name: "javdb_backfill_page", err: fmt.Errorf(`ent: validator failed for field "Subscription.javdb_backfill_page": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.JavdbBackfillDone(); !ok {
+		return &ValidationError{Name: "javdb_backfill_done", err: errors.New(`ent: missing required field "Subscription.javdb_backfill_done"`)}
+	}
+	if _, ok := _c.mutation.JavdbResolved(); !ok {
+		return &ValidationError{Name: "javdb_resolved", err: errors.New(`ent: missing required field "Subscription.javdb_resolved"`)}
+	}
+	if _, ok := _c.mutation.AutoDownloadState(); !ok {
+		return &ValidationError{Name: "auto_download_state", err: errors.New(`ent: missing required field "Subscription.auto_download_state"`)}
+	}
+	if v, ok := _c.mutation.AutoDownloadState(); ok {
+		if err := subscription.AutoDownloadStateValidator(v); err != nil {
+			return &ValidationError{Name: "auto_download_state", err: fmt.Errorf(`ent: validator failed for field "Subscription.auto_download_state": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.AutoDownloadOrigin(); !ok {
+		return &ValidationError{Name: "auto_download_origin", err: errors.New(`ent: missing required field "Subscription.auto_download_origin"`)}
+	}
+	if v, ok := _c.mutation.AutoDownloadOrigin(); ok {
+		if err := subscription.AutoDownloadOriginValidator(v); err != nil {
+			return &ValidationError{Name: "auto_download_origin", err: fmt.Errorf(`ent: validator failed for field "Subscription.auto_download_origin": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.AutoDownloadAttempts(); !ok {
+		return &ValidationError{Name: "auto_download_attempts", err: errors.New(`ent: missing required field "Subscription.auto_download_attempts"`)}
+	}
+	if v, ok := _c.mutation.AutoDownloadAttempts(); ok {
+		if err := subscription.AutoDownloadAttemptsValidator(v); err != nil {
+			return &ValidationError{Name: "auto_download_attempts", err: fmt.Errorf(`ent: validator failed for field "Subscription.auto_download_attempts": %w`, err)}
 		}
 	}
 	return nil
@@ -440,6 +710,14 @@ func (_c *SubscriptionCreate) createSpec() (*Subscription, *sqlgraph.CreateSpec)
 	if value, ok := _c.mutation.TargetID(); ok {
 		_spec.SetField(subscription.FieldTargetID, field.TypeString, value)
 		_node.TargetID = value
+	}
+	if value, ok := _c.mutation.Source(); ok {
+		_spec.SetField(subscription.FieldSource, field.TypeString, value)
+		_node.Source = value
+	}
+	if value, ok := _c.mutation.WorkKey(); ok {
+		_spec.SetField(subscription.FieldWorkKey, field.TypeString, value)
+		_node.WorkKey = &value
 	}
 	if value, ok := _c.mutation.FanzaID(); ok {
 		_spec.SetField(subscription.FieldFanzaID, field.TypeString, value)
@@ -489,9 +767,53 @@ func (_c *SubscriptionCreate) createSpec() (*Subscription, *sqlgraph.CreateSpec)
 		_spec.SetField(subscription.FieldChecks, field.TypeInt, value)
 		_node.Checks = value
 	}
+	if value, ok := _c.mutation.BackfillPage(); ok {
+		_spec.SetField(subscription.FieldBackfillPage, field.TypeInt, value)
+		_node.BackfillPage = value
+	}
+	if value, ok := _c.mutation.BackfillDone(); ok {
+		_spec.SetField(subscription.FieldBackfillDone, field.TypeBool, value)
+		_node.BackfillDone = value
+	}
+	if value, ok := _c.mutation.JavdbBackfillPage(); ok {
+		_spec.SetField(subscription.FieldJavdbBackfillPage, field.TypeInt, value)
+		_node.JavdbBackfillPage = value
+	}
+	if value, ok := _c.mutation.JavdbBackfillDone(); ok {
+		_spec.SetField(subscription.FieldJavdbBackfillDone, field.TypeBool, value)
+		_node.JavdbBackfillDone = value
+	}
+	if value, ok := _c.mutation.BackfillRetryAt(); ok {
+		_spec.SetField(subscription.FieldBackfillRetryAt, field.TypeTime, value)
+		_node.BackfillRetryAt = &value
+	}
+	if value, ok := _c.mutation.JavdbResolved(); ok {
+		_spec.SetField(subscription.FieldJavdbResolved, field.TypeBool, value)
+		_node.JavdbResolved = value
+	}
 	if value, ok := _c.mutation.Error(); ok {
 		_spec.SetField(subscription.FieldError, field.TypeString, value)
 		_node.Error = &value
+	}
+	if value, ok := _c.mutation.AutoDownloadState(); ok {
+		_spec.SetField(subscription.FieldAutoDownloadState, field.TypeEnum, value)
+		_node.AutoDownloadState = value
+	}
+	if value, ok := _c.mutation.AutoDownloadOrigin(); ok {
+		_spec.SetField(subscription.FieldAutoDownloadOrigin, field.TypeEnum, value)
+		_node.AutoDownloadOrigin = value
+	}
+	if value, ok := _c.mutation.AutoDownloadNextAt(); ok {
+		_spec.SetField(subscription.FieldAutoDownloadNextAt, field.TypeTime, value)
+		_node.AutoDownloadNextAt = &value
+	}
+	if value, ok := _c.mutation.AutoDownloadAttempts(); ok {
+		_spec.SetField(subscription.FieldAutoDownloadAttempts, field.TypeInt, value)
+		_node.AutoDownloadAttempts = value
+	}
+	if value, ok := _c.mutation.AutoDownloadError(); ok {
+		_spec.SetField(subscription.FieldAutoDownloadError, field.TypeString, value)
+		_node.AutoDownloadError = &value
 	}
 	return _node, _spec
 }
@@ -578,6 +900,36 @@ func (u *SubscriptionUpsert) SetTargetID(v string) *SubscriptionUpsert {
 // UpdateTargetID sets the "target_id" field to the value that was provided on create.
 func (u *SubscriptionUpsert) UpdateTargetID() *SubscriptionUpsert {
 	u.SetExcluded(subscription.FieldTargetID)
+	return u
+}
+
+// SetSource sets the "source" field.
+func (u *SubscriptionUpsert) SetSource(v string) *SubscriptionUpsert {
+	u.Set(subscription.FieldSource, v)
+	return u
+}
+
+// UpdateSource sets the "source" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateSource() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldSource)
+	return u
+}
+
+// SetWorkKey sets the "work_key" field.
+func (u *SubscriptionUpsert) SetWorkKey(v string) *SubscriptionUpsert {
+	u.Set(subscription.FieldWorkKey, v)
+	return u
+}
+
+// UpdateWorkKey sets the "work_key" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateWorkKey() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldWorkKey)
+	return u
+}
+
+// ClearWorkKey clears the value of the "work_key" field.
+func (u *SubscriptionUpsert) ClearWorkKey() *SubscriptionUpsert {
+	u.SetNull(subscription.FieldWorkKey)
 	return u
 }
 
@@ -755,6 +1107,96 @@ func (u *SubscriptionUpsert) AddChecks(v int) *SubscriptionUpsert {
 	return u
 }
 
+// SetBackfillPage sets the "backfill_page" field.
+func (u *SubscriptionUpsert) SetBackfillPage(v int) *SubscriptionUpsert {
+	u.Set(subscription.FieldBackfillPage, v)
+	return u
+}
+
+// UpdateBackfillPage sets the "backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateBackfillPage() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldBackfillPage)
+	return u
+}
+
+// AddBackfillPage adds v to the "backfill_page" field.
+func (u *SubscriptionUpsert) AddBackfillPage(v int) *SubscriptionUpsert {
+	u.Add(subscription.FieldBackfillPage, v)
+	return u
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (u *SubscriptionUpsert) SetBackfillDone(v bool) *SubscriptionUpsert {
+	u.Set(subscription.FieldBackfillDone, v)
+	return u
+}
+
+// UpdateBackfillDone sets the "backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateBackfillDone() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldBackfillDone)
+	return u
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (u *SubscriptionUpsert) SetJavdbBackfillPage(v int) *SubscriptionUpsert {
+	u.Set(subscription.FieldJavdbBackfillPage, v)
+	return u
+}
+
+// UpdateJavdbBackfillPage sets the "javdb_backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateJavdbBackfillPage() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldJavdbBackfillPage)
+	return u
+}
+
+// AddJavdbBackfillPage adds v to the "javdb_backfill_page" field.
+func (u *SubscriptionUpsert) AddJavdbBackfillPage(v int) *SubscriptionUpsert {
+	u.Add(subscription.FieldJavdbBackfillPage, v)
+	return u
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (u *SubscriptionUpsert) SetJavdbBackfillDone(v bool) *SubscriptionUpsert {
+	u.Set(subscription.FieldJavdbBackfillDone, v)
+	return u
+}
+
+// UpdateJavdbBackfillDone sets the "javdb_backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateJavdbBackfillDone() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldJavdbBackfillDone)
+	return u
+}
+
+// SetBackfillRetryAt sets the "backfill_retry_at" field.
+func (u *SubscriptionUpsert) SetBackfillRetryAt(v time.Time) *SubscriptionUpsert {
+	u.Set(subscription.FieldBackfillRetryAt, v)
+	return u
+}
+
+// UpdateBackfillRetryAt sets the "backfill_retry_at" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateBackfillRetryAt() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldBackfillRetryAt)
+	return u
+}
+
+// ClearBackfillRetryAt clears the value of the "backfill_retry_at" field.
+func (u *SubscriptionUpsert) ClearBackfillRetryAt() *SubscriptionUpsert {
+	u.SetNull(subscription.FieldBackfillRetryAt)
+	return u
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (u *SubscriptionUpsert) SetJavdbResolved(v bool) *SubscriptionUpsert {
+	u.Set(subscription.FieldJavdbResolved, v)
+	return u
+}
+
+// UpdateJavdbResolved sets the "javdb_resolved" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateJavdbResolved() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldJavdbResolved)
+	return u
+}
+
 // SetError sets the "error" field.
 func (u *SubscriptionUpsert) SetError(v string) *SubscriptionUpsert {
 	u.Set(subscription.FieldError, v)
@@ -770,6 +1212,84 @@ func (u *SubscriptionUpsert) UpdateError() *SubscriptionUpsert {
 // ClearError clears the value of the "error" field.
 func (u *SubscriptionUpsert) ClearError() *SubscriptionUpsert {
 	u.SetNull(subscription.FieldError)
+	return u
+}
+
+// SetAutoDownloadState sets the "auto_download_state" field.
+func (u *SubscriptionUpsert) SetAutoDownloadState(v subscription.AutoDownloadState) *SubscriptionUpsert {
+	u.Set(subscription.FieldAutoDownloadState, v)
+	return u
+}
+
+// UpdateAutoDownloadState sets the "auto_download_state" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateAutoDownloadState() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldAutoDownloadState)
+	return u
+}
+
+// SetAutoDownloadOrigin sets the "auto_download_origin" field.
+func (u *SubscriptionUpsert) SetAutoDownloadOrigin(v subscription.AutoDownloadOrigin) *SubscriptionUpsert {
+	u.Set(subscription.FieldAutoDownloadOrigin, v)
+	return u
+}
+
+// UpdateAutoDownloadOrigin sets the "auto_download_origin" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateAutoDownloadOrigin() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldAutoDownloadOrigin)
+	return u
+}
+
+// SetAutoDownloadNextAt sets the "auto_download_next_at" field.
+func (u *SubscriptionUpsert) SetAutoDownloadNextAt(v time.Time) *SubscriptionUpsert {
+	u.Set(subscription.FieldAutoDownloadNextAt, v)
+	return u
+}
+
+// UpdateAutoDownloadNextAt sets the "auto_download_next_at" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateAutoDownloadNextAt() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldAutoDownloadNextAt)
+	return u
+}
+
+// ClearAutoDownloadNextAt clears the value of the "auto_download_next_at" field.
+func (u *SubscriptionUpsert) ClearAutoDownloadNextAt() *SubscriptionUpsert {
+	u.SetNull(subscription.FieldAutoDownloadNextAt)
+	return u
+}
+
+// SetAutoDownloadAttempts sets the "auto_download_attempts" field.
+func (u *SubscriptionUpsert) SetAutoDownloadAttempts(v int) *SubscriptionUpsert {
+	u.Set(subscription.FieldAutoDownloadAttempts, v)
+	return u
+}
+
+// UpdateAutoDownloadAttempts sets the "auto_download_attempts" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateAutoDownloadAttempts() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldAutoDownloadAttempts)
+	return u
+}
+
+// AddAutoDownloadAttempts adds v to the "auto_download_attempts" field.
+func (u *SubscriptionUpsert) AddAutoDownloadAttempts(v int) *SubscriptionUpsert {
+	u.Add(subscription.FieldAutoDownloadAttempts, v)
+	return u
+}
+
+// SetAutoDownloadError sets the "auto_download_error" field.
+func (u *SubscriptionUpsert) SetAutoDownloadError(v string) *SubscriptionUpsert {
+	u.Set(subscription.FieldAutoDownloadError, v)
+	return u
+}
+
+// UpdateAutoDownloadError sets the "auto_download_error" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateAutoDownloadError() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldAutoDownloadError)
+	return u
+}
+
+// ClearAutoDownloadError clears the value of the "auto_download_error" field.
+func (u *SubscriptionUpsert) ClearAutoDownloadError() *SubscriptionUpsert {
+	u.SetNull(subscription.FieldAutoDownloadError)
 	return u
 }
 
@@ -857,6 +1377,41 @@ func (u *SubscriptionUpsertOne) SetTargetID(v string) *SubscriptionUpsertOne {
 func (u *SubscriptionUpsertOne) UpdateTargetID() *SubscriptionUpsertOne {
 	return u.Update(func(s *SubscriptionUpsert) {
 		s.UpdateTargetID()
+	})
+}
+
+// SetSource sets the "source" field.
+func (u *SubscriptionUpsertOne) SetSource(v string) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetSource(v)
+	})
+}
+
+// UpdateSource sets the "source" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateSource() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateSource()
+	})
+}
+
+// SetWorkKey sets the "work_key" field.
+func (u *SubscriptionUpsertOne) SetWorkKey(v string) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetWorkKey(v)
+	})
+}
+
+// UpdateWorkKey sets the "work_key" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateWorkKey() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateWorkKey()
+	})
+}
+
+// ClearWorkKey clears the value of the "work_key" field.
+func (u *SubscriptionUpsertOne) ClearWorkKey() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearWorkKey()
 	})
 }
 
@@ -1063,6 +1618,111 @@ func (u *SubscriptionUpsertOne) UpdateChecks() *SubscriptionUpsertOne {
 	})
 }
 
+// SetBackfillPage sets the "backfill_page" field.
+func (u *SubscriptionUpsertOne) SetBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillPage(v)
+	})
+}
+
+// AddBackfillPage adds v to the "backfill_page" field.
+func (u *SubscriptionUpsertOne) AddBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddBackfillPage(v)
+	})
+}
+
+// UpdateBackfillPage sets the "backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateBackfillPage() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillPage()
+	})
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (u *SubscriptionUpsertOne) SetBackfillDone(v bool) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillDone(v)
+	})
+}
+
+// UpdateBackfillDone sets the "backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateBackfillDone() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillDone()
+	})
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertOne) SetJavdbBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillPage(v)
+	})
+}
+
+// AddJavdbBackfillPage adds v to the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertOne) AddJavdbBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddJavdbBackfillPage(v)
+	})
+}
+
+// UpdateJavdbBackfillPage sets the "javdb_backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateJavdbBackfillPage() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillPage()
+	})
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (u *SubscriptionUpsertOne) SetJavdbBackfillDone(v bool) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillDone(v)
+	})
+}
+
+// UpdateJavdbBackfillDone sets the "javdb_backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateJavdbBackfillDone() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillDone()
+	})
+}
+
+// SetBackfillRetryAt sets the "backfill_retry_at" field.
+func (u *SubscriptionUpsertOne) SetBackfillRetryAt(v time.Time) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillRetryAt(v)
+	})
+}
+
+// UpdateBackfillRetryAt sets the "backfill_retry_at" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateBackfillRetryAt() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillRetryAt()
+	})
+}
+
+// ClearBackfillRetryAt clears the value of the "backfill_retry_at" field.
+func (u *SubscriptionUpsertOne) ClearBackfillRetryAt() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearBackfillRetryAt()
+	})
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (u *SubscriptionUpsertOne) SetJavdbResolved(v bool) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbResolved(v)
+	})
+}
+
+// UpdateJavdbResolved sets the "javdb_resolved" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateJavdbResolved() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbResolved()
+	})
+}
+
 // SetError sets the "error" field.
 func (u *SubscriptionUpsertOne) SetError(v string) *SubscriptionUpsertOne {
 	return u.Update(func(s *SubscriptionUpsert) {
@@ -1081,6 +1741,97 @@ func (u *SubscriptionUpsertOne) UpdateError() *SubscriptionUpsertOne {
 func (u *SubscriptionUpsertOne) ClearError() *SubscriptionUpsertOne {
 	return u.Update(func(s *SubscriptionUpsert) {
 		s.ClearError()
+	})
+}
+
+// SetAutoDownloadState sets the "auto_download_state" field.
+func (u *SubscriptionUpsertOne) SetAutoDownloadState(v subscription.AutoDownloadState) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadState(v)
+	})
+}
+
+// UpdateAutoDownloadState sets the "auto_download_state" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateAutoDownloadState() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadState()
+	})
+}
+
+// SetAutoDownloadOrigin sets the "auto_download_origin" field.
+func (u *SubscriptionUpsertOne) SetAutoDownloadOrigin(v subscription.AutoDownloadOrigin) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadOrigin(v)
+	})
+}
+
+// UpdateAutoDownloadOrigin sets the "auto_download_origin" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateAutoDownloadOrigin() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadOrigin()
+	})
+}
+
+// SetAutoDownloadNextAt sets the "auto_download_next_at" field.
+func (u *SubscriptionUpsertOne) SetAutoDownloadNextAt(v time.Time) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadNextAt(v)
+	})
+}
+
+// UpdateAutoDownloadNextAt sets the "auto_download_next_at" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateAutoDownloadNextAt() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadNextAt()
+	})
+}
+
+// ClearAutoDownloadNextAt clears the value of the "auto_download_next_at" field.
+func (u *SubscriptionUpsertOne) ClearAutoDownloadNextAt() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearAutoDownloadNextAt()
+	})
+}
+
+// SetAutoDownloadAttempts sets the "auto_download_attempts" field.
+func (u *SubscriptionUpsertOne) SetAutoDownloadAttempts(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadAttempts(v)
+	})
+}
+
+// AddAutoDownloadAttempts adds v to the "auto_download_attempts" field.
+func (u *SubscriptionUpsertOne) AddAutoDownloadAttempts(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddAutoDownloadAttempts(v)
+	})
+}
+
+// UpdateAutoDownloadAttempts sets the "auto_download_attempts" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateAutoDownloadAttempts() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadAttempts()
+	})
+}
+
+// SetAutoDownloadError sets the "auto_download_error" field.
+func (u *SubscriptionUpsertOne) SetAutoDownloadError(v string) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadError(v)
+	})
+}
+
+// UpdateAutoDownloadError sets the "auto_download_error" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateAutoDownloadError() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadError()
+	})
+}
+
+// ClearAutoDownloadError clears the value of the "auto_download_error" field.
+func (u *SubscriptionUpsertOne) ClearAutoDownloadError() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearAutoDownloadError()
 	})
 }
 
@@ -1337,6 +2088,41 @@ func (u *SubscriptionUpsertBulk) UpdateTargetID() *SubscriptionUpsertBulk {
 	})
 }
 
+// SetSource sets the "source" field.
+func (u *SubscriptionUpsertBulk) SetSource(v string) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetSource(v)
+	})
+}
+
+// UpdateSource sets the "source" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateSource() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateSource()
+	})
+}
+
+// SetWorkKey sets the "work_key" field.
+func (u *SubscriptionUpsertBulk) SetWorkKey(v string) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetWorkKey(v)
+	})
+}
+
+// UpdateWorkKey sets the "work_key" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateWorkKey() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateWorkKey()
+	})
+}
+
+// ClearWorkKey clears the value of the "work_key" field.
+func (u *SubscriptionUpsertBulk) ClearWorkKey() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearWorkKey()
+	})
+}
+
 // SetFanzaID sets the "fanza_id" field.
 func (u *SubscriptionUpsertBulk) SetFanzaID(v string) *SubscriptionUpsertBulk {
 	return u.Update(func(s *SubscriptionUpsert) {
@@ -1540,6 +2326,111 @@ func (u *SubscriptionUpsertBulk) UpdateChecks() *SubscriptionUpsertBulk {
 	})
 }
 
+// SetBackfillPage sets the "backfill_page" field.
+func (u *SubscriptionUpsertBulk) SetBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillPage(v)
+	})
+}
+
+// AddBackfillPage adds v to the "backfill_page" field.
+func (u *SubscriptionUpsertBulk) AddBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddBackfillPage(v)
+	})
+}
+
+// UpdateBackfillPage sets the "backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateBackfillPage() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillPage()
+	})
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (u *SubscriptionUpsertBulk) SetBackfillDone(v bool) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillDone(v)
+	})
+}
+
+// UpdateBackfillDone sets the "backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateBackfillDone() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillDone()
+	})
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertBulk) SetJavdbBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillPage(v)
+	})
+}
+
+// AddJavdbBackfillPage adds v to the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertBulk) AddJavdbBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddJavdbBackfillPage(v)
+	})
+}
+
+// UpdateJavdbBackfillPage sets the "javdb_backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateJavdbBackfillPage() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillPage()
+	})
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (u *SubscriptionUpsertBulk) SetJavdbBackfillDone(v bool) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillDone(v)
+	})
+}
+
+// UpdateJavdbBackfillDone sets the "javdb_backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateJavdbBackfillDone() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillDone()
+	})
+}
+
+// SetBackfillRetryAt sets the "backfill_retry_at" field.
+func (u *SubscriptionUpsertBulk) SetBackfillRetryAt(v time.Time) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillRetryAt(v)
+	})
+}
+
+// UpdateBackfillRetryAt sets the "backfill_retry_at" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateBackfillRetryAt() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillRetryAt()
+	})
+}
+
+// ClearBackfillRetryAt clears the value of the "backfill_retry_at" field.
+func (u *SubscriptionUpsertBulk) ClearBackfillRetryAt() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearBackfillRetryAt()
+	})
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (u *SubscriptionUpsertBulk) SetJavdbResolved(v bool) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbResolved(v)
+	})
+}
+
+// UpdateJavdbResolved sets the "javdb_resolved" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateJavdbResolved() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbResolved()
+	})
+}
+
 // SetError sets the "error" field.
 func (u *SubscriptionUpsertBulk) SetError(v string) *SubscriptionUpsertBulk {
 	return u.Update(func(s *SubscriptionUpsert) {
@@ -1558,6 +2449,97 @@ func (u *SubscriptionUpsertBulk) UpdateError() *SubscriptionUpsertBulk {
 func (u *SubscriptionUpsertBulk) ClearError() *SubscriptionUpsertBulk {
 	return u.Update(func(s *SubscriptionUpsert) {
 		s.ClearError()
+	})
+}
+
+// SetAutoDownloadState sets the "auto_download_state" field.
+func (u *SubscriptionUpsertBulk) SetAutoDownloadState(v subscription.AutoDownloadState) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadState(v)
+	})
+}
+
+// UpdateAutoDownloadState sets the "auto_download_state" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateAutoDownloadState() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadState()
+	})
+}
+
+// SetAutoDownloadOrigin sets the "auto_download_origin" field.
+func (u *SubscriptionUpsertBulk) SetAutoDownloadOrigin(v subscription.AutoDownloadOrigin) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadOrigin(v)
+	})
+}
+
+// UpdateAutoDownloadOrigin sets the "auto_download_origin" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateAutoDownloadOrigin() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadOrigin()
+	})
+}
+
+// SetAutoDownloadNextAt sets the "auto_download_next_at" field.
+func (u *SubscriptionUpsertBulk) SetAutoDownloadNextAt(v time.Time) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadNextAt(v)
+	})
+}
+
+// UpdateAutoDownloadNextAt sets the "auto_download_next_at" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateAutoDownloadNextAt() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadNextAt()
+	})
+}
+
+// ClearAutoDownloadNextAt clears the value of the "auto_download_next_at" field.
+func (u *SubscriptionUpsertBulk) ClearAutoDownloadNextAt() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearAutoDownloadNextAt()
+	})
+}
+
+// SetAutoDownloadAttempts sets the "auto_download_attempts" field.
+func (u *SubscriptionUpsertBulk) SetAutoDownloadAttempts(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadAttempts(v)
+	})
+}
+
+// AddAutoDownloadAttempts adds v to the "auto_download_attempts" field.
+func (u *SubscriptionUpsertBulk) AddAutoDownloadAttempts(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddAutoDownloadAttempts(v)
+	})
+}
+
+// UpdateAutoDownloadAttempts sets the "auto_download_attempts" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateAutoDownloadAttempts() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadAttempts()
+	})
+}
+
+// SetAutoDownloadError sets the "auto_download_error" field.
+func (u *SubscriptionUpsertBulk) SetAutoDownloadError(v string) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetAutoDownloadError(v)
+	})
+}
+
+// UpdateAutoDownloadError sets the "auto_download_error" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateAutoDownloadError() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateAutoDownloadError()
+	})
+}
+
+// ClearAutoDownloadError clears the value of the "auto_download_error" field.
+func (u *SubscriptionUpsertBulk) ClearAutoDownloadError() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearAutoDownloadError()
 	})
 }
 

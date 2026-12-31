@@ -1,33 +1,24 @@
+import type { ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
-import type { CSSProperties } from 'react'
 
 import type { ActorSummary } from '@/api/actors'
-import { sourceNames } from '@/api/metadata'
+import { actorSourceName } from '@/api/metadata'
 import { ActorAvatar } from '@/components/actor-avatar'
 import { Badge } from '@/components/ui/badge'
 import { SpotlightCard } from '@/components/ui/spotlight-card'
-import { useTheme } from '@/stores/theme'
 import { FollowButton } from './follow-button'
 
 export function ActorCard({ actor }: { actor: ActorSummary }) {
-  const { resolvedTheme } = useTheme()
   const providers = [...new Set(actor.sources.map(source => source.provider))]
+  const visibleProviders = providers.slice(0, 2)
+  const extraProviders = providers.length - visibleProviders.length
 
   return (
-    <SpotlightCard
-      theme={resolvedTheme}
-      spotlightColor="var(--primary)"
-      intensity={0.14}
-      spotlightSize={200}
-      proximity={0}
-      grain={0}
-      ambient={false}
-      className="h-full rounded-2xl bg-card p-4 text-card-foreground transition-colors focus-within:ring-2 focus-within:ring-ring hover:bg-card/90"
-      style={{ '--spotlight-card-border': 'var(--border)' } as CSSProperties}
-    >
+    <SpotlightCard>
       <Link
         to="/actors/$key"
         params={{ key: actor.key }}
+        preload={false}
         aria-label={actor.name}
         className="absolute inset-0 z-0 rounded-2xl focus-visible:outline-hidden"
       />
@@ -40,16 +31,29 @@ export function ActorCard({ actor }: { actor: ActorSummary }) {
         </div>
         <div className="flex min-w-0 flex-col gap-1">
           <h2 className="truncate text-2xl font-semibold">{actor.name}</h2>
-          <div className="text-[15px] text-muted-foreground">{actor.movie_count} 部作品</div>
+          <div className="text-[15px] text-muted-foreground">库内 {actor.movie_count} 部作品</div>
         </div>
         <div className="flex flex-wrap gap-1">
-          {providers.map(provider => (
-            <Badge key={provider} variant="secondary" className="h-5 max-w-full px-1.5 text-[11px]">
-              {sourceNames[provider] ?? provider}
+          {visibleProviders.map(provider => (
+            <Badge key={provider} variant="secondary" className="max-w-full">
+              {actorSourceName(provider)}
             </Badge>
           ))}
+          {extraProviders > 0 ? (
+            <Badge variant="secondary" className="tabular-nums">
+              +{extraProviders}
+            </Badge>
+          ) : null}
         </div>
       </div>
     </SpotlightCard>
+  )
+}
+
+export function ActorGridLayout({ children }: { children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+      {children}
+    </div>
   )
 }

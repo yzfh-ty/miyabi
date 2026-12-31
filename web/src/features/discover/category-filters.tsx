@@ -1,12 +1,52 @@
-import { Link } from '@tanstack/react-router'
+import { XIcon } from 'lucide-react'
+
+import { isMainCategory, useDiscoverTags, type NamedEntity } from '@/api/discover'
 import { describeApiError } from '@/api/client'
 import { InlineError } from '@/components/error-state'
 import { OptionSelect } from '@/components/option-select'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { CategoryFilters as CategoryValues } from './search'
-import { CommonFilterSelect } from './common-filter-select'
 import { DISCOVER_ZONES as zones } from './constants'
-import { useCategoryTaxonomy } from './use-category-taxonomy'
+
+export const MAIN_CATEGORY = 'main'
+// Month requires a year; duration has no slot in the upstream filter mask.
+export const UNSUPPORTED_CATEGORIES = new Set(['month', 'duration'])
+
+const DEFAULT_FILTERS: CategoryValues = {
+  zone: 'censored',
+  categoryID: '',
+  tagID: '',
+  main: ''
+}
+
+const ALL_CONDITIONS = 'all'
+
+function CommonFilterSelect({
+  options,
+  value,
+  onValueChange
+}: {
+  options: NamedEntity[]
+  value: string
+  onValueChange: (value: string) => void
+}) {
+  const items = [
+    { value: ALL_CONDITIONS, label: '全部条件' },
+    ...options.map(option => ({ value: option.id, label: option.name }))
+  ]
+  return (
+    <OptionSelect
+      value={value || ALL_CONDITIONS}
+      options={items}
+      className="w-full sm:w-48"
+      placeholder="全部条件"
+      align="start"
+      onChange={next => onValueChange(next === ALL_CONDITIONS ? '' : next)}
+      onClear={() => onValueChange('')}
+    />
+  )
+}
 
 export function CategoryFilters({
   category,
@@ -16,12 +56,18 @@ export function CategoryFilters({
   updateCategory: (filters: Partial<CategoryValues>) => void
 }) {
   const { zone, categoryID, tagID, main } = category
-  const { taxonomy, mainOptions, categories, selectedCategory } = useCategoryTaxonomy(
-    zone,
-    categoryID
+  const hasFilters = zone !== 'censored' || Boolean(categoryID) || Boolean(tagID) || Boolean(main)
+  const taxonomy = useDiscoverTags(zone)
+  const mainOptions = taxonomy.data?.find(item => item.id === MAIN_CATEGORY)?.tags ?? []
+  const categories = (taxonomy.data ?? []).filter(
+    item => item.id !== MAIN_CATEGORY && !UNSUPPORTED_CATEGORIES.has(item.id)
   )
+  const selectedCategory = categories.find(item => item.id === categoryID)
   const effectiveCategoryID = selectedCategory?.id ?? ''
-  const categoryItems = categories.map(item => ({ value: item.id, label: item.name }))
+  const categoryItems = [
+    { value: 'all', label: '全部分类' },
+    ...categories.map(category => ({ value: category.id, label: category.name }))
+  ]
   const tagItems = [
     { value: 'all', label: '全部标签' },
     ...(selectedCategory?.tags ?? []).map(tag => ({ value: tag.id, label: tag.name }))
@@ -30,63 +76,80 @@ export function CategoryFilters({
   return (
     <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
       <OptionSelect
-        className="w-full sm:w-32"
-        align="start"
         value={zone}
         options={zones}
-        onChange={value => updateCategory({ zone: value, categoryID: '', tagID: '', main: '' })}
+        className="w-full sm:w-32"
+        align="start"
+        onChange={value => updateCategory({ ...DEFAULT_FILTERS, zone: value })}
+        onClear={() => updateCategory(DEFAULT_FILTERS)}
       />
 
       {taxonomy.isLoading ? (
         <>
-          <Skeleton className="h-8 w-full rounded-lg sm:w-48" />
-          <Skeleton className="h-8 w-full rounded-lg sm:w-56" />
-          <Skeleton className="h-8 w-full rounded-lg sm:w-48" />
+          <Skeleton className="h-9 w-full rounded-full sm:w-48" />
+          <Skeleton className="h-9 w-full rounded-full sm:w-56" />
+          <Skeleton className="h-9 w-full rounded-full sm:w-48" />
         </>
       ) : taxonomy.isError ? (
         <InlineError
-          onRetry={() => taxonomy.refetch()}
+          onRetry={() => void taxonomy.refetch()}
           retrying={taxonomy.isFetching}
           retryLabel="重试分类"
         >
-          分类加载失败：{describeApiError(taxonomy.error)}{' '}
-          {/登[录錄陸陆]|账号权限/.test(describeApiError(taxonomy.error)) ? (
-            <Link to="/settings/metadata" className="underline">
-              前往 JavDB 账号设置
-            </Link>
-          ) : null}
+          {describeApiError(taxonomy.error)}
         </InlineError>
       ) : (
         <>
           <OptionSelect
+            value={effectiveCategoryID || 'all'}
+            options={categoryItems}
             className="w-full sm:w-48"
             align="start"
-            placeholder="选择分类"
-            value={effectiveCategoryID}
-            options={categoryItems}
-            onChange={value => updateCategory({ categoryID: value, tagID: '' })}
+            onChange={value =>
+              updateCategory({
+                categoryID: value === 'all' ? '' : value,
+                tagID: ''
+              })
+            }
+            onClear={() => updateCategory({ categoryID: '', tagID: '' })}
           />
           <OptionSelect
-            className="w-full sm:w-56"
-            align="start"
             value={tagID || 'all'}
             options={tagItems}
+            className="w-full sm:w-56"
+            placeholder="全部标签"
+            align="start"
             onChange={value =>
               updateCategory({
                 categoryID: effectiveCategoryID,
                 tagID: value === 'all' ? '' : value
               })
             }
+            onClear={() => updateCategory({ categoryID: effectiveCategoryID, tagID: '' })}
           />
           {mainOptions.length > 0 ? (
             <CommonFilterSelect
               options={mainOptions}
               value={main}
-              onValueChange={mainValue => updateCategory({ main: mainValue ?? '' })}
+              onValueChange={mainValue =>
+                updateCategory({ main: isMainCategory(mainValue) ? mainValue : '' })
+              }
             />
           ) : null}
         </>
       )}
+
+      {hasFilters ? (
+        <Button
+          type="button"
+          variant="ghost"
+          className="self-start"
+          onClick={() => updateCategory(DEFAULT_FILTERS)}
+        >
+          <XIcon />
+          重置
+        </Button>
+      ) : null}
     </div>
   )
 }

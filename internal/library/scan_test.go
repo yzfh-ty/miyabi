@@ -214,6 +214,36 @@ func TestOfflineScanUsesCatalogueIdentityAndKeepsItOnRescan(t *testing.T) {
 	}
 }
 
+func TestScanSameFileIDAcrossAccounts(t *testing.T) {
+	lib, queued, payload := libraryFixture(t)
+	ctx := t.Context()
+	first := payload.Source.AccountID
+	for _, step := range []struct{ account, name, marker string }{
+		{first, "ABC-001.mp4", "first"},
+		{"other", "ABC-002.mp4", "second"},
+		{first, "ABC-001.mp4", "unchanged"},
+		{"other", "ABC-003.mp4", "renamed"},
+	} {
+		payload.Source.AccountID = step.account
+		videos := []scan.Video{fixtureVideo("same", step.name)}
+		if err := indexScanPage(ctx, lib, queued.ID, step.marker, "/Movies", videos, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if step.marker == "unchanged" {
+			other := lib.database.File.Query().Where(file.AccountIDEQ("other")).OnlyX(ctx)
+			if other.ScanID != "second" {
+				t.Fatal("unchanged marker crossed accounts")
+			}
+		}
+	}
+	for account, code := range map[string]string{first: "ABC-001", "other": "ABC-003"} {
+		row := lib.database.File.Query().Where(file.AccountIDEQ(account), file.FileIDEQ("same")).WithMovie().OnlyX(ctx)
+		if row.Name != code+".mp4" || row.Edges.Movie == nil || row.Edges.Movie.Code != code {
+			t.Fatalf("wrong movie for account %s", account)
+		}
+	}
+}
+
 func TestRescanRestoresOnlyUnchangedFilesFromTheSameAccount(t *testing.T) {
 	lib, _, payload := libraryFixture(t)
 	ctx := t.Context()
@@ -450,11 +480,11 @@ func TestScanReconcile_CleansUpEmbyDirectoryAndNotifiesEmbyOnMovieDeletion(t *te
 	}
 
 	// 2. Simulate exported Emby files on local disk
-	movieDir := filepath.Join(embyDir, "Miyabi", "ABP", "ABP-001")
+	movieDir := filepath.Join(embyDir, "ABP", "ABP-001")
 	if err := os.MkdirAll(movieDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(movieDir, "ABP-001.strm"), export.STRMContent("http://local", "101", ""), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(movieDir, "ABP-001.strm"), []byte("http://127.0.0.1:8080/api/strm/play/101"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(movieDir, "ABP-001.nfo"), []byte("<movie><miyabi_zone>censored</miyabi_zone></movie>"), 0o644); err != nil {
@@ -492,7 +522,7 @@ func TestScanReconcile_CleansUpEmbyDirectoryAndNotifiesEmbyOnMovieDeletion(t *te
 	}
 
 	// 6. Verify empty prefix folder was also deleted
-	prefixDir := filepath.Join(embyDir, "Miyabi", "ABP")
+	prefixDir := filepath.Join(embyDir, "ABP")
 	if _, err := os.Stat(prefixDir); !os.IsNotExist(err) {
 		t.Fatalf("expected empty prefixDir %s to be deleted, got err: %v", prefixDir, err)
 	}

@@ -5,14 +5,16 @@ package actors
 
 import (
 	"context"
-	"net/http"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/predicate"
 	"github.com/ppxb/miyabi/internal/gfriends"
+	"github.com/ppxb/miyabi/internal/netx"
 )
 
 // ErrNotFound is returned when no actor matches the requested key.
@@ -55,6 +57,9 @@ type Detail struct {
 	// Enriching reports that provider lookups were still running when the
 	// request stopped waiting; the page can poll until they finish.
 	Enriching bool `json:"enriching,omitempty"`
+	// Enriched reports that every enabled actor provider was consulted and no
+	// enrichment round is pending.
+	Enriched bool `json:"enriched"`
 	// SourceLinks are the provider pages that supplied the profile.
 	SourceLinks []SourceLink `json:"source_links,omitempty"`
 }
@@ -67,10 +72,10 @@ type SourceLink struct {
 
 // Page is one page of the actor catalog.
 type Page struct {
-	Actors  []Summary `json:"actors"`
-	Total   int       `json:"total"`
-	Page    int       `json:"page"`
-	HasMore bool      `json:"has_more"`
+	Actors []Summary `json:"actors"`
+	Total  int       `json:"total"`
+	Page   int       `json:"page"`
+	Limit  int       `json:"limit"`
 }
 
 // Service builds canonical actor views from the ent actor rows and gfriends.
@@ -78,31 +83,63 @@ type Service struct {
 	db        *ent.Client
 	gfriends  *gfriends.Client
 	dataDir   string
-	imageHTTP *http.Client
+	imageHTTP *netx.Client
 	providers []Provider
+	// fileScope restricts the catalog, counts and details to movies that have
+	// a file in the currently visible library sources.
+	fileScope func(context.Context) (predicate.File, error)
 	persistMu sync.Mutex
 	// reconcileMu serializes profile identity merges, including the targeted
 	// merge after enrichment and the cross-language merge after a scrape, so a
 	// snapshot cannot be merged away mid-flight; mergeProfiles itself only
 	// serializes one tx.
 	reconcileMu sync.Mutex
-	// enrichMu guards enrichCursor, which rotates the enrichment queue so a
-	// permanently failing profile cannot block every other profile.
-	enrichMu     sync.Mutex
-	enrichCursor int
-	// enrichLocks serialize the quick round and the paced provider queue on one
-	// profile shard, so neither overwrites the other's per-provider progress. A
-	// worker that finds the shard busy leaves the profile to the other worker.
-	enrichLocks [enrichLockShards]sync.Mutex
+	// queue keeps the cyclic position of the enrichment cursor: it cycles
+	// followed profiles first, then the rest, so a permanently failing profile
+	// cannot block every other profile.
+	queue enrichQueue
+	// enrichFlightMu guards enrichInFlight, the set of profiles currently being
+	// enriched. It is held only for map bookkeeping, never across provider I/O,
+	// so a slow lookup cannot block enrichment of other profiles.
+	enrichFlightMu sync.Mutex
+	enrichInFlight map[int]struct{}
 	// settingsMu guards the cached actor source switches. They change only
 	// through UpdateSettings in this process, so the cache refreshes there.
 	settingsMu     sync.RWMutex
 	settings       []domain.SourceToggle
 	settingsLoaded bool
+	// filmSyncMu guards filmSyncInFlight, filmSyncRetry, and filmSyncSlots. The
+	// in-flight jobs deduplicate per-profile syncs and wake callers waiting for
+	// one, the retry map backs off after failures, and the slot channel bounds
+	// concurrent full syncs.
+	filmSyncMu       sync.Mutex
+	filmSyncInFlight map[int]*filmographyJob
+	filmSyncRetry    map[int]time.Time
+	filmSyncSlots    chan struct{}
+	// background runs filmography sync jobs; tests replace it to control timing.
+	background func(func())
 }
 
-func New(db *ent.Client, g *gfriends.Client, dataDir string, imageHTTP *http.Client, providers ...Provider) *Service {
-	return &Service{db: db, gfriends: g, dataDir: dataDir, imageHTTP: imageHTTP, providers: providers}
+func New(db *ent.Client, g *gfriends.Client, dataDir string, imageHTTP *netx.Client, providers ...Provider) *Service {
+	return &Service{
+		db:               db,
+		gfriends:         g,
+		dataDir:          dataDir,
+		imageHTTP:        imageHTTP,
+		providers:        providers,
+		enrichInFlight:   make(map[int]struct{}),
+		filmSyncInFlight: make(map[int]*filmographyJob),
+		filmSyncRetry:    make(map[int]time.Time),
+		filmSyncSlots:    make(chan struct{}, filmographySyncConcurrency),
+		background:       func(fn func()) { go fn() },
+	}
+}
+
+// SetFileScope binds the library file scope so actors without any visible
+// movie are hidden and counts only include visible movies. Call during startup;
+// nil disables scoping.
+func (s *Service) SetFileScope(scope func(context.Context) (predicate.File, error)) {
+	s.fileScope = scope
 }
 
 const (
@@ -110,11 +147,15 @@ const (
 	actorAliasBackfillSetting = "metadata.actor_alias_backfill"
 )
 
-var actorSourceIDs = map[string]bool{"av-league": true, "minnano-av": true, "gfriends": true}
+var actorSourceIDs = map[string]bool{
+	"avactress":  true,
+	"minnano-av": true,
+	"gfriends":   true,
+}
 
 func defaultActorSources() []domain.SourceToggle {
 	return []domain.SourceToggle{
-		{ID: "av-league", Enabled: true},
+		{ID: "avactress", Enabled: true},
 		{ID: "minnano-av", Enabled: true},
 		{ID: "gfriends", Enabled: true},
 	}

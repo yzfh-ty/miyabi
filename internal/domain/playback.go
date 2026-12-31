@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+// PlaybackProgressVersion orders snapshots independently of their arrival time.
+// Generation is issued by the server once per movie playback, not per rendition.
+type PlaybackProgressVersion struct {
+	Generation string `json:"generation" binding:"required,uuid"`
+	Sequence   int64  `json:"sequence" binding:"min=1,max=9007199254740991"`
+}
+
 // PlaybackSettings holds per-movie playback preferences in one extensible blob.
 // New preferences (subtitles, audio tracks, ...) become new fields here without
 // a schema change, since it is persisted as JSON on the watch-history record.
@@ -44,6 +51,7 @@ type WatchHistoryItem struct {
 	Rating      float64   `json:"rating"`
 	Actors      []Actor   `json:"actors"`
 	Source      string    `json:"source,omitempty"`
+	FileSources []string  `json:"file_sources,omitempty"`
 	HasSubtitle bool      `json:"has_subtitle"`
 	WatchedAt   time.Time `json:"watched_at"`
 	Position    float64   `json:"position"`
@@ -51,8 +59,8 @@ type WatchHistoryItem struct {
 }
 
 type WatchHistoryPage struct {
-	Items   []WatchHistoryItem `json:"items"`
-	Total   int                `json:"total"`
-	Page    int                `json:"page"`
-	HasMore bool               `json:"has_more"`
+	Items []WatchHistoryItem `json:"items"`
+	Total int                `json:"total"`
+	Page  int                `json:"page"`
+	Limit int                `json:"limit"`
 }

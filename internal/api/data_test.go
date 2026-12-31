@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -40,13 +41,15 @@ func (stub *dataStub) ClearCache(context.Context) (maintenance.Info, error) {
 }
 
 type logStub struct {
-	meta  maintenance.LogMeta
-	info  maintenance.LogInfo
-	err   error
-	reads int
+	meta      maintenance.LogMeta
+	info      maintenance.LogInfo
+	err       error
+	reads     int
+	metaReads int
 }
 
 func (stub *logStub) LogMeta(context.Context) (maintenance.LogMeta, error) {
+	stub.metaReads++
 	return stub.meta, stub.err
 }
 
@@ -75,7 +78,7 @@ func TestDataLogsHandlerSkipsUnchangedLog(t *testing.T) {
 	}
 
 	secondRequest := httptest.NewRequest(http.MethodGet, "/api/settings/logs", nil)
-	secondRequest.Header.Set("If-None-Match", etag)
+	secondRequest.Header.Set("If-None-Match", `"other", W/`+etag)
 	second := httptest.NewRecorder()
 	router.ServeHTTP(second, secondRequest)
 	if second.Code != http.StatusNotModified || stub.reads != 1 || second.Body.Len() != 0 {
@@ -113,8 +116,12 @@ func TestDataLogsHandlerBoundsLimit(t *testing.T) {
 		{"?limit=0", http.StatusBadRequest},
 		{"?limit=abc", http.StatusBadRequest},
 	} {
+		before := stub.metaReads
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/settings/logs"+test.query, nil))
+		if test.status == http.StatusBadRequest && stub.metaReads != before {
+			t.Fatalf("invalid query %q read log metadata", test.query)
+		}
 		if response.Code != test.status {
 			t.Fatalf("%q: status = %d, want %d: %s", test.query, response.Code, test.status, response.Body)
 		}
@@ -172,7 +179,7 @@ func TestDataEndpointsReturnUncachedStatsAndCleanupErrors(t *testing.T) {
 				}
 			} else {
 				var info maintenance.Info
-				if err := json.Unmarshal(response.Body.Bytes(), &info); err != nil || info != stub.info {
+				if err := json.Unmarshal(response.Body.Bytes(), &info); err != nil || !reflect.DeepEqual(info, stub.info) {
 					t.Fatalf("data response=%s %v", response.Body, err)
 				}
 			}

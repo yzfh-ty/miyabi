@@ -66,7 +66,7 @@ func TestClient_SharesDetailPageBetweenMetadataAndMagnets(t *testing.T) {
 
 		mock.handlers["/SSIS-001"] = func(req *http.Request) (*http.Response, error) {
 			for key, want := range map[string]string{
-				"User-Agent":       userAgent,
+				"User-Agent":       netx.DefaultUserAgent,
 				"Cookie":           "dv=1; existmag=all",
 				"Accept":           "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 				"Referer":          "",
@@ -94,7 +94,7 @@ func TestClient_SharesDetailPageBetweenMetadataAndMagnets(t *testing.T) {
 				t.Errorf("unexpected uc query: %s", req.URL.Query().Get("uc"))
 			}
 			for key, want := range map[string]string{
-				"User-Agent":       userAgent,
+				"User-Agent":       netx.DefaultUserAgent,
 				"Cookie":           "dv=1; existmag=all",
 				"Accept":           "",
 				"Referer":          baseURL + "/SSIS-001",
@@ -425,7 +425,7 @@ func TestClient_DriverVerifyRedirect(t *testing.T) {
 	if !domain.IsKind(err, domain.KindUpstream) {
 		t.Fatalf("expected KindUpstream error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "driver verify") {
+	if !strings.Contains(err.Error(), "驱动验证") {
 		t.Fatalf("expected error message to mention driver verify, got %v", err)
 	}
 }

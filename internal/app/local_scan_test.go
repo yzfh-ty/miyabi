@@ -59,7 +59,7 @@ func TestEmbyDirectoryAutomaticallyQueuesLocalScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(emby.Config{LocalDir: newRoot, MediaPath: "/emby-container/media", PublicURL: cfg.PublicURL})
+	body, err := json.Marshal(emby.Config{LocalDir: newRoot, MediaPath: "/emby-container/media"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestStartupQueuesIncrementalSyncPerSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	if _, _, err := source.New(a.store.Client, nil, nil).Replace(ctx, []source.Source{
+	if _, err := source.New(a.store.Client, nil, nil).Replace(ctx, []source.Source{
 		{Kind: source.KindLocal, Name: "gone", Enabled: true, Config: map[string]string{"path": missing}},
 		{Kind: source.KindLocal, Name: "ok", Enabled: true, Config: map[string]string{"path": root}},
 	}); err != nil {

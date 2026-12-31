@@ -1,26 +1,45 @@
 import { useEffect, useState, type CSSProperties, type PropsWithChildren } from 'react'
 import { MonitorIcon, MoonIcon, SunIcon } from 'lucide-react'
 
+import { javdbStatusLabel, javdbStatusVariant, useJavDBStatus } from '@/api/javdb'
 import { AppSidebar } from '@/components/app-sidebar'
 import { SearchDialog, SearchTrigger } from '@/components/app-search'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar'
 import { Toaster } from '@/components/ui/sonner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import {
-  LazyLibraryPlayerDialog,
-  preloadLibraryPlayer
-} from '@/features/library/player-dialog-lazy'
+import { usePlayMovie } from '@/features/library/player-dialog-lazy'
+import { HeaderTaskProgress } from '@/features/tasks/header-task-progress'
 import { TaskEventsProvider } from '@/features/tasks/task-events'
 import { TaskNotifications } from '@/features/tasks/task-notifications'
 import { useTheme } from '@/stores/theme'
 
 const THEME_CYCLE = ['light', 'dark', 'system'] as const
+const SIDEBAR_OPEN_KEY = 'miyabi-sidebar-open'
+
+function readSidebarOpen() {
+  try {
+    return localStorage.getItem(SIDEBAR_OPEN_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
 
 export function AppShell({ children }: PropsWithChildren) {
+  const [sidebarOpen, setSidebarOpen] = useState(readSidebarOpen)
   const [searchOpen, setSearchOpen] = useState(false)
-  const [playingId, setPlayingId] = useState<number | null>(null)
+  const playMovie = usePlayMovie()
+
+  function handleSidebarOpenChange(open: boolean) {
+    setSidebarOpen(open)
+    try {
+      localStorage.setItem(SIDEBAR_OPEN_KEY, String(open))
+    } catch {
+      return
+    }
+  }
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -33,19 +52,14 @@ export function AppShell({ children }: PropsWithChildren) {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [])
 
-  useEffect(() => {
-    const preload = () => preloadLibraryPlayer()
-    if (typeof window.requestIdleCallback === 'function') {
-      const id = window.requestIdleCallback(preload, { timeout: 3000 })
-      return () => window.cancelIdleCallback(id)
-    }
-    const timer = setTimeout(preload, 1500)
-    return () => clearTimeout(timer)
-  }, [])
-
   return (
     <TaskEventsProvider>
-      <SidebarProvider className="flex-row" style={{ '--sidebar-width': '272px' } as CSSProperties}>
+      <SidebarProvider
+        open={sidebarOpen}
+        onOpenChange={handleSidebarOpenChange}
+        className="flex-row"
+        style={{ '--sidebar-width': '272px' } as CSSProperties}
+      >
         <div className="flex min-h-0 w-full flex-1">
           <AppSidebar variant="inset" collapsible="icon" />
           <SidebarInset className="peer-data-[variant=inset]:border">
@@ -57,8 +71,7 @@ export function AppShell({ children }: PropsWithChildren) {
         </div>
       </SidebarProvider>
 
-      <SearchDialog open={searchOpen} onOpenChange={setSearchOpen} onPlay={setPlayingId} />
-      <LazyLibraryPlayerDialog movieId={playingId} onClose={() => setPlayingId(null)} />
+      <SearchDialog open={searchOpen} onOpenChange={setSearchOpen} onPlay={playMovie} />
       <Toaster position="top-right" closeButton duration={6000} />
       <TaskNotifications />
     </TaskEventsProvider>
@@ -80,9 +93,37 @@ function AppHeader({ onOpenSearch }: { onOpenSearch: () => void }) {
       <div className="flex min-w-0 flex-1 items-center" />
 
       <div className="flex shrink-0 items-center gap-3">
+        <HeaderTaskProgress />
+        <JavDBStatusBadge />
         <ThemeSwitcher />
       </div>
     </header>
+  )
+}
+
+function JavDBStatusBadge() {
+  const status = useJavDBStatus()
+  if (!status.data) return null
+
+  const label = javdbStatusLabel(status.data)
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <span
+            className="inline-flex rounded-4xl outline-hidden focus-visible:ring-2 focus-visible:ring-ring/50"
+            role="status"
+            aria-label={label}
+            tabIndex={0}
+          />
+        }
+      >
+        <Badge variant={javdbStatusVariant(status.data)}>JavDB</Badge>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" sideOffset={8}>
+        {label}
+      </TooltipContent>
+    </Tooltip>
   )
 }
 

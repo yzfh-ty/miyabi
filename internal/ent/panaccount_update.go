@@ -34,20 +34,6 @@ func (_u *PanAccountUpdate) SetUpdatedAt(v time.Time) *PanAccountUpdate {
 	return _u
 }
 
-// SetCookie sets the "cookie" field.
-func (_u *PanAccountUpdate) SetCookie(v string) *PanAccountUpdate {
-	_u.mutation.SetCookie(v)
-	return _u
-}
-
-// SetNillableCookie sets the "cookie" field if the given value is not nil.
-func (_u *PanAccountUpdate) SetNillableCookie(v *string) *PanAccountUpdate {
-	if v != nil {
-		_u.SetCookie(*v)
-	}
-	return _u
-}
-
 // SetAccessToken sets the "access_token" field.
 func (_u *PanAccountUpdate) SetAccessToken(v string) *PanAccountUpdate {
 	_u.mutation.SetAccessToken(v)
@@ -191,9 +177,6 @@ func (_u *PanAccountUpdate) sqlSave(ctx context.Context) (_node int, err error) 
 	if value, ok := _u.mutation.UpdatedAt(); ok {
 		_spec.SetField(panaccount.FieldUpdatedAt, field.TypeTime, value)
 	}
-	if value, ok := _u.mutation.Cookie(); ok {
-		_spec.SetField(panaccount.FieldCookie, field.TypeString, value)
-	}
 	if value, ok := _u.mutation.AccessToken(); ok {
 		_spec.SetField(panaccount.FieldAccessToken, field.TypeString, value)
 	}
@@ -238,20 +221,6 @@ type PanAccountUpdateOne struct {
 // SetUpdatedAt sets the "updated_at" field.
 func (_u *PanAccountUpdateOne) SetUpdatedAt(v time.Time) *PanAccountUpdateOne {
 	_u.mutation.SetUpdatedAt(v)
-	return _u
-}
-
-// SetCookie sets the "cookie" field.
-func (_u *PanAccountUpdateOne) SetCookie(v string) *PanAccountUpdateOne {
-	_u.mutation.SetCookie(v)
-	return _u
-}
-
-// SetNillableCookie sets the "cookie" field if the given value is not nil.
-func (_u *PanAccountUpdateOne) SetNillableCookie(v *string) *PanAccountUpdateOne {
-	if v != nil {
-		_u.SetCookie(*v)
-	}
 	return _u
 }
 
@@ -427,9 +396,6 @@ func (_u *PanAccountUpdateOne) sqlSave(ctx context.Context) (_node *PanAccount, 
 	}
 	if value, ok := _u.mutation.UpdatedAt(); ok {
 		_spec.SetField(panaccount.FieldUpdatedAt, field.TypeTime, value)
-	}
-	if value, ok := _u.mutation.Cookie(); ok {
-		_spec.SetField(panaccount.FieldCookie, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.AccessToken(); ok {
 		_spec.SetField(panaccount.FieldAccessToken, field.TypeString, value)

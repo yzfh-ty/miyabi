@@ -1,8 +1,8 @@
 package domain
 
 import (
-	"encoding/json"
-	"slices"
+	"encoding/base64"
+	"strings"
 )
 
 // LocalAccountID identifies files and scan tasks in the local library.
@@ -12,6 +12,33 @@ const LocalAccountID = "local"
 // .strm URLs can tell local files apart from 115 file IDs.
 const LocalFileIDPrefix = "local-"
 
+// FileReference is a single URL-safe path segment. Provider calls and the
+// files table continue to use the original file ID. Older imported STRM rows
+// can have a bare provider ID even when they belong to the local library.
+func FileReference(accountID, fileID string) string {
+	if accountID == "" || (accountID == LocalAccountID && strings.HasPrefix(fileID, LocalFileIDPrefix)) {
+		return fileID
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	return "~1." + encode([]byte(accountID)) + "." + encode([]byte(fileID))
+}
+
+// ParseFileReference returns an empty account for legacy, unqualified links.
+func ParseFileReference(ref string) (accountID, fileID string) {
+	if strings.HasPrefix(ref, LocalFileIDPrefix) {
+		return LocalAccountID, ref
+	}
+	if rest, ok := strings.CutPrefix(ref, "~1."); ok {
+		account, id, _ := strings.Cut(rest, ".")
+		a, errA := base64.RawURLEncoding.DecodeString(account)
+		f, errF := base64.RawURLEncoding.DecodeString(id)
+		if errA == nil && errF == nil && len(a) > 0 && len(f) > 0 {
+			return string(a), string(f)
+		}
+	}
+	return "", ref
+}
+
 // LocalScanTarget is an enabled local source directory and its metadata mode.
 type LocalScanTarget struct {
 	Path         string
@@ -20,65 +47,17 @@ type LocalScanTarget struct {
 
 // LibraryDirectory describes a mounted media directory on remote storage.
 type LibraryDirectory struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Path string `json:"path"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	Prescraped bool   `json:"prescraped,omitempty"`
 }
 
 // LibrarySource uniquely identifies a mounted media storage location and account.
 type LibrarySource struct {
-	Provider              string             `json:"provider,omitempty"`
-	AccountID             string             `json:"account_id"`
-	Directory             LibraryDirectory   `json:"directory"`
-	DownloadDirectory     *LibraryDirectory  `json:"download_directory,omitempty"`
-	PrescrapedDirectories []LibraryDirectory `json:"prescraped_directories,omitempty"`
-}
-
-// UnmarshalJSON also accepts the root stored in scan jobs created before multi-directory support.
-func (s *LibrarySource) UnmarshalJSON(data []byte) error {
-	type plain LibrarySource
-	var wire struct {
-		plain
-		Legacy *LibraryDirectory `json:"prescraped_directory"`
-	}
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
-	}
-	*s = LibrarySource(wire.plain)
-	if s.PrescrapedDirectories == nil && wire.Legacy != nil {
-		s.PrescrapedDirectories = []LibraryDirectory{*wire.Legacy}
-	}
-	return nil
-}
-
-func (s LibrarySource) PrescrapedRoot(id string) (LibraryDirectory, bool) {
-	for _, dir := range s.PrescrapedDirectories {
-		if dir.ID == id {
-			return dir, true
-		}
-	}
-	return LibraryDirectory{}, false
-}
-
-func (s LibrarySource) Equal(other LibrarySource) bool {
-	return s.AccountID == other.AccountID && s.Provider == other.Provider && s.Directory == other.Directory &&
-		equalDirectory(s.DownloadDirectory, other.DownloadDirectory) && slices.Equal(s.PrescrapedDirectories, other.PrescrapedDirectories)
-}
-
-func equalDirectory(a, b *LibraryDirectory) bool { return a == b || a != nil && b != nil && *a == *b }
-
-// OfflineDirectory is the staging directory, or the legacy single mount.
-func (s LibrarySource) OfflineDirectory() LibraryDirectory {
-	if s.DownloadDirectory != nil {
-		return *s.DownloadDirectory
-	}
-	return s.Directory
-}
-
-// DownloadSource describes the boundary of this account's offline downloads.
-func (s LibrarySource) DownloadSource() LibrarySource {
-	s.Directory = s.OfflineDirectory()
-	return s
+	Provider  string           `json:"provider,omitempty"`
+	AccountID string           `json:"account_id"`
+	Directory LibraryDirectory `json:"directory"`
 }
 
 // ScanProgress records the state and statistics of a library scan.
@@ -87,6 +66,7 @@ type ScanProgress struct {
 	CurrentPath           string `json:"current_path"`
 	DirectoriesDiscovered int    `json:"directories_discovered"`
 	DirectoriesScanned    int    `json:"directories_scanned"`
+	DirectoriesSkipped    int    `json:"directories_skipped,omitempty"`
 	FilesScanned          int    `json:"files_scanned"`
 	VideoFiles            int    `json:"video_files"`
 	MatchedFiles          int    `json:"matched_files"`

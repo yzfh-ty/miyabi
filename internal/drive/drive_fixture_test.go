@@ -15,6 +15,7 @@ import (
 )
 
 var testSource = domain.LibrarySource{
+	Provider:  Provider115,
 	AccountID: "100",
 	Directory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"},
 }
@@ -22,6 +23,9 @@ var testSource = domain.LibrarySource{
 // stubClient is a 115 client whose calls can be replaced per test.
 type stubClient struct {
 	account       func(context.Context, string) (pan.Account, error)
+	beginLogin    func(context.Context) (*pan.Login, error)
+	loginStatus   func(context.Context, *pan.Login) (pan.LoginState, error)
+	exchangeToken func(context.Context, *pan.Login) (pan.Tokens, error)
 	refreshToken  func(context.Context, string) (pan.Tokens, error)
 	list          func(context.Context, string, string, int, int) (pan.FilePage, error)
 	info          func(context.Context, string, string) (pan.FileInfo, error)
@@ -43,14 +47,25 @@ func (c *stubClient) Account(ctx context.Context, token string) (pan.Account, er
 	return pan.Account{ID: testSource.AccountID}, nil
 }
 
-func (c *stubClient) BeginCookieQR(context.Context) (*pan.Login, error) {
-	return &pan.Login{QRContent: "https://115.com/scan/dg-fixture"}, nil
+func (c *stubClient) BeginLogin(ctx context.Context) (*pan.Login, error) {
+	if c.beginLogin != nil {
+		return c.beginLogin(ctx)
+	}
+	return &pan.Login{QRCode: []byte("fixture")}, nil
 }
-func (c *stubClient) LoginStatus(context.Context, *pan.Login) (pan.LoginState, error) {
+
+func (c *stubClient) LoginStatus(ctx context.Context, login *pan.Login) (pan.LoginState, error) {
+	if c.loginStatus != nil {
+		return c.loginStatus(ctx, login)
+	}
 	return pan.LoginAuthorized, nil
 }
-func (c *stubClient) ExchangeCookie(context.Context, *pan.Login, string) (string, error) {
-	return "fixture=login", nil
+
+func (c *stubClient) ExchangeToken(ctx context.Context, login *pan.Login) (pan.Tokens, error) {
+	if c.exchangeToken != nil {
+		return c.exchangeToken(ctx, login)
+	}
+	return testTokens("login"), nil
 }
 
 func (c *stubClient) RefreshToken(ctx context.Context, token string) (pan.Tokens, error) {
@@ -142,7 +157,7 @@ func testTokens(prefix string) pan.Tokens {
 	return pan.Tokens{AccessToken: prefix + "-access", RefreshToken: prefix + "-refresh", ExpiresAt: time.Now().Add(time.Hour)}
 }
 
-func newTestDrive(t testing.TB, client *stubClient) *Drive {
+func newTestDrive(t testing.TB, client Client) *Drive {
 	t.Helper()
 	store, err := database.Open(t.Context(), t.TempDir())
 	if err != nil {
@@ -161,11 +176,11 @@ func newTestDrive(t testing.TB, client *stubClient) *Drive {
 // stub's Account answer decides which account is stored.
 func loginTestAccount(t testing.TB, d *Drive) {
 	t.Helper()
-	login, err := d.BeginCookieLogin(t.Context(), "web", "")
+	login, err := d.BeginLogin(t.Context(), Provider115)
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, err := d.CookieLoginStatus(t.Context(), login.ID)
+	status, err := d.LoginStatus(t.Context(), Provider115, login.ID)
 	if err != nil || status.State != pan.LoginAuthorized {
 		t.Fatalf("fixture login = %+v, %v", status, err)
 	}
@@ -240,12 +255,5 @@ func awaitCondition(t testing.TB, ready func() bool) {
 		case <-deadline.C:
 			t.Fatal("concurrent 115 operation did not reach the expected state")
 		}
-	}
-}
-
-func saveTestCookie(t testing.TB, d *Drive, id, value string) {
-	t.Helper()
-	if err := d.database.PanAccount.Create().SetAccountID(id).SetProvider(Provider115).SetCookie(value).OnConflictColumns("account_id").UpdateCookie().Exec(t.Context()); err != nil {
-		t.Fatal(err)
 	}
 }

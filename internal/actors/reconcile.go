@@ -2,7 +2,6 @@ package actors
 
 import (
 	"context"
-	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
@@ -15,7 +14,9 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/actoralias"
 	"github.com/ppxb/miyabi/internal/ent/actorimage"
 	"github.com/ppxb/miyabi/internal/ent/actorprofile"
+	"github.com/ppxb/miyabi/internal/ent/actorwork"
 	"github.com/ppxb/miyabi/internal/ent/movie"
+	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 )
 
@@ -28,9 +29,11 @@ type actorSig struct {
 // MergeMovieCrossLanguage merges the profiles of the single Japanese-named and
 // single English-named actor of one movie when both exist. When femaleCast is
 // supplied (avwho's confirmed actress list), only that actress is considered on
-// the CJK side and known-male Latin rows are ignored, so male or extra cast
-// members cannot make the merge ambiguous. Cheap, DB-only; called right after a
-// movie is scraped so duplicates never surface.
+// the CJK side and known-male profiles are ignored, so male or extra cast
+// members cannot make the merge ambiguous. Without that confirmed list, only
+// two profiles explicitly marked female may merge: unknown genders can belong to
+// unrelated performers and merging them is irreversible. Cheap, DB-only; called
+// right after a movie is scraped so duplicates never surface.
 func (s *Service) MergeMovieCrossLanguage(ctx context.Context, movieID int, femaleCast []string) (int, error) {
 	// Share reconcileMu with reconcile/rebuild: the actor snapshot below must
 	// stay valid until mergeProfiles runs.
@@ -59,11 +62,26 @@ func (s *Service) MergeMovieCrossLanguage(ctx context.Context, movieID int, fema
 	if err != nil {
 		return 0, err
 	}
+	// A profile may carry several provider rows for this movie; aggregate the
+	// explicit gender evidence per profile before selecting candidates.
+	explicitFemale := make(map[int]bool)
+	knownMale := make(map[int]bool)
+	for _, r := range records {
+		if r.Edges.Profile == nil {
+			continue
+		}
+		switch r.Gender {
+		case actor.GenderFemale:
+			explicitFemale[r.Edges.Profile.ID] = true
+		case actor.GenderMale:
+			knownMale[r.Edges.Profile.ID] = true
+		}
+	}
 	var ja, en *actorSig
 	for _, r := range records {
 		// A male performer is never the other-language profile of an actress, with
 		// or without a confirmed cast; merging them is irreversible.
-		if domain.NormalizeActorName(r.Name) == "" || r.Edges.Profile == nil || r.Gender == actor.GenderMale {
+		if domain.NormalizeActorName(r.Name) == "" || r.Edges.Profile == nil || knownMale[r.Edges.Profile.ID] {
 			continue
 		}
 		sig := actorSig{name: r.Name, script: scriptOf(r.Name), profileID: r.Edges.Profile.ID}
@@ -88,11 +106,18 @@ func (s *Service) MergeMovieCrossLanguage(ctx context.Context, movieID int, fema
 	if ja == nil || en == nil || ja.profileID == en.profileID {
 		return 0, nil
 	}
+	// Without a confirmed actress list only two explicitly female profiles are
+	// safe to merge automatically; unknown genders may be unrelated performers.
+	if len(verified) == 0 && (!explicitFemale[ja.profileID] || !explicitFemale[en.profileID]) {
+		return 0, nil
+	}
 	if err := s.mergeProfiles(ctx, ja.profileID, en.profileID); err != nil {
 		return 0, err
 	}
 	return 1, nil
 }
+
+const profileRedirectPrefix = "metadata.actor.redirect."
 
 // mergeProfiles folds the merged profile into canonical: its actors, aliases
 // and images move over, missing biography fields are copied, and the emptied
@@ -123,17 +148,25 @@ func (s *Service) mergeProfiles(ctx context.Context, canonical, merged int) erro
 	if err := s.copyProfileImages(ctx, tx, merged, canonical); err != nil {
 		return err
 	}
+	if err := mergeProfileFilms(ctx, tx, canonical, merged); err != nil {
+		return err
+	}
 	have, err := tx.ActorAlias.Query().Where(actoralias.HasActorWith(actorprofile.ID(canonical))).Select(actoralias.FieldNormalized).Strings(ctx)
 	if err != nil {
 		return err
 	}
-	aliases, err := tx.ActorAlias.Query().Where(actoralias.HasActorWith(actorprofile.ID(merged))).All(ctx)
+	aliases, err := tx.ActorAlias.Query().Where(actoralias.HasActorWith(actorprofile.ID(merged))).
+		Select(actoralias.FieldID, actoralias.FieldNormalized).All(ctx)
 	if err != nil {
 		return err
 	}
+	known := make(map[string]bool, len(have))
+	for _, normalized := range have {
+		known[normalized] = true
+	}
 	var moved, duplicated []int
 	for _, alias := range aliases {
-		if slices.Contains(have, alias.Normalized) {
+		if known[alias.Normalized] {
 			duplicated = append(duplicated, alias.ID)
 		} else {
 			moved = append(moved, alias.ID)
@@ -178,7 +211,11 @@ func (s *Service) mergeProfiles(ctx context.Context, canonical, merged int) erro
 	default:
 		follow := tx.Subscription.UpdateOneID(canonicalFollow.ID)
 		updateFollow := false
-		if canonicalFollow.FanzaID == "" && mergedFollow.FanzaID != "" {
+		if canonicalFollow.FanzaID == "" && mergedFollow.FanzaID != "" && canonicalFollow.Checks == 0 {
+			// A follow that already checked through its existing source keeps
+			// it: FANZA and JavDB page offsets and movie ids are not
+			// interchangeable, so injecting FANZA mid-import would skip pages
+			// and duplicate works.
 			follow.SetFanzaID(mergedFollow.FanzaID)
 			updateFollow = true
 		}
@@ -191,6 +228,42 @@ func (s *Service) mergeProfiles(ctx context.Context, canonical, merged int) erro
 				return err
 			}
 		}
+		// Move the merged follow's catalogue to the surviving follow, dropping
+		// pairs the canonical follow already lists.
+		canonicalWorks, err := tx.ActorWork.Query().
+			Where(actorwork.ActorSubscriptionID(canonicalFollow.ID)).
+			Select(actorwork.FieldMovieTargetID).All(ctx)
+		if err != nil {
+			return err
+		}
+		known := make(map[string]bool, len(canonicalWorks))
+		for _, row := range canonicalWorks {
+			known[row.MovieTargetID] = true
+		}
+		mergedWorks, err := tx.ActorWork.Query().
+			Where(actorwork.ActorSubscriptionID(mergedFollow.ID)).All(ctx)
+		if err != nil {
+			return err
+		}
+		var duplicates []string
+		for _, row := range mergedWorks {
+			if known[row.MovieTargetID] {
+				duplicates = append(duplicates, row.MovieTargetID)
+			}
+		}
+		if len(duplicates) > 0 {
+			if _, err := tx.ActorWork.Delete().Where(
+				actorwork.ActorSubscriptionID(mergedFollow.ID),
+				actorwork.MovieTargetIDIn(duplicates...),
+			).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		if err := tx.ActorWork.Update().
+			Where(actorwork.ActorSubscriptionID(mergedFollow.ID)).
+			SetActorSubscriptionID(canonicalFollow.ID).Exec(ctx); err != nil {
+			return err
+		}
 		// Movies discovered by the merged follow keep their origin row.
 		if err := tx.Subscription.Update().
 			Where(subscription.OriginIDEQ(mergedFollow.ID)).
@@ -202,6 +275,9 @@ func (s *Service) mergeProfiles(ctx context.Context, canonical, merged int) erro
 		}
 	}
 	if err := tx.ActorProfile.DeleteOneID(merged).Exec(ctx); err != nil {
+		return err
+	}
+	if err := database.SaveSetting(ctx, tx.Client(), profileRedirectPrefix+strconv.Itoa(merged), canonical); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -266,6 +342,9 @@ func (s *Service) fillProfileFrom(ctx context.Context, tx *ent.Tx, pid int, from
 	if empty(cur.Avatar) && !empty(from.Avatar) {
 		update.SetAvatar(*from.Avatar)
 	}
+	if cur.FilmographySyncedAt == nil && from.FilmographySyncedAt != nil {
+		update.SetFilmographySyncedAt(*from.FilmographySyncedAt)
+	}
 	return update.Exec(ctx)
 }
 
@@ -273,13 +352,15 @@ func empty(v *string) bool { return v == nil || *v == "" }
 
 // profileIdentity is one stored profile with every spelling it knows. index
 // holds the spellings that prove identity; spellings additionally holds names
-// that are only aliases to record.
+// that are only aliases to record; ids holds shared provider id keys, kept
+// separate from name matching.
 type profileIdentity struct {
 	profile   *ent.ActorProfile
 	primary   string
 	former    []string
 	spellings []string
 	index     []string
+	ids       []string
 }
 
 // ReconcileIdentities repairs profiles written before compound names were
@@ -330,7 +411,7 @@ func (s *Service) reconcileIdentityGroup(ctx context.Context, survivor int) (int
 				spellings = append(spellings, norm)
 			}
 		}
-		for key := range idKeys[p.ID] {
+		for _, key := range entry.ids {
 			if !queuedIDs[key] {
 				queuedIDs[key] = true
 				sharedIDs = append(sharedIDs, key)
@@ -434,7 +515,7 @@ func (s *Service) identityNeighbors(ctx context.Context, spellings, sharedIDs []
 		if len(sourceIDs) > 0 {
 			rows, err := s.db.Actor.Query().
 				Where(
-					actor.ProviderIn(actorIDProviders()...),
+					actor.ProviderIn(domain.ActorIDProviders()...),
 					actor.SourceIDIn(sourceIDs...),
 					actor.HasProfile(),
 				).
@@ -462,7 +543,7 @@ func (s *Service) loadSharedActorIDs(ctx context.Context, pids []int, out map[in
 		return nil
 	}
 	rows, err := s.db.Actor.Query().
-		Where(actor.ProviderIn(actorIDProviders()...), actor.HasProfileWith(actorprofile.IDIn(pids...))).
+		Where(actor.ProviderIn(domain.ActorIDProviders()...), actor.HasProfileWith(actorprofile.IDIn(pids...))).
 		WithProfile(func(q *ent.ActorProfileQuery) { q.Select(actorprofile.FieldID) }).
 		All(ctx)
 	if err != nil {
@@ -485,7 +566,7 @@ func (s *Service) loadSharedActorIDs(ctx context.Context, pids []int, out map[in
 }
 
 // newProfileIdentity collects the spellings that identify one profile. idKeys
-// are the shared provider ids linked to it.
+// are the shared provider ids linked to it, kept out of the name index.
 func newProfileIdentity(p *ent.ActorProfile, idKeys map[string]bool) *profileIdentity {
 	primary, former := domain.SplitActorName(p.Name)
 	entry := &profileIdentity{profile: p, primary: primary, former: former}
@@ -517,9 +598,7 @@ func newProfileIdentity(p *ent.ActorProfile, idKeys map[string]bool) *profileIde
 		entry.index = append(entry.index, aliasPrimary)
 		entry.index = append(entry.index, aliasFormer...)
 	}
-	for key := range idKeys {
-		entry.index = append(entry.index, key)
-	}
+	entry.ids = slices.Sorted(maps.Keys(idKeys))
 	return entry
 }
 
@@ -529,50 +608,59 @@ func (s *Service) reconcileIdentitiesLocked(ctx context.Context, survivor int) (
 	if survivor != 0 {
 		return s.reconcileIdentityGroup(ctx, survivor)
 	}
-	profiles, err := s.db.ActorProfile.Query().WithAliases().All(ctx)
-	if err != nil {
-		return 0, err
-	}
-	// Actors from providers that share an id space identify the same person
-	// even when every spelling differs.
-	idRows, err := s.db.Actor.Query().
-		Where(actor.ProviderIn(actorIDProviders()...), actor.HasProfile()).
-		WithProfile(func(q *ent.ActorProfileQuery) { q.Select(actorprofile.FieldID) }).
-		All(ctx)
-	if err != nil {
-		return 0, err
-	}
-	idKeysByProfile := make(map[int]map[string]bool)
-	for _, row := range idRows {
-		if row.Edges.Profile == nil {
-			continue
-		}
-		key := sharedActorID(row.Provider, row.SourceID, row.Gender)
-		if key == "" {
-			continue
-		}
-		if idKeysByProfile[row.Edges.Profile.ID] == nil {
-			idKeysByProfile[row.Edges.Profile.ID] = make(map[string]bool)
-		}
-		idKeysByProfile[row.Edges.Profile.ID][key] = true
-	}
-	entries := make([]*profileIdentity, 0, len(profiles))
-	set := newDisjointSet(len(profiles))
+	// Only the identity index spans batches. Keep eager-load IN lists bounded
+	// and leave biography and image data out of the reconciliation pass.
+	var entries []*profileIdentity
+	set := newDisjointSet(0)
 	owner := make(map[string]int)
-	for _, p := range profiles {
-		entry := newProfileIdentity(p, idKeysByProfile[p.ID])
-		index := set.add()
-		entries = append(entries, entry)
-		for _, spelling := range entry.index {
-			norm := domain.NormalizeActorName(spelling)
-			if norm == "" {
-				continue
+	idOwner := make(map[string]int)
+	for after := 0; ; {
+		profiles, err := s.db.ActorProfile.Query().Where(actorprofile.IDGT(after)).
+			Order(ent.Asc(actorprofile.FieldID)).Limit(rebuildBatchSize).
+			Select(actorprofile.FieldID, actorprofile.FieldName, actorprofile.FieldMatchKey).
+			WithAliases(func(q *ent.ActorAliasQuery) {
+				q.Select(actoralias.FieldAlias, actoralias.FieldNormalized)
+			}).
+			WithSources(func(q *ent.ActorQuery) {
+				q.Where(actor.ProviderIn(domain.ActorIDProviders()...)).Select(actor.FieldProvider, actor.FieldSourceID, actor.FieldGender)
+			}).All(ctx)
+		if err != nil {
+			return 0, err
+		}
+		for _, p := range profiles {
+			keys := make(map[string]bool)
+			for _, row := range p.Edges.Sources {
+				if key := sharedActorID(row.Provider, row.SourceID, row.Gender); key != "" {
+					keys[key] = true
+				}
 			}
-			if other, ok := owner[norm]; ok {
-				set.union(index, other)
-			} else {
-				owner[norm] = index
+			p.Edges.Sources = nil
+			entry := newProfileIdentity(p, keys)
+			index := set.add()
+			entries = append(entries, entry)
+			for _, spelling := range entry.index {
+				norm := domain.NormalizeActorName(spelling)
+				if norm == "" {
+					continue
+				}
+				if other, ok := owner[norm]; ok {
+					set.union(index, other)
+				} else {
+					owner[norm] = index
+				}
 			}
+			for _, key := range entry.ids {
+				if other, ok := idOwner[key]; ok {
+					set.union(index, other)
+				} else {
+					idOwner[key] = index
+				}
+			}
+			entry.index, entry.ids = nil, nil
+			after = p.ID
+		}
+		if len(profiles) < rebuildBatchSize {
+			break
 		}
 	}
 
@@ -589,21 +677,6 @@ func (s *Service) reconcileIdentitiesLocked(ctx context.Context, survivor int) (
 	for _, root := range roots {
 		group := byRoot[root]
 		canonical, canonicalName := chooseProfilePrimary(group)
-		if survivor != 0 {
-			// A targeted merge keeps the enriched profile's row so the open
-			// detail view survives; the canonical spelling still follows the
-			// shared rule.
-			canonical = nil
-			for _, entry := range group {
-				if entry.profile.ID == survivor {
-					canonical = entry
-					break
-				}
-			}
-			if canonical == nil {
-				continue
-			}
-		}
 		for _, other := range group {
 			if other.profile.ID == canonical.profile.ID {
 				continue
@@ -636,23 +709,16 @@ func (s *Service) BackfillActorAliases(ctx context.Context) (int, error) {
 	if found && done {
 		return 0, nil
 	}
-	ids, err := s.db.ActorProfile.Query().
+	updated, err := s.db.ActorProfile.Update().
 		Where(actorprofile.EnrichedAtNotNil()).
-		IDs(ctx)
+		ClearEnrichedAt().SetEnrichedProviders("").Save(ctx)
 	if err != nil {
 		return 0, err
-	}
-	if len(ids) > 0 {
-		if err := s.db.ActorProfile.Update().
-			Where(actorprofile.IDIn(ids...)).
-			ClearEnrichedAt().SetEnrichedProviders("").Exec(ctx); err != nil {
-			return 0, err
-		}
 	}
 	if err := database.SaveSetting(ctx, s.db, actorAliasBackfillSetting, true); err != nil {
 		return 0, err
 	}
-	return len(ids), nil
+	return updated, nil
 }
 
 const rebuildBatchSize = 500
@@ -681,7 +747,7 @@ func (s *Service) rebuildIdentities(ctx context.Context, batchSize int) (int, er
 	// LinkProfiles groups one batch at a time; a final reconcile folds
 	// identities that only meet across batch boundaries.
 	if _, err := s.reconcileIdentitiesLocked(ctx, 0); err != nil {
-		slog.WarnContext(ctx, "reconcile rebuilt actor identities failed", "error", err)
+		return 0, err
 	}
 	return s.db.ActorProfile.Query().Count(ctx)
 }
@@ -701,6 +767,9 @@ func (s *Service) clearAndRelinkActors(ctx context.Context, batchSize int) error
 	if _, err := tx.ActorImage.Delete().Exec(ctx); err != nil {
 		return err
 	}
+	if _, err := tx.ActorWork.Delete().Exec(ctx); err != nil {
+		return err
+	}
 	if _, err := tx.Subscription.Delete().
 		Where(subscription.KindEQ(subscription.KindActor)).Exec(ctx); err != nil {
 		return err
@@ -709,6 +778,9 @@ func (s *Service) clearAndRelinkActors(ctx context.Context, batchSize int) error
 		return err
 	}
 	if _, err := tx.ActorProfile.Delete().Exec(ctx); err != nil {
+		return err
+	}
+	if _, err := tx.Setting.Delete().Where(setting.KeyHasPrefix(profileRedirectPrefix)).Exec(ctx); err != nil {
 		return err
 	}
 
@@ -727,7 +799,7 @@ func (s *Service) clearAndRelinkActors(ctx context.Context, batchSize int) error
 	// those rows now that every trusted group has written its aliases.
 	providers := slices.Sorted(maps.Keys(translationOnlyProviders))
 	castRows, err := tx.Actor.Query().
-		Where(actor.ProviderIn(providers...)).
+		Where(actor.ProviderIn(providers...), actor.GenderNEQ(actor.GenderMale)).
 		WithProfile(func(q *ent.ActorProfileQuery) { q.Select(actorprofile.FieldID) }).
 		All(ctx)
 	if err != nil {

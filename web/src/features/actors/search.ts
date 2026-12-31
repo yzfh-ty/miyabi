@@ -1,18 +1,37 @@
-import type { ActorFollowFilter } from '@/api/actors'
-import { parseSearchPage } from '@/lib/search-schema'
+import type { ActorFollowFilter, ActorSort, ActorWorksFilter } from '@/api/actors'
+import { parseSearchPage, parseSearchText } from '@/lib/search-schema'
 
-export type ActorsSearch = { q?: string; follow?: ActorFollowFilter; page?: number }
+export type ActorsSearch = {
+  q?: string
+  follow?: ActorFollowFilter
+  sort?: Exclude<ActorSort, 'name'>
+  page?: number
+}
 
 export function validateActorsSearch(search: Record<string, unknown>): ActorsSearch {
-  const q = typeof search.q === 'string' && search.q.trim() !== '' ? search.q : undefined
   const follow = search.follow
-  if (follow !== undefined && follow !== 'followed' && follow !== 'unfollowed') {
-    throw new Error('关注筛选无效')
-  }
   return {
-    q,
-    // The throw above already rejects any other value.
-    follow: follow as ActorFollowFilter | undefined,
+    q: parseSearchText(search.q),
+    follow: follow === 'followed' || follow === 'unfollowed' ? follow : undefined,
+    sort: search.sort === 'movie_count' ? search.sort : undefined,
     page: parseSearchPage(search.page)
+  }
+}
+
+export type ActorDetailSearch = {
+  works_page?: number
+  works_filter?: Exclude<ActorWorksFilter, 'all'>
+}
+
+export function parseActorWorksFilter(value: unknown): ActorWorksFilter {
+  return value === 'in_library' || value === 'not_in_library' ? value : 'all'
+}
+
+export function validateActorDetailSearch(search: Record<string, unknown>): ActorDetailSearch {
+  const worksPage = parseSearchPage(search.works_page)
+  const worksFilter = parseActorWorksFilter(search.works_filter)
+  return {
+    ...(worksPage ? { works_page: worksPage } : {}),
+    ...(worksFilter !== 'all' ? { works_filter: worksFilter } : {})
   }
 }

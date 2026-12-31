@@ -14,14 +14,18 @@ import (
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"github.com/ppxb/miyabi/internal/ent/actor"
 	"github.com/ppxb/miyabi/internal/ent/actoralias"
+	"github.com/ppxb/miyabi/internal/ent/actorfilm"
 	"github.com/ppxb/miyabi/internal/ent/actorimage"
 	"github.com/ppxb/miyabi/internal/ent/actorprofile"
+	"github.com/ppxb/miyabi/internal/ent/actorwork"
 	"github.com/ppxb/miyabi/internal/ent/embynotification"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/metadatacache"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
+	"github.com/ppxb/miyabi/internal/ent/panmount"
+	"github.com/ppxb/miyabi/internal/ent/scancheckpoint"
 	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/ent/storagesource"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
@@ -92,14 +96,18 @@ func checkColumn(t, c string) error {
 		columnCheck = sql.NewColumnCheck(map[string]func(string) bool{
 			actor.Table:            actor.ValidColumn,
 			actoralias.Table:       actoralias.ValidColumn,
+			actorfilm.Table:        actorfilm.ValidColumn,
 			actorimage.Table:       actorimage.ValidColumn,
 			actorprofile.Table:     actorprofile.ValidColumn,
+			actorwork.Table:        actorwork.ValidColumn,
 			embynotification.Table: embynotification.ValidColumn,
 			file.Table:             file.ValidColumn,
 			metadatacache.Table:    metadatacache.ValidColumn,
 			movie.Table:            movie.ValidColumn,
 			offlinedownload.Table:  offlinedownload.ValidColumn,
 			panaccount.Table:       panaccount.ValidColumn,
+			panmount.Table:         panmount.ValidColumn,
+			scancheckpoint.Table:   scancheckpoint.ValidColumn,
 			setting.Table:          setting.ValidColumn,
 			storagesource.Table:    storagesource.ValidColumn,
 			subscription.Table:     subscription.ValidColumn,

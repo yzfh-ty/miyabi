@@ -12,7 +12,9 @@ import (
 func TestMountsCacheFollowsMountVersion(t *testing.T) {
 	ctx := t.Context()
 	d := newTestDrive(t, &stubClient{})
-	saveTestCookie(t, d, "A", "fixture=mounted")
+	if err := d.saveAccountTokens(ctx, "A", testTokens("account")); err != nil {
+		t.Fatal(err)
+	}
 	mount := mountRecord{
 		AccountID:        "A",
 		LibraryDirectory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"},
@@ -21,7 +23,7 @@ func TestMountsCacheFollowsMountVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	var queries atomic.Int64
-	d.database.PanAccount.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+	d.database.PanMount.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
 		return ent.QuerierFunc(func(ctx context.Context, query ent.Query) (ent.Value, error) {
 			queries.Add(1)
 			return next.Query(ctx, query)
