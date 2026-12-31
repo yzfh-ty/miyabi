@@ -287,6 +287,155 @@ func TestLocalImportKeepsManualIdentityWhenOldExportStillExists(t *testing.T) {
 	}
 }
 
+func TestLocalNFORepairsExistingLinksAndKeepsEpisodes(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	// A failed import left the files on a filename-derived placeholder and
+	// the original metadata on a different row with the real number.
+	draft := scanner.db.Movie.Create().SetCode("D-2").SaveX(ctx)
+	owner := scanner.db.Movie.Create().SetCode("JDRA-55632").SetScrapeStatus(movie.ScrapeStatusDone).SaveX(ctx)
+	for _, part := range []string{"2", "3"} {
+		stem := "D-2 [JDRA-55632] part" + part
+		id := "episode-" + part
+		scanner.db.File.Create().SetFileID(id).SetName(stem + ".mp4").SetSize(1024).
+			SetAccountID("account").SetRootID("root").SetMovieID(draft.ID).ExecX(ctx)
+		writeLocalFile(t, root, stem+".strm", []byte("http://localhost/api/strm/play/"+id))
+		writeLocalFile(t, root, stem+".nfo", []byte("<movie><num>jdra-55632</num><title>Series</title></movie>"))
+	}
+	for run := range 2 {
+		result, err := scanner.Scan(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.MoviesAdded != 0 || result.MediaFiles != 2 || len(result.PendingMovieIDs) != 0 || run == 1 && result.NFORead != 0 {
+			t.Fatalf("run %d: unexpected import: %+v", run, result)
+		}
+		film, err := scanner.db.Movie.Query().WithFiles().Only(ctx)
+		if err != nil {
+			t.Fatalf("run %d: expected a single owner: %v", run, err)
+		}
+		if film.ID != owner.ID || film.Title != "Series" || film.ScrapeStatus != movie.ScrapeStatusDone || len(film.Edges.Files) != 2 {
+			t.Fatalf("run %d: did not restore both episodes to the existing movie", run)
+		}
+		for _, entry := range film.Edges.Files {
+			if entry.SidecarSignature == "" || entry.AccountID != "account" {
+				t.Fatalf("run %d: lost file identity or signature", run)
+			}
+		}
+	}
+}
+
+func TestLocalNFOSplitsDistinctNumbersWithoutRenamingSharedMovie(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	shared := scanner.db.Movie.Create().SetCode("KSXA-53807").SaveX(ctx)
+	scanner.db.File.Create().SetFileID("other").SetName("other.mp4").SetSize(1024).
+		SetAccountID("account").SetRootID("root").SetMovieID(shared.ID).ExecX(ctx)
+	for _, part := range []string{"1", "2"} {
+		stem := "KSXA-53807_" + part
+		writeLocalVideo(t, root, stem+".mp4", []byte("video"))
+		writeLocalFile(t, root, stem+".nfo", []byte("<movie><num>"+stem+"</num></movie>"))
+	}
+	for run := range 2 {
+		if _, err := scanner.Scan(ctx, root); err != nil {
+			t.Fatal(err)
+		}
+		if scanner.db.Movie.GetX(ctx, shared.ID).Code != shared.Code || scanner.db.Movie.Query().CountX(ctx) != 3 {
+			t.Fatalf("run %d: unrelated movie renamed or episodes merged", run)
+		}
+		for _, part := range []string{"1", "2"} {
+			entry := scanner.db.File.Query().Where(file.NameEQ("KSXA-53807_" + part + ".mp4")).WithMovie().OnlyX(ctx)
+			if entry.Edges.Movie.Code != "KSXA-53807-"+part || entry.SidecarSignature == "" {
+				t.Fatalf("run %d: wrong owner for part %s", run, part)
+			}
+		}
+	}
+}
+
+func TestLocalNFOPrefersExactOwnerOverScrapedAlias(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	scanner.db.Movie.Create().SetCode("200GANA-3458").SetScrapeStatus(movie.ScrapeStatusDone).ExecX(ctx)
+	owner := scanner.db.Movie.Create().SetCode("GANA-3458").SaveX(ctx)
+	writeLocalVideo(t, root, "GANA-3458.mp4", []byte("video"))
+	writeLocalFile(t, root, "GANA-3458.nfo", []byte("<movie><num>GANA-3458</num></movie>"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	entry := scanner.db.File.Query().OnlyX(ctx)
+	if entry.MovieID == nil || *entry.MovieID != owner.ID || entry.SidecarSignature == "" {
+		t.Fatal("existing exact NFO number lost to a higher-ranked alias")
+	}
+}
+
+func TestLocalNFOChecksLegacyAndArtworkCachesBeforeSkipping(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
+			scanner := localScannerFixture(t)
+			ctx, root := t.Context(), t.TempDir()
+			art, err := scanner.images.FromCover(testJPEG(t), "single")
+			if err != nil {
+				t.Fatal(err)
+			}
+			draft := scanner.db.Movie.Create().SetCode("KOJI-FILE3")
+			if !legacy {
+				draft.SetScrapeStatus(movie.ScrapeStatusDone).SetPoster(art.Poster).SetCover(art.Thumbnail).SetFanarts([]string{art.Fanart})
+			}
+			old := draft.SaveX(ctx)
+			owner := scanner.db.Movie.Create().SetCode("ASVX-1536").SetManualCode("ASVX-1536").
+				SetTitle("manual").SetPoster("manual-poster").SaveX(ctx)
+			stem := "KOJI File3 [ASVX-1536]"
+			writeLocalFile(t, root, stem+".strm", []byte("http://localhost/api/strm/play/f3"))
+			writeLocalFile(t, root, stem+".nfo", []byte("<movie><num>ASVX-1536</num><title>export</title></movie>"))
+			writeLocalFile(t, root, "poster.jpg", testJPEG(t))
+			entry := scanner.db.File.Create().SetFileID("f3").SetAccountID("account").
+				SetName(stem + ".mp4").SetMovieID(old.ID).SetSize(1024)
+			if legacy {
+				entry.SetSidecarSignature(sidecarSignature(&localMedia{
+					nfoPath: filepath.Join(root, stem+".nfo"), posterPath: filepath.Join(root, "poster.jpg"),
+				}))
+			}
+			entry.ExecX(ctx)
+			if _, err := scanner.Scan(ctx, root); err != nil {
+				t.Fatal(err)
+			}
+			got := scanner.db.File.Query().WithMovie().OnlyX(ctx).Edges.Movie
+			if got.ID != owner.ID || got.Title != owner.Title || got.Poster == nil || *got.Poster != "manual-poster" {
+				t.Fatal("cache hid the correct NFO owner or import overwrote a manual correction")
+			}
+			if scanner.db.Movie.Query().Where(movie.IDEQ(old.ID)).ExistX(ctx) == legacy {
+				t.Fatal("expected only the empty pending draft to be pruned")
+			}
+		})
+	}
+}
+
+func TestLocalNFORepairsDraftEvenWhenArtworkNeedsRetry(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalVideo(t, root, "MD-0140-3.mp4", []byte("video"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "MD-0140-3.nfo", []byte("<movie><num>MD-0140-3</num></movie>"))
+	writeLocalFile(t, root, "poster.jpg", []byte("broken"))
+	result, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := scanner.db.File.Query().WithMovie().OnlyX(ctx)
+	if result.RemovedMovies != 1 || entry.Edges.Movie.Code != "MD-0140-3" || entry.SidecarSignature != "" {
+		t.Fatalf("invalid repair or artwork retry state: %+v", result)
+	}
+	writeLocalFile(t, root, "poster.jpg", testJPEG(t))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if scanner.db.File.GetX(ctx, entry.ID).SidecarSignature == "" || scanner.db.Movie.Query().CountX(ctx) != 1 {
+		t.Fatal("artwork retry lost the repaired association")
+	}
+}
+
 func TestLocalBatchObservesNFOIdentityAndRankingChanges(t *testing.T) {
 	scanner := localScannerFixture(t)
 	ctx, root := t.Context(), t.TempDir()

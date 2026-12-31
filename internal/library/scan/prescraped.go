@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"entgo.io/ent/dialect/sql"
 	"github.com/google/uuid"
 	"github.com/ppxb/miyabi/internal/atomicfile"
 	"github.com/ppxb/miyabi/internal/database"
@@ -239,7 +240,8 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 						SetPickCode(v.PickCode).SetParentID(dir.ID).SetName(v.Name).
 						SetPath(filepath.ToSlash(filepath.Join(source.Directory.Path, dir.Path, v.Name))).
 						SetSize(v.Size).SetSha1(v.SHA1).SetUploadTime(v.UploadTime).
-						OnConflictColumns(file.FieldAccountID, file.FieldFileID).UpdateNewValues().ClearMovieID().Exec(ctx)
+						OnConflictColumns(file.FieldAccountID, file.FieldFileID).UpdateNewValues().
+						Update(preserveLocalImport).Exec(ctx)
 					if err != nil {
 						return err
 					}
@@ -280,6 +282,15 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 	}
 	r.payload.Scan.Stage = "done"
 	return ReportScan(ctx, r.scanner.db.Task, r.taskID, *r.payload, r.scanner.tasksSvc)
+}
+
+// The same cloud video can acquire a different STRM name when a sibling
+// shares its stem. Invalidate the NFO link only if the source itself moved.
+func preserveLocalImport(u *ent.FileUpsert) {
+	const sameSource = "CASE WHEN " + file.FieldRootID + " = excluded." + file.FieldRootID +
+		" AND " + file.FieldPath + " = excluded." + file.FieldPath + " THEN "
+	u.Set(file.FieldMovieID, sql.Expr(sameSource+file.FieldMovieID+" END"))
+	u.Set(file.FieldSidecarSignature, sql.Expr(sameSource+file.FieldSidecarSignature+" ELSE '' END"))
 }
 
 func (r *scanRun) downloadSidecar(ctx context.Context, cfg export.Config, name string, item pan.File) (mark importFile, err error) {

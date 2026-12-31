@@ -22,6 +22,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/export"
 
 	"github.com/ppxb/miyabi/internal/ent/movie"
@@ -794,7 +795,14 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.drive.addFile("305", "31", "Movie.srt", 3, []byte("sub"))
+	owner := f.store.Client.Movie.Create().SetCode("TEST-302").SaveX(ctx)
+	entry := f.store.Client.File.Query().Where(file.FileIDEQ("302")).OnlyX(ctx)
+	entry.Update().SetMovieID(owner.ID).SetSidecarSignature("local-nfo").ExecX(ctx)
 	run(false)
+	refreshed := f.store.Client.File.GetX(ctx, entry.ID)
+	if refreshed.MovieID == nil || *refreshed.MovieID != owner.ID || refreshed.SidecarSignature != "local-nfo" {
+		t.Fatal("refresh discarded the local NFO association")
+	}
 	body, err := os.ReadFile(filepath.Join(dir, "Movie.nfo"))
 	if err != nil || string(body) != "edited" {
 		t.Fatal("rescan replaced existing NFO", err)
@@ -830,8 +838,21 @@ func TestPrescrapedMountImportAndRescan(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(dir, "New.zh-CN.srt")); err != nil || string(data) != "new" {
 		t.Fatal("missing single-file download subtitle", err)
 	}
+	// A second extension changes the generated STRM name, not the source video.
+	newVideo := f.store.Client.File.Query().Where(file.FileIDEQ("306")).OnlyX(ctx)
+	newVideo.Update().SetMovieID(owner.ID).SetSidecarSignature("same-source").ExecX(ctx)
+	f.drive.addFile("308", "31", "New.mkv", 1, []byte("v"))
+	run(false)
+	refreshed = f.store.Client.File.GetX(ctx, newVideo.ID)
+	if refreshed.MovieID == nil || *refreshed.MovieID != owner.ID || refreshed.SidecarSignature != "same-source" {
+		t.Fatal("disambiguating STRM names discarded the local NFO association")
+	}
 	f.drive.addDirectory("31", "30", "Renamed")
 	run(false)
+	moved := f.store.Client.File.GetX(ctx, entry.ID)
+	if moved.MovieID != nil || moved.SidecarSignature != "" {
+		t.Fatal("moved STRM retained stale NFO association")
+	}
 	if _, err = os.Stat(filepath.Join(dir, "Movie.mkv.302.strm")); !os.IsNotExist(err) {
 		t.Fatal("renamed video retained stale STRM", err)
 	}

@@ -49,6 +49,26 @@ func sidecarSignature(media *localMedia) string {
 	}, "\x00")
 }
 
+// Bind the fingerprint to the NFO's owner. A cloud refresh or a previous
+// import can change the file's movie without changing any of its sidecars.
+func (media *localMedia) signatureFor(code string) string {
+	if media.nfoPath == "" {
+		return media.signature
+	}
+	return media.signature + "\x00" + code
+}
+
+func (media *localMedia) matchesNFO(code string) bool {
+	if media.nfoPath == "" {
+		return true
+	}
+	number, err := readNFOCode(media.nfoPath)
+	if err != nil {
+		return false
+	}
+	return number == code || number == "" && media.code == code
+}
+
 func sidecarStamp(path string) string {
 	if path == "" {
 		return "-"
@@ -164,25 +184,35 @@ func (s *LocalScanner) importDecisions(ctx context.Context, batch []localMedia) 
 		if record == nil || record.Edges.Movie == nil {
 			continue
 		}
-		if media.linked && s.images != nil && record.Edges.Movie.ScrapeStatus == movie.ScrapeStatusDone {
-			// Artwork outside the cache, or missing from it, is restored by the import.
-			if cached, err := s.images.Exists(scrape.MovieArtwork(record.Edges.Movie)); err == nil && cached {
+		// Manual corrections override sidecars, so decoding them is wasted work.
+		film := record.Edges.Movie
+		if film.ManualCode != "" {
+			unchanged[media.fileID] = true
+			continue
+		}
+		if media.linked && record.SidecarSignature == "" && s.images != nil && film.ScrapeStatus == movie.ScrapeStatusDone {
+			// Cached artwork alone cannot establish that the NFO belongs to this movie.
+			if cached, err := s.images.Exists(scrape.MovieArtwork(film)); err == nil && cached && media.matchesNFO(film.Code) {
 				settled[media.fileID] = true
 				continue
 			}
 		}
-		// Manual corrections override sidecars, so decoding them is wasted work.
-		if record.Edges.Movie.ManualCode != "" {
-			unchanged[media.fileID] = true
+		if sidecarFactsChanged(media, record) {
 			continue
 		}
-		if record.SidecarSignature != media.signature || sidecarFactsChanged(media, record) {
+		// Older signatures only covered the files. Verify the number once
+		// before upgrading them without rewriting already applied metadata.
+		if record.SidecarSignature != media.signatureFor(film.Code) &&
+			(record.SidecarSignature != media.signature || !media.matchesNFO(film.Code)) {
 			continue
 		}
 		if media.posterPath != "" && s.images != nil {
 			if cached, err := s.images.Exists(scrape.MovieArtwork(record.Edges.Movie)); err != nil || !cached {
 				continue
 			}
+		}
+		if media.nfoPath != "" {
+			media.code = film.Code
 		}
 		unchanged[media.fileID] = true
 	}
@@ -257,6 +287,61 @@ func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia) erro
 	return ctx.Err()
 }
 
+// A failed local import may leave a filename-derived placeholder. Only reuse
+// or prune it when no other file or user data depends on that movie.
+func unusedLocalDrafts(tx *ent.Tx, ids []int) *ent.MovieQuery {
+	return tx.Movie.Query().Where(
+		movie.IDIn(ids...), movie.ScrapeStatusEQ(movie.ScrapeStatusPending),
+		movie.ManualCodeEQ(""), movie.TitleEQ(""), movie.MetadataIsNil(), movie.MetadataSnapshotIsNil(),
+		movie.Not(movie.HasFiles()), movie.Not(movie.HasWatchHistory()), movie.Not(movie.HasSubtitles()),
+		movie.Not(movie.HasActors()), movie.Not(movie.HasTags()),
+	)
+}
+
+func (matcher movieMatcher) exactMovie(code string) *ent.Movie {
+	for _, record := range matcher[codeid.MatchKey(code)] {
+		if record.Code == code {
+			return record
+		}
+	}
+	return nil
+}
+
+func (matcher movieMatcher) localMovie(ctx context.Context, tx *ent.Tx, media *localMedia) (*ent.Movie, error) {
+	if media.document == nil {
+		return matcher.find(media.code), nil
+	}
+	code := media.document.Code
+	// SaveMovieMetadata writes this exact value into a unique column. Its
+	// owner takes precedence even when a scraped alias normally ranks higher.
+	if owner := matcher.exactMovie(code); owner != nil {
+		return owner, nil
+	}
+	// Preserve non-standard IDs already in the library. For unknown free
+	// text prefer the number extracted from the filename when available.
+	if !codeid.Valid(code) && code != media.code {
+		code = media.code
+		media.document.Code = code
+		if owner := matcher.exactMovie(code); owner != nil {
+			return owner, nil
+		}
+	}
+	if record := matcher.find(code); record != nil {
+		return record, nil
+	}
+	// Preserve the ID of an unused draft when the NFO corrects its number.
+	if draft := matcher.find(media.code); draft != nil && draft.ScrapeStatus == movie.ScrapeStatusPending {
+		unused, err := unusedLocalDrafts(tx, []int{draft.ID}).Exist(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if unused {
+			return draft, nil
+		}
+	}
+	return nil, nil
+}
+
 func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []localMedia, result *LocalScanResult) error {
 	codes := make([]string, len(batch))
 	for i := range batch {
@@ -288,8 +373,11 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 		if err := s.prepareMedia(ctx, &batch[i]); err != nil {
 			return fmt.Errorf("prepare %s: %w", batch[i].path, err)
 		}
+		if doc := batch[i].document; doc != nil && doc.Code != batch[i].code {
+			codes = append(codes, doc.Code)
+		}
 	}
-	var added, nfoRead int
+	var added, nfoRead, removed int
 	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
 		files, err := localImportFiles(ctx, tx.File.Query(), batch)
 		if err != nil {
@@ -322,6 +410,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 			return err
 		}
 		directories := make(map[string]bool)
+		var reassigned []int
 		for _, media := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -346,9 +435,14 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 			if existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] {
 				continue
 			}
-			// Unchanged Miyabi output for a completed movie: its sidecars were not
-			// read and Emby already has the directory.
-			if settled[media.fileID] && existing != nil && existing.MovieID != nil {
+			// Do not rematch a verified NFO by its potentially misleading filename.
+			cachedNFO := unchanged[media.fileID] && media.nfoPath != ""
+			if (settled[media.fileID] || cachedNFO) && existing != nil && existing.MovieID != nil {
+				if cachedNFO && existing.SidecarSignature == media.signature {
+					if err := existing.Update().SetSidecarSignature(media.signatureFor(media.code)).Exec(ctx); err != nil {
+						return err
+					}
+				}
 				for _, subPath := range media.subPaths {
 					if err := indexLocalSubtitle(ctx, tx, subtitles, *existing.MovieID, subPath); err != nil {
 						return err
@@ -371,31 +465,34 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 					continue
 				}
 			}
-			signature := ""
-			if sidecarsApplied(&media, s.images != nil) {
-				signature = media.signature
+			record, err := matcher.localMovie(ctx, tx, &media)
+			if err != nil {
+				return err
 			}
-			record := matcher.find(media.code)
 			if record == nil {
-				// Create lazily so manual corrections and settled exports never
-				// produce a movie row; store the spelling indexMovies would pick
-				// when it indexes equivalent new codes together.
-				record, err = tx.Movie.Create().SetCode(preferredNewMovieCode(media.code, codes)).Save(ctx)
+				var code string
+				if media.document != nil {
+					code = media.document.Code
+				} else {
+					code = preferredNewMovieCode(media.code, codes)
+				}
+				record, err = tx.Movie.Create().SetCode(code).Save(ctx)
 				if err != nil {
 					return err
 				}
 				matcher.add(record)
 				added++
 			}
+			applied := sidecarsApplied(&media, s.images != nil)
 			// An old exported NFO does not mean a failed refresh has recovered.
-			if media.document != nil && record.ScrapeStatus != movie.ScrapeStatusFailed {
+			if media.document != nil && record.ManualCode == "" && record.ScrapeStatus != movie.ScrapeStatusFailed {
 				nfoRead++
 				var current *ent.Movie
 				if err := scrape.SaveMovieMetadata(ctx, tx, record.ID, *media.document); err != nil {
 					slog.WarnContext(ctx, "failed to save movie metadata from local NFO", "path", media.nfoPath, "error", err)
 					// Leave the fingerprint unset so the next scan retries the NFO
 					// instead of permanently skipping a previously failed update.
-					signature = ""
+					applied = false
 					// Even a rejected NFO may have changed fields before a later write failed.
 					current, err = tx.Movie.Get(ctx, record.ID)
 					if err != nil {
@@ -414,11 +511,15 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 			if media.document == nil && record.ScrapeStatus == movie.ScrapeStatusPending {
 				result.addPending(record.ID)
 			}
-			if media.artwork != (mediaimage.Artwork{}) {
+			if record.ManualCode == "" && media.artwork != (mediaimage.Artwork{}) {
 				if err := tx.Movie.UpdateOneID(record.ID).SetPoster(media.artwork.Poster).
 					SetCover(media.artwork.Thumbnail).SetFanarts([]string{media.artwork.Fanart}).Exec(ctx); err != nil {
 					return err
 				}
+			}
+			signature := ""
+			if applied {
+				signature = media.signatureFor(record.Code)
 			}
 			if existing == nil {
 				created, err := tx.File.Create().SetFileID(media.fileID).SetName(media.name).SetSize(media.size).
@@ -429,6 +530,9 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				}
 				files[media.fileID] = created
 			} else if existing.MovieID == nil || *existing.MovieID != record.ID || existing.SidecarSignature != signature {
+				if media.document != nil && existing.MovieID != nil && *existing.MovieID != record.ID {
+					reassigned = append(reassigned, *existing.MovieID)
+				}
 				updated, err := tx.File.UpdateOneID(existing.ID).SetMovieID(record.ID).SetSidecarSignature(signature).Save(ctx)
 				if err != nil {
 					return err
@@ -441,6 +545,17 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 				}
 			}
 			directories[filepath.Dir(media.path)] = true
+		}
+		if len(reassigned) > 0 {
+			ids, err := unusedLocalDrafts(tx, reassigned).IDs(ctx)
+			if err != nil {
+				return err
+			}
+			obsolete, _, err := removeUnreferencedMovies(ctx, tx, ids)
+			if err != nil {
+				return err
+			}
+			removed = len(obsolete)
 		}
 		if s.notifier != nil {
 			for dir := range directories {
@@ -455,6 +570,7 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []
 		return fmt.Errorf("ingest local batch starting at %s: %w", batch[0].path, err)
 	}
 	result.MoviesAdded += added
+	result.RemovedMovies += removed
 	result.NFORead += nfoRead
 	return nil
 }

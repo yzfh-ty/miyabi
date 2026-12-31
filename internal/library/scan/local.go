@@ -225,7 +225,8 @@ func (s *LocalScanner) ScanWithObserver(ctx context.Context, rootDir string, obs
 	if err != nil {
 		return nil, err
 	}
-	result.RemovedFiles, result.RemovedMovies = removedFiles, removedMovies
+	result.RemovedFiles = removedFiles
+	result.RemovedMovies += removedMovies
 	// Publish the deduplicated IDs in a stable order: directories are visited
 	// through a map, so the insertion order is not deterministic.
 	result.PendingMovieIDs = make([]int, 0, len(result.pending))
