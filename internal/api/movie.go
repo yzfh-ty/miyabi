@@ -23,6 +23,7 @@ type LibraryManager interface {
 	Movie(context.Context, int) (lib.MovieDetail, error)
 	Preview(context.Context, int, int) (domain.ImageCandidate, error)
 	StartScan(context.Context) (domain.TaskInfo, error)
+	StartTraversal(context.Context, bool) (domain.TaskInfo, error)
 	StartRebuild(context.Context) (domain.TaskInfo, error)
 	PendingCount(context.Context) (int, error)
 	RescrapeMovie(context.Context, int, string) (domain.TaskInfo, error)
@@ -71,6 +72,11 @@ func libraryMovieScrapeHandler(library LibraryManager) gin.HandlerFunc {
 
 func libraryRebuildHandler(library LibraryManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.Query("recursive") == "true" {
+			job, err := library.StartTraversal(c.Request.Context(), true)
+			accepted(c, job, err)
+			return
+		}
 		job, err := library.StartRebuild(c.Request.Context())
 		accepted(c, job, err)
 	}
@@ -267,6 +273,11 @@ func libraryScanHandler(library LibraryManager, servers MediaServerManager) gin.
 	return func(c *gin.Context) {
 		if err := servers.RetryPending(c.Request.Context()); err != nil {
 			slog.WarnContext(c.Request.Context(), "retry pending media server notifications failed", "error", err)
+		}
+		if c.Query("recursive") == "true" {
+			job, err := library.StartTraversal(c.Request.Context(), false)
+			accepted(c, job, err)
+			return
 		}
 		task, err := library.StartScan(c.Request.Context())
 		accepted(c, task, err)

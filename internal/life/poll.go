@@ -23,65 +23,147 @@ func (s *Service) Wake() <-chan struct{} { return s.wake }
 
 const queryEvents = "查询生活事件"
 
+type SyncResult struct {
+	Checked  int `json:"checked"`
+	Changed  int `json:"changed"`
+	Repairs  int `json:"repairs"`
+	Deferred int `json:"deferred"`
+	Disabled int `json:"disabled"`
+	Failed   int `json:"failed"`
+}
+
 func (s *Service) Poll(ctx context.Context) error {
+	_, err := s.poll(ctx, false)
+	return err
+}
+
+// SyncNow bypasses only the polling interval. Pause and account backoff apply
+// to both automatic and user-initiated checks.
+func (s *Service) SyncNow(ctx context.Context) (SyncResult, error) { return s.poll(ctx, true) }
+
+func (s *Service) poll(ctx context.Context, manual bool) (SyncResult, error) {
+	var result SyncResult
+	if err := s.pollLock.Lock(ctx); err != nil {
+		return result, err
+	}
+	defer s.pollLock.Unlock()
 	cfg, err := s.load(ctx)
-	if err != nil || len(cfg.Accounts) == 0 {
-		return err
+	if err != nil {
+		return result, err
 	}
 	now := time.Now().Unix()
-	maps.DeleteFunc(cfg.Accounts, func(_ string, entry subscription) bool {
-		return entry.Cookie == "" || now < entry.RetryAt || now < entry.LastCheck+int64(cfg.Minutes*60)
-	})
-	if len(cfg.Accounts) == 0 {
-		return nil
+	if !manual {
+		maps.DeleteFunc(cfg.Accounts, func(_ string, e subscription) bool {
+			return e.Cookie == "" || now < e.RetryAt || now < e.LastCheck+int64(cfg.Minutes*60)
+		})
+		if len(cfg.Accounts) == 0 {
+			return result, nil
+		}
 	}
 	paused, err := tasks.LibraryPaused(ctx, s.db)
-	if err != nil || paused {
-		return err
+	if err != nil {
+		return result, err
+	}
+	if paused {
+		if manual {
+			return result, domain.E(domain.KindConflict, "请先恢复媒体库任务", nil)
+		}
+		return result, nil
 	}
 	roots, err := s.mounted(ctx)
 	if err != nil {
-		return err
+		return result, err
 	}
 	var failures []error
-	for id, entry := range cfg.Accounts {
-		if len(roots[id]) == 0 {
+	for id, sources := range roots {
+		entry := cfg.Accounts[id]
+		if entry.Cookie == "" {
+			result.Disabled++
 			continue
 		}
 		until, err := tasks.AccountCooldown(ctx, s.db, id)
 		if err != nil {
-			return err
+			return result, err
 		}
-		if until.After(time.Now()) {
+		if until.After(time.Now()) || now < entry.RetryAt {
+			result.Deferred++
 			continue
 		}
-		if err := s.pollAccount(ctx, id, entry, roots[id]); err != nil {
+		if err := s.pollAccount(ctx, id, entry, sources, &result); err != nil {
 			failures = append(failures, err)
 		}
 	}
-	return errors.Join(failures...)
+	return result, errors.Join(failures...)
 }
 
-func (s *Service) pollAccount(ctx context.Context, id string, entry subscription, roots []domain.LibrarySource) error {
+func (s *Service) pollAccount(ctx context.Context, id string, entry subscription, roots []domain.LibrarySource, result *SyncResult) error {
+	started := time.Now().Unix()
 	events, err := s.client.LifeEvents(ctx, entry.Cookie, entry.Cursor)
-	if err != nil {
+	gap := errors.Is(err, pan.ErrLifeHistoryGap) || entry.NeedsRepair && err == nil
+	if err != nil && !gap {
+		result.Failed++
 		return s.failed(ctx, id, entry, err, queryEvents)
 	}
 	var session drive.Session
 	var changes targets
-	if len(events) > 0 {
+	cursor := entry.Cursor
+	if len(events) > 0 || gap {
 		session, err = s.open(ctx, roots[0])
 		if err != nil {
+			result.Failed++
 			return s.failed(ctx, id, entry, err, "打开挂载")
 		}
-		changes, err = s.collect(ctx, session, roots, events)
-		if err != nil {
-			return s.failed(ctx, id, entry, err, "匹配挂载目录")
+		if gap {
+			// A truncated feed cannot identify which of the account's mounts changed.
+			changes = make(targets)
+			mounted := make(map[string]domain.LibrarySource, len(roots))
+			for _, root := range roots {
+				mounted[root.Directory.ID] = root
+			}
+			// Preserve confirmed deletions even when the full import's mass-removal
+			// guard defers cleanup. Later uploads of the same ID win.
+			latest := make(map[string]int64)
+			for _, e := range events {
+				latest[e.FileID] = e.Type
+			}
+			deletions := make([]pan.LifeEvent, len(events))
+			for i, e := range events {
+				if e.Type == 22 && latest[e.FileID] == 22 {
+					deletions[i] = e
+				}
+			}
+			if _, err := s.previousLocations(ctx, id, deletions, mounted, changes); err != nil {
+				return err
+			}
+			for _, root := range roots {
+				if changes[root.Directory.ID] == nil {
+					changes[root.Directory.ID] = &scanTarget{}
+				}
+				changes[root.Directory.ID].repair = true
+			}
+			cursor = pan.LifeCursor{Time: started}
+		} else {
+			changes, err = s.collect(ctx, session, roots, events)
+			if err != nil {
+				result.Failed++
+				return s.failed(ctx, id, entry, err, "匹配挂载目录")
+			}
+		}
+		if len(events) > 0 {
+			cursor = events[len(events)-1].LifeCursor
 		}
 	}
-	committed, err := s.commit(ctx, id, entry, events, session, roots, changes)
+	committed, err := s.commit(ctx, id, entry, cursor, session, roots, changes)
 	if committed {
+		result.Checked++
+		if gap {
+			result.Repairs += len(changes)
+		} else {
+			result.Changed += len(changes)
+		}
 		s.logPoll(ctx, roots, events, changes)
+	} else if err == nil {
+		result.Deferred++
 	}
 	return err
 }
@@ -103,6 +185,7 @@ func (s *Service) failed(ctx context.Context, id string, entry subscription, cau
 	switch {
 	case expired:
 		entry.Cookie = ""
+		entry.NeedsRepair = true
 		entry.RetryAt = 0
 		entry.Error = "监控授权已过期，请重新扫码"
 	case limited:
@@ -132,7 +215,7 @@ func (s *Service) failed(ctx context.Context, id string, entry subscription, cau
 	return nil
 }
 
-func (s *Service) commit(ctx context.Context, id string, entry subscription, events []pan.LifeEvent,
+func (s *Service) commit(ctx context.Context, id string, entry subscription, cursor pan.LifeCursor,
 	session drive.Session, roots []domain.LibrarySource, changes targets,
 ) (bool, error) {
 	s.mu.Lock()
@@ -144,12 +227,13 @@ func (s *Service) commit(ctx context.Context, id string, entry subscription, eve
 	entry.LastCheck = time.Now().Unix()
 	entry.RetryAt = 0
 	entry.Error = ""
-	if len(events) == 0 {
+	if session == nil {
 		cfg.Accounts[id] = entry
 		err = database.SaveSetting(ctx, s.db, settingsKey, cfg)
 		return err == nil, err
 	}
-	entry.Cursor = events[len(events)-1].LifeCursor
+	entry.Cursor = cursor
+	entry.NeedsRepair = false
 	cfg.Accounts[id] = entry
 	current, err := s.mounted(ctx)
 	if err != nil || !slices.Equal(roots, current[id]) {
@@ -162,7 +246,16 @@ func (s *Service) commit(ctx context.Context, id string, entry subscription, eve
 			if batch == nil {
 				continue
 			}
-			id, reused, err := s.enqueue(ctx, tx, source, &batch.changes)
+			scope := &batch.changes
+			if batch.repair {
+				if len(scope.Removed) > 0 || len(scope.RemovedDirs) > 0 {
+					if _, _, err := s.enqueue(ctx, tx, source, scope); err != nil {
+						return err
+					}
+				}
+				scope = nil
+			}
+			id, reused, err := s.enqueue(ctx, tx, source, scope)
 			if err != nil {
 				return err
 			}
@@ -175,6 +268,7 @@ func (s *Service) commit(ctx context.Context, id string, entry subscription, eve
 
 // Keep one durable unit of work per mount, with event indexes for the log.
 type scanTarget struct {
+	repair  bool
 	changes domain.ScanChanges
 	events  map[int]bool
 	taskID  int

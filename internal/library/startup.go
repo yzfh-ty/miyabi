@@ -21,7 +21,7 @@ func (s *Service) InitializeScans(ctx context.Context) error {
 		root, err := s.localScanRoot()
 		if err == nil {
 			source := domain.LibrarySource{AccountID: domain.LocalAccountID, Directory: domain.LibraryDirectory{ID: root, Name: embyLocalDirectoryName, Path: root}}
-			localErr = s.initializeSource(ctx, source, true, false)
+			_, localErr = s.initializeSource(ctx, source, true, false)
 		} else if !os.IsNotExist(err) {
 			localErr = err
 		}
@@ -30,11 +30,11 @@ func (s *Service) InitializeScans(ctx context.Context) error {
 	return errors.Join(localErr, err)
 }
 
-func (s *Service) initializeSource(ctx context.Context, source domain.LibrarySource, metadataOnly, incremental bool) error {
+func (s *Service) initializeSource(ctx context.Context, source domain.LibrarySource, metadataOnly, incremental bool) (bool, error) {
 	key := "scan.initialized." + source.AccountID + "." + source.Directory.ID
 	ready, _, err := database.LoadSetting[bool](ctx, s.database, key)
 	if err != nil || ready {
-		return err
+		return false, err
 	}
 	// Adopt existing libraries on upgrade, including a pending or interrupted
 	// scan. Do not widen its mode, reset its checkpoint or bypass its retry time.
@@ -49,19 +49,19 @@ func (s *Service) initializeSource(ctx context.Context, source domain.LibrarySou
 		))
 	}).Exist(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !known {
 		known, err = s.database.File.Query().Where(database.LibraryFiles(source)).Exist(ctx)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	if !known {
 		_, err = s.enqueueScanWith(ctx, source, false, metadataOnly, incremental, source.AccountID != domain.LocalAccountID, task.StatusQueued, task.StatusRunning)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return database.SaveSetting(ctx, s.database, key, true)
+	return !known, database.SaveSetting(ctx, s.database, key, true)
 }

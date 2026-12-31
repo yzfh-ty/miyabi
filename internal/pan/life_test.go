@@ -98,3 +98,28 @@ func TestLifeEventFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestLifeHistoryGapOnlyAfterExhaustingHistory(t *testing.T) {
+	ctx := t.Context()
+	client := NewLifeClient()
+	defer client.Close()
+	for _, tc := range []struct {
+		body   string
+		cursor LifeCursor
+		gap    bool
+		size   int
+	}{
+		{`{"count":1,"list":[{"id":8,"update_time":22,"type":2,"file_id":10}]}`, LifeCursor{Time: 10, ID: 3}, true, 1},
+		{`{"count":1,"list":[{"id":8,"update_time":22,"type":2,"file_id":10}]}`, LifeCursor{Time: 10}, false, 1},
+		{`{"count":0,"list":[]}`, LifeCursor{Time: 10, ID: 3}, true, 0},
+		{`{"count":1,"list":[{"id":3,"update_time":10,"type":2,"file_id":10}]}`, LifeCursor{Time: 10, ID: 3}, false, 0},
+	} {
+		client.http.SetTransport(offlineRoundTrip(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"state":true,"data":` + tc.body + "}")), Request: req}, nil
+		}))
+		events, err := client.LifeEvents(ctx, "fixture=monitor", tc.cursor)
+		if len(events) != tc.size || errors.Is(err, ErrLifeHistoryGap) != tc.gap || (!tc.gap && err != nil) {
+			t.Fatalf("events=%d gap=%v err=%v", len(events), tc.gap, err)
+		}
+	}
+}

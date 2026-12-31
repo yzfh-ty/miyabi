@@ -14,6 +14,7 @@ import { notifyScanTask } from '@/features/tasks/task-toast'
 vi.mock('@/api/library', () => ({
   useRescrapeLibraryMovie: vi.fn(),
   useSetMovieFavorite: () => ({ mutate: vi.fn(), isPending: false }),
+  useIncrementalSync: () => ({ mutate: vi.fn(), isPending: false }),
   useStartLibraryScan: vi.fn(),
   useLibraryPending: () => ({ data: { count: 0 } }),
   useFailedRescrapeCount: () => ({ data: { count: 3 }, isPending: false }),
@@ -104,9 +105,15 @@ function submission(action: 'rescrape' | 'scan' | 'rebuild') {
     </QueryClientProvider>
   )
   const controls = elements(tree)
-  const submit = action === 'rebuild'
-    ? controls.find(element => element.props.confirmLabel === '重建媒体库')?.props.onConfirm
-    : controls.find(element => typeof element.props.onClick === 'function')?.props.onClick
+  const submit =
+    action === 'rebuild'
+      ? controls.find(element => element.props.confirmLabel === '重建媒体库')?.props.onConfirm
+      : controls.find(
+          element =>
+            typeof element.props.onClick === 'function' &&
+            (action !== 'scan' ||
+              Children.toArray(element.props.children as ReactNode).includes('扫描并修复'))
+        )?.props.onClick
   if (typeof submit !== 'function') throw new Error(`Missing ${action} control`)
   submit()
   expect(mutate).toHaveBeenCalledExactlyOnceWith(

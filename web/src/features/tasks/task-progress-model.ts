@@ -59,6 +59,7 @@ export function scanTitle(task: ScanTask, fallbackCode?: string) {
   if (task.movie_id) return task.code ?? '重新刮削'
   if (task.bulk_rescrape) return '批量重新刮削'
   const name = task.source.directory.name || '媒体库'
+  if (task.event_sync) return name + ' · 增量同步'
   return task.rebuild ? `${name} · 重建` : name
 }
 

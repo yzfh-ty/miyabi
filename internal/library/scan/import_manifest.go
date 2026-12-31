@@ -12,6 +12,7 @@ import (
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/export"
+	"github.com/ppxb/miyabi/internal/pan"
 )
 
 // Track only files published by this importer. User-supplied sidecars remain in place.
@@ -19,11 +20,15 @@ type importFile struct {
 	ID       string
 	Size     int64
 	Modified int64
+	SHA1     string `json:"sha1,omitempty"`
 }
 type importFiles map[string]importFile
 
 func (r *scanRun) finishImport(ctx context.Context, cfg export.Config, base, key string, old, current importFiles) error {
-	if r.payload.Changes != nil {
+	if r.discoverOnly() {
+		// Discovery can skip indexed subtrees. Absence is not proof of deletion.
+		r.payload.CleanupDeferred = true
+	} else if r.payload.Changes != nil {
 		// A confirmed provider deletion must not require three full listings.
 		r.payload.CleanupDeferred = false
 	} else if err := r.checkCleanup(ctx); err != nil {
@@ -76,6 +81,15 @@ func (r *scanRun) finishImport(ctx context.Context, cfg export.Config, base, key
 				}
 				if !info.Mode().IsRegular() || info.Size() != record.Size || info.ModTime().UnixNano() != record.Modified {
 					continue
+				}
+				if record.SHA1 != "" {
+					data, err := os.ReadFile(real)
+					if err != nil {
+						return err
+					}
+					if !strings.EqualFold(pan.SHA1(data), record.SHA1) {
+						continue
+					}
 				}
 				trash := filepath.Join(filepath.Dir(cfg.EmbyDir), ".miyabi-trash", r.payload.ScanID, base, rel)
 				if err := os.MkdirAll(filepath.Dir(trash), 0755); err != nil {

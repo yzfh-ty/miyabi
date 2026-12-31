@@ -11,6 +11,7 @@ import (
 
 type LifeManager interface {
 	Status(context.Context) (life.Status, error)
+	SyncNow(context.Context) (life.SyncResult, error)
 	SetMinutes(context.Context, int) error
 	Disable(context.Context, string) error
 	Begin(context.Context, string) (drive.LoginSession, error)

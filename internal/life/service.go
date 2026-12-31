@@ -15,6 +15,7 @@ import (
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/syncx"
 )
 
 const settingsKey = "monitor.115.life"
@@ -35,11 +36,12 @@ type Status struct {
 }
 
 type subscription struct {
-	Cookie    string
-	Cursor    pan.LifeCursor
-	LastCheck int64
-	RetryAt   int64
-	Error     string
+	NeedsRepair bool
+	Cookie      string
+	Cursor      pan.LifeCursor
+	LastCheck   int64
+	RetryAt     int64
+	Error       string
 }
 
 type config struct {
@@ -71,6 +73,7 @@ type Service struct {
 	sources  func(context.Context) ([]domain.LibrarySource, error)
 	open     func(context.Context, domain.LibrarySource) (drive.Session, error)
 	enqueue  func(context.Context, *ent.Tx, domain.LibrarySource, *domain.ScanChanges) (int, bool, error)
+	pollLock syncx.ContextLock
 	mu       sync.Mutex
 	sessions map[string]*qrSession
 	wake     chan struct{}
@@ -134,6 +137,18 @@ func (s *Service) mounted(ctx context.Context) (mounts, error) {
 	return result, nil
 }
 
+func (s *Service) MonitoredAccounts(ctx context.Context) (map[string]bool, error) {
+	cfg, err := s.load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]bool, len(cfg.Accounts))
+	for id, entry := range cfg.Accounts {
+		result[id] = entry.Cookie != ""
+	}
+	return result, nil
+}
+
 func (s *Service) Status(ctx context.Context) (Status, error) {
 	roots, err := s.mounted(ctx)
 	if err != nil {
@@ -186,7 +201,9 @@ func (s *Service) Disable(ctx context.Context, id string) error {
 	}
 	delete(s.sessions, id)
 	_, active := cfg.Accounts[id]
-	delete(cfg.Accounts, id)
+	if active {
+		cfg.Accounts[id] = subscription{NeedsRepair: true}
+	}
 	if err := s.save(ctx, cfg); err != nil {
 		return err
 	}

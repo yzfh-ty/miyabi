@@ -71,6 +71,11 @@ func manifestKey(source domain.LibrarySource, root string) string {
 	return "pan.import.files." + filepath.Join("已刮削", source.AccountID, source.Directory.ID) + "." + root
 }
 
+func (r *scanRun) discoverOnly() bool {
+	p := r.payload
+	return p.Incremental && !p.Rebuild && p.TargetID == "" && p.Changes == nil
+}
+
 func (r *scanRun) importPrescraped(ctx context.Context) error {
 	if err := r.scanner.importLock.Lock(ctx); err != nil {
 		return err
@@ -103,6 +108,13 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 	old, _, err := database.LoadSetting[importFiles](ctx, r.scanner.db, key)
 	if err != nil {
 		return err
+	}
+	var knownFolders map[string]string
+	if r.discoverOnly() {
+		knownFolders, _, err = database.LoadSetting[map[string]string](ctx, r.scanner.db, database.FolderIndexKey(source))
+		if err != nil {
+			return err
+		}
 	}
 	currentFiles := importFiles{}
 	dirs := []Directory{{ID: source.Directory.ID, Path: ""}}
@@ -157,12 +169,17 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 		seen[dir.ID] = true
 	}
 	var failed []error
-	r.payload.Scan = domain.ScanProgress{Stage: "scanning"}
+	r.payload.Scan = domain.ScanProgress{Stage: "scanning", DirectoriesDiscovered: len(dirs)}
 	for len(dirs) > 0 {
 		dir := dirs[0]
 		dirs = dirs[1:]
 		if err := r.checkpoint(ctx); err != nil {
 			return err
+		}
+		cloudPath := filepath.ToSlash(filepath.Join(source.Directory.Path, dir.Path))
+		if dir.ID != source.Directory.ID && knownFolders[dir.ID] == cloudPath && cloudPath != "" {
+			r.payload.Scan.DirectoriesSkipped++
+			continue
 		}
 		entries, err := drive.DirectoryEntries(ctx, r.session, dir.ID)
 		if errors.Is(err, drive.ErrDirectoryIncomplete) {
@@ -174,7 +191,8 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		r.rememberFolder(dir.ID, filepath.ToSlash(filepath.Join(source.Directory.Path, dir.Path)))
+		r.rememberFolder(dir.ID, cloudPath)
+		r.payload.Scan.DirectoriesScanned++
 		if dir.Shallow {
 			entries = changedEntries(entries, r.payload.Changes.Folders[dir.ID].Files)
 		}
@@ -187,6 +205,7 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 			if item.IsDirectory {
 				if !seen[item.ID] {
 					seen[item.ID] = true
+					r.payload.Scan.DirectoriesDiscovered++
 					dirs = append(dirs, Directory{ID: item.ID, Path: filepath.Join(dir.Path, item.Name)})
 				}
 				continue
@@ -229,14 +248,37 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 			} else if err != nil {
 				return err
 			} else if previous, ok := old[filepath.Join(dir.Path, entry.Name)]; ok && info.Mode().IsRegular() {
-				currentFiles[filepath.Join(dir.Path, entry.Name)] = previous
+				rel := filepath.Join(dir.Path, entry.Name)
+				currentFiles[rel] = previous
+				if previous.Size != info.Size() || previous.Modified != info.ModTime().UnixNano() {
+					continue
+				}
+				if previous.SHA1 == "" {
+					if info.Size() > 64<<20 || entry.SHA1 == "" {
+						continue
+					}
+					// Legacy records only stored size and mtime. Compare with the local
+					// copy once instead of downloading all artwork after an upgrade.
+					content, err := os.ReadFile(filepath.Join(local, entry.Name))
+					if err != nil {
+						return err
+					}
+					if !strings.EqualFold(pan.SHA1(content), entry.SHA1) {
+						continue
+					}
+					previous.SHA1 = entry.SHA1
+					currentFiles[rel] = previous
+				}
+				if previous.ID != entry.ID || previous.Size != entry.Size || entry.SHA1 != "" && !strings.EqualFold(entry.SHA1, previous.SHA1) {
+					pending = append(pending, entry)
+				}
 			} else if !info.Mode().IsRegular() {
 				return errors.New("侧车文件目标不是普通文件")
 			}
 		}
 		for _, entry := range pending {
 			rel := filepath.Join(dir.Path, entry.Name)
-			mark, err := r.downloadSidecar(ctx, cfg, filepath.Join(local, entry.Name), entry)
+			mark, err := r.downloadSidecar(ctx, cfg, filepath.Join(local, entry.Name), entry, currentFiles[rel])
 			if err != nil {
 				if pan.LimitDelay(err) > 0 {
 					return err
@@ -244,8 +286,10 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 				failed = append(failed, fmt.Errorf("网盘侧车下载失败 %s: %w", rel, err))
 				continue
 			}
-			currentFiles[rel] = mark
-			changed = true
+			if mark.ID != "" {
+				currentFiles[rel] = mark
+				changed = true
+			}
 		}
 
 		err = r.scanner.exportMgr.WithConfig(func(current export.Config) error {
@@ -265,7 +309,7 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 						return err
 					}
 					name := importName(v.Name, v.ID, stems)
-					if err := writeImportFile(filepath.Join(local, name), export.STRMContent(current.PublicURL, domain.FileReference(source.AccountID, v.ID), current.STRMToken), false); err != nil {
+					if err := writeImportFile(filepath.Join(local, name), export.STRMContent(current.PublicURL, domain.FileReference(source.AccountID, v.ID), current.STRMToken)); err != nil {
 						return err
 					}
 					info, err := os.Stat(filepath.Join(local, name))
@@ -273,7 +317,7 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 						return err
 					}
 					rel := filepath.Join(dir.Path, name)
-					currentFiles[rel] = importFile{v.ID, info.Size(), info.ModTime().UnixNano()}
+					currentFiles[rel] = importFile{ID: v.ID, Size: info.Size(), Modified: info.ModTime().UnixNano()}
 					if old[rel] != currentFiles[rel] {
 						changed = true
 					}
@@ -288,10 +332,12 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 			return err
 		}
 		r.payload.Scan.VideoFiles += len(videos)
-		r.payload.Scan.DirectoriesScanned++
 	}
 	if len(failed) > 0 {
 		r.payload.DirectoryRetried = true
+		// Do not mark an incomplete subtree discovered: its next attempt
+		// must revisit all ancestors to reach the failed sidecar.
+		r.folderPaths = nil
 	}
 	if r.payload.Changes != nil {
 		retainUnchanged(old, currentFiles, r.payload.Changes)
@@ -315,7 +361,7 @@ func preserveLocalImport(u *ent.FileUpsert) {
 	u.Set(file.FieldSidecarSignature, sql.Expr(sameSource+file.FieldSidecarSignature+" ELSE '' END"))
 }
 
-func (r *scanRun) downloadSidecar(ctx context.Context, cfg export.Config, name string, item pan.File) (mark importFile, err error) {
+func (r *scanRun) downloadSidecar(ctx context.Context, cfg export.Config, name string, item pan.File, previous importFile) (mark importFile, err error) {
 	body, err := r.session.Read(ctx, item.PickCode, 64<<20)
 	if err != nil {
 		return mark, err
@@ -328,14 +374,30 @@ func (r *scanRun) downloadSidecar(ctx context.Context, cfg export.Config, name s
 			return errors.New("导出设置已变更")
 		}
 		return r.session.WithSource(ctx, func() error {
-			if err := writeImportFile(name, body, true); err != nil {
+			// Recheck ownership after the network read. Preserve local edits.
+			before, statErr := os.Lstat(name)
+			if statErr == nil {
+				if !before.Mode().IsRegular() || previous.ID == "" || before.Size() != previous.Size || before.ModTime().UnixNano() != previous.Modified {
+					return nil
+				}
+				local, err := os.ReadFile(name)
+				if err != nil {
+					return err
+				}
+				if !strings.EqualFold(pan.SHA1(local), previous.SHA1) {
+					return nil
+				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return statErr
+			}
+			if err := writeImportFile(name, body); err != nil {
 				return err
 			}
 			info, err := os.Lstat(name)
 			if err != nil {
 				return err
 			}
-			mark = importFile{item.ID, info.Size(), info.ModTime().UnixNano()}
+			mark = importFile{ID: item.ID, Size: info.Size(), Modified: info.ModTime().UnixNano(), SHA1: pan.SHA1(body)}
 			return nil
 		})
 	})
@@ -363,14 +425,11 @@ func prepareImportDir(root, rel string) error {
 	return nil
 }
 
-func writeImportFile(path string, body []byte, keep bool) error {
+func writeImportFile(path string, body []byte) error {
 	info, err := os.Lstat(path)
 	if err == nil {
 		if !info.Mode().IsRegular() {
 			return errors.New("导出目标不是普通文件")
-		}
-		if keep {
-			return nil
 		}
 		old, err := os.ReadFile(path)
 		if err != nil {

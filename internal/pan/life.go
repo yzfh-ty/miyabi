@@ -105,6 +105,10 @@ func (client *Client) LifeAccount(ctx context.Context, cookie string) (Account, 
 	return Account{ID: id.String(), Name: result.Data.Name, Avatar: result.Data.Face}, nil
 }
 
+// ErrLifeHistoryGap means the retained history ended before the saved cursor.
+// The caller must commit a repair job together with the new cursor.
+var ErrLifeHistoryGap = errors.New("115 事件历史未覆盖上次同步位置")
+
 type LifeCursor struct {
 	Time int64
 	ID   int64
@@ -139,6 +143,7 @@ func (c *Client) fetchLifeEvents(ctx context.Context, cookie string, after LifeC
 	}
 	var events []LifeEvent
 	seen := map[int64]bool{}
+	var historyErr error
 	for offset := 0; ; {
 		if offset > 0 {
 			timer := time.NewTimer(5 * time.Second)
@@ -208,7 +213,14 @@ func (c *Client) fetchLifeEvents(ctx context.Context, cookie string, after LifeC
 			}
 		}
 		offset += len(reply.Data.List)
-		if finished || int64(offset) >= count {
+		if finished {
+			break
+		}
+		if int64(offset) >= count {
+			// A timestamp-only cursor marks the start of a new subscription.
+			if after.ID != 0 {
+				historyErr = ErrLifeHistoryGap
+			}
 			break
 		}
 		if len(reply.Data.List) == 0 {
@@ -219,5 +231,5 @@ func (c *Client) fetchLifeEvents(ctx context.Context, cookie string, after LifeC
 	slices.SortFunc(events, func(a, b LifeEvent) int {
 		return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
 	})
-	return events, nil
+	return events, historyErr
 }

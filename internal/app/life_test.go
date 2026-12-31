@@ -14,6 +14,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/library"
 	"github.com/ppxb/miyabi/internal/life"
@@ -597,5 +598,275 @@ func TestLifeMoveNestedFolderOutOfMount(t *testing.T) {
 	}
 	if f.store.Client.File.Query().CountX(ctx) != 0 {
 		t.Fatal("stale index after subtree moved out")
+	}
+}
+
+func TestSyncNowTargetsOnlyChangedFolderAndRecoversGap(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	if result, err := svc.SyncNow(ctx); err != nil || result.Disabled != 1 || len(client.cursors) != 0 {
+		t.Fatalf("disabled: %+v %v", result, err)
+	}
+	authorizeLife(t, svc, client.accountID)
+	f.drive.addDirectory("31", "30", "Film")
+	f.drive.addDirectory("32", "30", "Untouched")
+	f.drive.addFile("303", "31", "Film.mp4", 1, []byte("v"))
+	f.drive.addFile("304", "31", "Film.nfo", 3, []byte("old"))
+	f.drive.addFile("305", "32", "Other.mp4", 1, []byte("v"))
+	var listed []string
+	stubOf(t, f.driveService).list = func(ctx context.Context, token, id string, offset, limit int) (pan.FilePage, error) {
+		listed = append(listed, id)
+		return f.drive.List(ctx, token, id, offset, limit)
+	}
+	if result, err := svc.SyncNow(ctx); err != nil || result.Checked != 1 || result.Changed != 0 || len(f.runQueue(t)) != 0 || len(listed) != 0 {
+		t.Fatal("idle poll touched library", result, err)
+	}
+	client.events = []pan.LifeEvent{{Type: 2, FileID: "303", ParentID: "31", FileName: "Film.mp4", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 42}}}
+	if result, err := svc.SyncNow(ctx); err != nil || result.Changed != 1 || result.Repairs != 0 {
+		t.Fatal(result, err)
+	}
+	if jobs := f.runQueue(t); len(jobs) != 1 || fmt.Sprint(listed) != "[31]" {
+		t.Fatalf("listed %v; jobs %d", listed, len(jobs))
+	}
+	if docs, err := f.library.ListTasks(ctx); err != nil || len(docs) != 1 || !docs[0].EventSync {
+		t.Fatal("event workflow not identified", err)
+	}
+	client.events = nil
+	client.err = pan.ErrLifeHistoryGap
+	if result, err := svc.SyncNow(ctx); err != nil || result.Repairs != 1 || result.Changed != 0 {
+		t.Fatal(result, err)
+	}
+	client.err = nil
+	if result, err := svc.SyncNow(ctx); err != nil || result.Repairs != 0 || client.cursors[len(client.cursors)-1].ID != 0 {
+		t.Fatal("gap was not reset", result, err)
+	}
+	if jobs := f.runQueue(t); len(jobs) != 1 || fmt.Sprint(listed) != "[31 30 31 32]" {
+		t.Fatalf("repair %v", listed)
+	}
+	if err := f.tasks.SetLibraryPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	before := len(client.cursors)
+	if _, err := svc.SyncNow(ctx); !domain.IsKind(err, domain.KindConflict) || len(client.cursors) != before {
+		t.Fatal("pause bypassed", err)
+	}
+}
+
+func TestPrescrapedDiscoveryAndExplicitRepair(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	f.drive.addDirectory("31", "30", "Film")
+	f.drive.addFile("301", "31", "Film.mp4", 1, []byte("v"))
+	f.drive.addFile("302", "31", "Film.nfo", 3, []byte("one"))
+	f.drive.addFile("303", "31", "poster.jpg", 3, []byte("img"))
+	mounts, err := f.driveService.Mounts(ctx)
+	if err != nil || len(mounts) != 1 {
+		t.Fatal(err)
+	}
+	run := func() {
+		t.Helper()
+		if jobs := f.runQueue(t); len(jobs) != 1 {
+			t.Fatalf("jobs %d", len(jobs))
+		}
+		records := f.tasksOfType(t, "scan")
+		if records[len(records)-1].Status != "done" {
+			t.Fatal("scan failed")
+		}
+	}
+	if _, err := f.library.StartTraversal(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	var listed []string
+	stubOf(t, f.driveService).list = func(ctx context.Context, token, id string, offset, limit int) (pan.FilePage, error) {
+		listed = append(listed, id)
+		return f.drive.List(ctx, token, id, offset, limit)
+	}
+	f.drive.addDirectory("32", "30", "New")
+	f.drive.addFile("304", "32", "Other.mp4", 1, []byte("v"))
+	if _, err := f.library.EnqueueCatalogSync(ctx, mounts[0]); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if fmt.Sprint(listed) != "[30 32]" || f.store.Client.File.Query().CountX(ctx) != 2 {
+		t.Fatal("discovery rescanned or pruned indexed files", listed)
+	}
+	dir := filepath.Join(f.embyDir, "Imported", "Film")
+	check := func(name, want string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s got %q: %v", name, data, err)
+		}
+	}
+	check("Film.nfo", "one")
+	authorizeLife(t, svc, client.accountID)
+	client.events = []pan.LifeEvent{{Type: 2, FileID: "302", ParentID: "31", FileName: "Film.nfo", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 5}}}
+	f.drive.addFile("302", "31", "Film.nfo", 3, []byte("two"))
+	if _, err := svc.SyncNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	check("Film.nfo", "two")
+	if err := os.WriteFile(filepath.Join(dir, "Film.nfo"), []byte("custom"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.drive.addFile("302", "31", "Film.nfo", 3, []byte("new"))
+	for _, name := range []string{"poster.jpg", "Film.strm"} {
+		if err := os.Rename(filepath.Join(dir, name), filepath.Join(dir, name+".saved")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.library.StartTraversal(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	check("Film.nfo", "custom")
+	check("poster.jpg", "img")
+	if _, err := os.Stat(filepath.Join(dir, "Film.strm")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.library.StartTraversal(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	check("Film.nfo", "custom")
+}
+
+func TestGapRepairIgnoresStartedScansAndCannotBeNarrowed(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	authorizeLife(t, svc, client.accountID)
+	first, err := f.library.StartTraversal(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := f.store.Client.Task
+	partial, err := tasks.DecodePayload[domain.ScanPayload](db.GetX(ctx, first.ID).Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial.ScanID = "interrupted"
+	partial.Scan.Stage = "scanning"
+	body, err := tasks.EncodePayload(partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.UpdateOneID(first.ID).SetPayload(body).ExecX(ctx)
+	client.err = pan.ErrLifeHistoryGap
+	for range 2 {
+		res, err := svc.SyncNow(ctx)
+		if err != nil || res.Repairs != 1 {
+			t.Fatal(res, err)
+		}
+	}
+	records := f.tasksOfType(t, "scan")
+	if len(records) != 2 {
+		t.Fatalf("expected prior scan and one fresh repair, got %d", len(records))
+	}
+	if _, err := f.library.EnqueueCatalogSync(ctx, partial.Source, task.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	for i, record := range records {
+		after, err := tasks.DecodePayload[domain.ScanPayload](db.GetX(ctx, record.ID).Payload)
+		if err != nil || !after.Recursive || after.FolderCatalog || after.Incremental || i == 0 && after.ScanID != "interrupted" {
+			t.Fatalf("scan changed: %v %+v", err, after)
+		}
+	}
+}
+
+func TestPrescrapedDiscoveryRetriesMissingSidecars(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := importedEvents(t)
+	f.drive.addDirectory("31", "30", "Group")
+	f.drive.addDirectory("32", "31", "Film")
+	f.drive.addFile("301", "32", "Film.mp4", 1, []byte("v"))
+	f.drive.addFile("302", "32", "Film.nfo", 3, []byte("nfo"))
+	mounts, err := f.driveService.Mounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := stubOf(t, f.driveService)
+	stub.readMetadata = func(context.Context, string, string, int64) ([]byte, error) {
+		return nil, errors.New("temporary read failure")
+	}
+	info, err := f.library.EnqueueCatalogSync(ctx, mounts[0], task.StatusQueued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if f.store.Client.Task.GetX(ctx, info.ID).Status != task.StatusFailed {
+		t.Fatal("failed download was hidden")
+	}
+	stub.readMetadata = f.drive.ReadMetadata
+	if _, err := f.library.RetryTask(ctx, info.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if f.store.Client.Task.GetX(ctx, info.ID).Status != task.StatusDone {
+		t.Fatal("retry failed")
+	}
+	data, err := os.ReadFile(filepath.Join(f.embyDir, "Imported/Group/Film/Film.nfo"))
+	if err != nil || string(data) != "nfo" {
+		t.Fatal("retry skipped nested sidecar", err)
+	}
+}
+
+func TestMonitoredSourceSaveSkipsDiscovery(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	authorizeLife(t, svc, client.accountID)
+	lib := library.New(f.store.Client, f.driveService, f.tasks, f.images, library.Options{Sources: f.driveService.Mounts, ExportManager: export.NewManager(export.Config{EmbyDir: f.embyDir, PublicURL: "http://localhost:8080"})})
+	lib.SetEventMonitor(svc.MonitoredAccounts)
+	if n, err := lib.StartIncrementalSync(ctx); err != nil || n != 1 {
+		t.Fatal("missing initial discovery", n, err)
+	}
+	if n, err := lib.StartIncrementalSync(ctx); err != nil || n != 0 {
+		t.Fatal("redundant discovery", n, err)
+	}
+	if len(f.tasksOfType(t, "scan")) != 1 {
+		t.Fatal("extra task")
+	}
+}
+
+func TestGapKeepsConfirmedDeletionsAndCursorAtomic(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	f.drive.addDirectory("31", "30", "Film")
+	f.drive.addFile("301", "31", "Film.mp4", 1, []byte("v"))
+	authorizeLife(t, svc, client.accountID)
+	if _, err := f.library.StartTraversal(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	f.drive.files = map[string]pan.File{}
+	client.err = pan.ErrLifeHistoryGap
+	client.events = []pan.LifeEvent{{Type: 22, FileID: "301", ParentID: "31", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 45}}}
+	failure := errors.New("could not enqueue repair")
+	broken := life.New(f.store.Client, client, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), f.driveService.Mounts, f.driveService.OpenSource, func(ctx context.Context, tx *ent.Tx, source domain.LibrarySource, changes *domain.ScanChanges) (int, bool, error) {
+		if changes == nil {
+			return 0, false, failure
+		}
+		return f.library.EnqueueEventScan(ctx, tx, source, changes)
+	})
+	if _, err := broken.SyncNow(ctx); !errors.Is(err, failure) || len(f.runQueue(t)) != 0 {
+		t.Fatal("partial gap was committed", err)
+	}
+	result, err := svc.SyncNow(ctx)
+	if err != nil || result.Repairs != 1 || client.cursors[0] != client.cursors[1] {
+		t.Fatal("cursor advanced before repair", result, err)
+	}
+	f.runQueue(t)
+	if f.store.Client.File.Query().CountX(ctx) != 0 {
+		t.Fatal("confirmed deletion deferred by full-scan threshold")
+	}
+	if _, err := os.Stat(filepath.Join(f.embyDir, "Imported/Film/Film.strm")); !os.IsNotExist(err) {
+		t.Fatal("stale STRM after repair", err)
+	}
+	client.err = nil
+	client.events = nil
+	result, err = svc.SyncNow(ctx)
+	if err != nil || result.Repairs != 0 || client.cursors[2].ID != 45 {
+		t.Fatal("cursor not committed", result, err)
 	}
 }

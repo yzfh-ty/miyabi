@@ -131,19 +131,20 @@ type FilterOptions struct {
 }
 
 type Service struct {
-	database     *ent.Client
-	drive        *drive.Drive
-	tasks        *tasks.Service
-	scanner      *scan.Scanner
-	localScanner *scan.LocalScanner
-	exportMgr    *export.Manager
-	sources      func(context.Context) ([]domain.LibrarySource, error)
-	localSources func(context.Context) ([]domain.LocalScanTarget, error)
-	listingOnce  sync.Once
-	counts       *ttlcache.Cache[string, listingCountEntry]
-	countGroup   singleflight.Group
-	filterGroup  singleflight.Group
-	filterCache  *ttlcache.Cache[string, FilterOptions]
+	database          *ent.Client
+	drive             *drive.Drive
+	tasks             *tasks.Service
+	scanner           *scan.Scanner
+	localScanner      *scan.LocalScanner
+	exportMgr         *export.Manager
+	sources           func(context.Context) ([]domain.LibrarySource, error)
+	localSources      func(context.Context) ([]domain.LocalScanTarget, error)
+	monitoredAccounts func(context.Context) (map[string]bool, error)
+	listingOnce       sync.Once
+	counts            *ttlcache.Cache[string, listingCountEntry]
+	countGroup        singleflight.Group
+	filterGroup       singleflight.Group
+	filterCache       *ttlcache.Cache[string, FilterOptions]
 }
 
 type Options struct {
@@ -183,22 +184,22 @@ func New(database *ent.Client, d *drive.Drive, tasks *tasks.Service, images *med
 	return svc
 }
 
-// StartScan queues a cloud catalog scan: the root listing creates movie
-// folders, while their file contents are resolved later.
+// StartScan preserves catalog discovery for existing integrations.
 func (s *Service) StartScan(ctx context.Context) (domain.TaskInfo, error) {
-	info, queued, err := s.enqueueAllScans(ctx, false)
-	if err != nil {
-		return domain.TaskInfo{}, err
-	}
-	if !queued {
-		return domain.TaskInfo{}, domain.E(domain.KindInvalid, "没有可扫描的存储源，请先在设置 → 存储源中添加", nil)
-	}
-	return info, nil
+	return s.startScans(ctx, false, true)
 }
 
-// StartRebuild scans the current source and refreshes every matched movie.
 func (s *Service) StartRebuild(ctx context.Context) (domain.TaskInfo, error) {
-	info, queued, err := s.enqueueAllScans(ctx, true)
+	return s.startScans(ctx, true, true)
+}
+
+// StartTraversal lists the contents of all folders, including cataloged ones.
+func (s *Service) StartTraversal(ctx context.Context, rebuild bool) (domain.TaskInfo, error) {
+	return s.startScans(ctx, rebuild, false)
+}
+
+func (s *Service) startScans(ctx context.Context, rebuild, catalog bool) (domain.TaskInfo, error) {
+	info, queued, err := s.enqueueAllScans(ctx, rebuild, catalog)
 	if err != nil {
 		return domain.TaskInfo{}, err
 	}
@@ -210,12 +211,12 @@ func (s *Service) StartRebuild(ctx context.Context) (domain.TaskInfo, error) {
 
 // enqueueAllScans queues a scan (or rebuild) for every enabled source:
 // configured local directories and enabled cloud sources. Cloud sources use the
-// root-folder catalog mode; local sources keep their local scanner. It reports
+// catalog or recursive mode; local sources keep their local scanner. It reports
 // the first queued task and whether anything is configured, so callers can
 // fall back to the single primary mount only when no sources exist. This keeps
 // multi-account and local-only setups from needlessly requiring one specific
 // 115 account to be logged in.
-func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.TaskInfo, bool, error) {
+func (s *Service) enqueueAllScans(ctx context.Context, rebuild, catalog bool) (domain.TaskInfo, bool, error) {
 	var first domain.TaskInfo
 	queued := false
 	record := func(info domain.TaskInfo, err error) error {
@@ -248,10 +249,10 @@ func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.Tas
 	for _, src := range cloud {
 		var info domain.TaskInfo
 		var err error
-		if rebuild {
-			info, err = s.EnqueueCatalogScan(ctx, src, true, task.StatusQueued, task.StatusRunning)
+		if catalog {
+			info, err = s.EnqueueCatalogScan(ctx, src, rebuild, task.StatusQueued, task.StatusRunning)
 		} else {
-			info, err = s.EnqueueCatalogScan(ctx, src, false, task.StatusQueued, task.StatusRunning)
+			info, err = s.enqueueTraversal(ctx, src, rebuild)
 		}
 		if err := record(info, err); err != nil {
 			return first, queued, err
@@ -349,19 +350,30 @@ func (s *Service) enqueueTarget(ctx context.Context, tx *ent.Tx, payload domain.
 	if err != nil {
 		return 0, err
 	}
+	s.wakeScanAfterCommit(tx)
+	return taskRecord.ID, nil
+}
+
+func (s *Service) wakeScanAfterCommit(tx *ent.Tx) {
 	tx.OnCommit(func(next ent.Committer) ent.Committer {
 		return ent.CommitFunc(func(ctx context.Context, tx *ent.Tx) error {
 			if err := next.Commit(ctx, tx); err != nil {
 				return err
 			}
+			s.tasks.NotifyUI()
 			s.tasks.WakePool(tasks.KindScan)
 			return nil
 		})
 	})
-	return taskRecord.ID, nil
 }
 
-// StartIncrementalSync queues an incremental scan for every enabled source.
+// SetEventMonitor wires the account subscription lookup before workers start.
+func (s *Service) SetEventMonitor(monitored func(context.Context) (map[string]bool, error)) {
+	s.monitoredAccounts = monitored
+}
+
+// StartIncrementalSync initializes monitored sources once; the event feed
+// handles later changes without rediscovering those directories.
 // A source that fails to queue does not stop the others; all failures are
 // joined into the returned error.
 func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
@@ -371,10 +383,22 @@ func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
 func (s *Service) syncSources(ctx context.Context, startup bool) (int, error) {
 	started := 0
 	var errs []error
+	var monitored map[string]bool
+	if !startup && s.monitoredAccounts != nil {
+		var err error
+		monitored, err = s.monitoredAccounts(ctx)
+		if err != nil {
+			return 0, err
+		}
+	}
 	enqueue := func(source domain.LibrarySource, metadataOnly bool) {
 		var err error
-		if startup {
-			err = s.initializeSource(ctx, source, metadataOnly, true)
+		if startup || monitored[source.AccountID] && (source.Provider == drive.Provider115 || source.Provider == "") {
+			var initialized bool
+			initialized, err = s.initializeSource(ctx, source, metadataOnly, true)
+			if err == nil && !initialized {
+				return
+			}
 		} else if source.AccountID == domain.LocalAccountID {
 			_, err = s.EnqueueSyncMode(ctx, source, metadataOnly)
 		} else {

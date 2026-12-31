@@ -297,7 +297,7 @@ func scanTaskInfo(record *ent.Task) (domain.TaskInfo, error) {
 
 func scanTaskInfoFrom(record *ent.Task, payload domain.ScanPayload) domain.TaskInfo {
 	return domain.TaskInfo{
-		Rebuild: payload.Rebuild, BulkRescrape: payload.BulkRescrape, MovieID: payload.MovieID, Code: payload.Code,
+		EventSync: payload.Changes != nil, Rebuild: payload.Rebuild, BulkRescrape: payload.BulkRescrape, MovieID: payload.MovieID, Code: payload.Code,
 		ID: record.ID, Type: record.Type, Status: string(record.Status), Progress: record.Progress,
 		Error: record.Error, CanRetry: record.Status == task.StatusFailed, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
 		RetryAt: record.RetryAt, RetryCount: record.RetryCount,
@@ -319,6 +319,7 @@ func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source doma
 			selector.Where(sql.And(
 				sql.Not(sqljson.HasKey(task.FieldPayload, sqljson.Path("movie_id"))),
 				sql.Not(sqljson.HasKey(task.FieldPayload, sqljson.Path("target_id"))),
+				sql.Not(sqljson.HasKey(task.FieldPayload, sqljson.Path("bulk_rescrape"))),
 				sql.Not(sqljson.HasKey(task.FieldPayload, sqljson.Path("changes"))),
 				sqljson.ValueEQ(task.FieldPayload, source.AccountID, sqljson.Path("source", "account_id")),
 				sqljson.ValueEQ(task.FieldPayload, source.Directory.ID, sqljson.Path("source", "directory", "id")),
@@ -337,6 +338,10 @@ func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source doma
 		// cannot satisfy a new scan request.
 		if existing.Scan.Stage == "done" {
 			continue
+		}
+		if existing.Recursive && folderCatalog && existing.MetadataOnly == metadataOnly {
+			// A pending recursive repair already covers a catalog request.
+			return record, nil
 		}
 		if record.Status != task.StatusQueued {
 			if existing.FolderCatalog == folderCatalog && existing.MetadataOnly == metadataOnly &&

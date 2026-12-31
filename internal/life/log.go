@@ -27,6 +27,9 @@ func (s *Service) logPoll(ctx context.Context, roots []domain.LibrarySource, eve
 		target := changes[source.Directory.ID]
 		if target != nil {
 			message := "扫描任务已入队"
+			if target.repair {
+				message = "115 事件记录存在缺口，已安排补偿扫描"
+			}
 			if target.reused {
 				message = "已复用排队中的扫描任务"
 				reused++

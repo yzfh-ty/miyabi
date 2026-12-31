@@ -6,6 +6,7 @@ import { useRebuildActorIdentities } from '@/api/actors'
 import { describeApiError } from '@/api/client'
 import {
   useFailedRescrapeCount,
+  useIncrementalSync,
   useLibraryPending,
   useRescrapeFailedMovies,
   useStartLibraryScan
@@ -25,6 +26,7 @@ export function MediaSyncSection() {
   const failed = useFailedRescrapeCount()
   const rescrape = useRescrapeFailedMovies()
   const startScan = useStartLibraryScan()
+  const sync = useIncrementalSync()
   const rebuildActors = useRebuildActorIdentities()
   const [confirmLibraryOpen, setConfirmLibraryOpen] = useState(false)
   const [confirmActorsOpen, setConfirmActorsOpen] = useState(false)
@@ -37,6 +39,7 @@ export function MediaSyncSection() {
   const scanPending = startScan.isPending && startScan.variables === false
   const rebuildPending = startScan.isPending && startScan.variables === true
   const busy =
+    sync.isPending ||
     startScan.isPending ||
     rescrape.isPending ||
     rebuildActors.isPending ||
@@ -79,15 +82,54 @@ export function MediaSyncSection() {
       title="数据同步"
       description={pending.data ? `待刮削 ${pending.data.count} 部影片` : undefined}
     >
-      <SettingRow title="扫描并修复媒体库" description="发现新增文件、修复导出并重试刮削失败的影片">
+      <SettingRow
+        title="增量同步"
+        description="立即检查已开启事件监控的 115 账号，只同步变动的文件和目录"
+      >
+        <Button
+          disabled={busy || tasks.isPending || !!active?.paused}
+          onClick={() =>
+            sync.mutate(undefined, {
+              onSuccess: result => {
+                const parts: string[] = []
+                if (result.changed) parts.push(`${result.changed} 个挂载目录有变动，已安排同步`)
+                if (result.repairs)
+                  parts.push(`事件记录有缺口，已安排补扫 ${result.repairs} 个目录`)
+                if (result.checked && !result.changed && !result.repairs)
+                  parts.push('已监控目录没有新变动')
+                if (result.deferred) parts.push(`${result.deferred} 个账号等待重试`)
+                if (result.failed) parts.push(`${result.failed} 个账号查询失败，请检查事件监控`)
+                if (result.disabled) parts.push(`${result.disabled} 个账号未开启事件监控`)
+                if (!parts.length) return toast.info('请先添加 115 账号并挂载目录')
+                const message = parts.join('，')
+                if (result.failed) toast.error(message)
+                else if (result.disabled || result.deferred) toast.info(message)
+                else toast.success(message)
+              }
+            })
+          }
+        >
+          {sync.isPending || scanActive?.event_sync ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <RefreshCwIcon data-icon="inline-start" />
+          )}
+          {sync.isPending ? '检查中' : scanActive?.event_sync ? '同步中' : '增量同步'}
+        </Button>
+      </SettingRow>
+      <SettingRow
+        title="扫描并修复媒体库"
+        description="遍历已启用的存储源，补齐缺失的 STRM、NFO 和图片"
+      >
         <LibraryScanButton
           rebuild={false}
           loading={tasks.isPending}
           scanning={!!scanActive}
-          active={!!scanActive && !scanActive.rebuild}
+          active={!!scanActive && !scanActive.rebuild && !scanActive.event_sync}
           connected={connected}
           pending={scanPending}
           blocked={
+            sync.isPending ||
             bulkActive ||
             rescrape.isPending ||
             rebuildActors.isPending ||
@@ -120,7 +162,10 @@ export function MediaSyncSection() {
           {bulkActive ? '正在重新刮削' : '重新刮削失败影片'}
         </Button>
       </SettingRow>
-      <SettingRow title="重建媒体库" description="重新刮削全部影片和重建索引">
+      <SettingRow
+        title="重建媒体库"
+        description="重建索引，重新刮削普通目录并导入已刮削目录的现有资料"
+      >
         <LibraryScanButton
           rebuild
           loading={tasks.isPending}
@@ -129,6 +174,7 @@ export function MediaSyncSection() {
           connected={connected}
           pending={rebuildPending}
           blocked={
+            sync.isPending ||
             bulkActive ||
             rescrape.isPending ||
             rebuildActors.isPending ||
@@ -158,7 +204,7 @@ export function MediaSyncSection() {
           if (!rebuildPending) setConfirmLibraryOpen(open)
         }}
         title="重建媒体库？"
-        description="将重新刮削全部影片并重建索引，耗时可能较长。"
+        description="将遍历所有存储源并重建索引。普通目录会重新刮削，已刮削目录会从网盘重新核对资料。"
         confirmLabel="重建媒体库"
         pending={rebuildPending}
         onConfirm={() => submitScan(true, () => setConfirmLibraryOpen(false))}

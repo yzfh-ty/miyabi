@@ -2,6 +2,8 @@ package domain
 
 // ScanPayload describes the stored JSON payload of a library scan task.
 type ScanPayload struct {
+	// Recursive requests a fresh traversal even for cataloged folders.
+	Recursive        bool          `json:"recursive,omitempty"`
 	Changes          *ScanChanges  `json:"changes,omitempty"`
 	CleanupDeferred  bool          `json:"cleanup_deferred,omitempty"`
 	DirectoryRetried bool          `json:"directory_retried,omitempty"`

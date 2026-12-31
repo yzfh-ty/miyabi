@@ -175,6 +175,10 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	subtitlesAPI.POST("", subtitleSaveHandler(deps.Subtitles))
 	subtitlesAPI.DELETE("/:subtitleID", subtitleDeleteHandler(deps.Subtitles))
 	subtitlesAPI.GET("/:subtitleID/cues", subtitleCuesHandler(deps.Subtitles))
+	protected.POST("/library/incremental", func(c *gin.Context) {
+		result, err := deps.LifeEvents.SyncNow(c.Request.Context())
+		respond(c, result, err)
+	})
 	protected.POST("/library/scan", libraryScanHandler(deps.Library, deps.MediaServers))
 	protected.GET("/library/scrape-failed", libraryScrapeFailedCountHandler(deps.Library))
 	protected.POST("/library/scrape-failed", libraryScrapeFailedHandler(deps.Library))

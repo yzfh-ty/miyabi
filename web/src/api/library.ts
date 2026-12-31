@@ -155,12 +155,35 @@ export function useLibraryFilterOptions() {
   })
 }
 
+export type IncrementalResult = {
+  checked: number
+  changed: number
+  repairs: number
+  deferred: number
+  disabled: number
+  failed: number
+}
+
+export function useIncrementalSync() {
+  const client = useQueryClient()
+  const connected = useTaskStreamConnected()
+  return useMutation({
+    mutationFn: () => apiPost<IncrementalResult>('/api/library/incremental'),
+    meta: { errorTitle: '增量同步失败' },
+    onSuccess: () => refreshQueries(client, ...taskRefreshKeys(connected))
+  })
+}
+
 export function useStartLibraryScan() {
   const queryClient = useQueryClient()
   const streamConnected = useTaskStreamConnected()
   return useMutation({
     mutationFn: async (rebuild: boolean) =>
-      parseTask(await apiPost<unknown>(rebuild ? '/api/library/rebuild' : '/api/library/scan')),
+      parseTask(
+        await apiPost<unknown>(
+          rebuild ? '/api/library/rebuild?recursive=true' : '/api/library/scan?recursive=true'
+        )
+      ),
     onMutate: () => queryClient.getQueryData<Task[]>(taskKeys.all),
     onSuccess: (task, _rebuild, previous) => {
       cacheScanTask(queryClient, task, previous)

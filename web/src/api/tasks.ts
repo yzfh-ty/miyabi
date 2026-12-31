@@ -51,6 +51,7 @@ export type ScanTask = TaskBase & {
   code?: string
   rebuild?: boolean
   bulk_rescrape?: boolean
+  event_sync?: boolean
   source: LibrarySource
   offline_task_id?: number
   paused?: boolean

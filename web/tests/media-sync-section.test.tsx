@@ -20,6 +20,7 @@ vi.mock('react', async importOriginal => {
 
 const state = vi.hoisted(() => ({
   failedCount: 3,
+  syncMutate: vi.fn(),
   scanPending: false,
   scanVariables: undefined as boolean | undefined,
   actorPending: false,
@@ -34,6 +35,7 @@ vi.mock('@/api/library', () => ({
   useLibraryPending: () => ({ data: { count: 1 } }),
   useFailedRescrapeCount: () => ({ data: { count: state.failedCount }, isPending: false }),
   useRescrapeFailedMovies: () => ({ mutate: state.rescrapeMutate, isPending: false }),
+  useIncrementalSync: () => ({ mutate: state.syncMutate, isPending: false }),
   useStartLibraryScan: () => ({
     mutate: state.scanMutate,
     isPending: state.scanPending,
@@ -200,4 +202,16 @@ test('scan submission reports its own failure message', () => {
     '无法创建扫描任务',
     '请检查后端服务和网络后重试。'
   )
+})
+
+test('incremental sync reports changes and gaps independently of manual repair', () => {
+  ;(button('增量同步').props.onClick as () => void)()
+  expect(state.scanMutate).not.toHaveBeenCalled()
+  const callbacks = state.syncMutate.mock.calls[0]![1] as {
+    onSuccess: (result: Record<string, number>) => void
+  }
+  callbacks.onSuccess({ checked: 1, changed: 0, repairs: 0 })
+  expect(toast.success).toHaveBeenCalledWith('已监控目录没有新变动')
+  callbacks.onSuccess({ checked: 1, changed: 0, repairs: 2 })
+  expect(toast.success).toHaveBeenCalledWith('事件记录有缺口，已安排补扫 2 个目录')
 })
