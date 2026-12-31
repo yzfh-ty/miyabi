@@ -45,6 +45,7 @@ type Dependencies struct {
 	Sources        SourceManager
 	Actors         ActorManager
 	Subtitles      SubtitleManager
+	EmbyCompat     EmbyCompatManager
 	Frontend       fs.FS
 	STRMToken      string
 	TrustedProxies []string
@@ -132,6 +133,10 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		settingsAPI.GET("/emby-proxy", embyProxyStatusHandler(deps.EmbyProxy))
 		settingsAPI.PUT("/emby-proxy", embyProxyUpdateHandler(deps.EmbyProxy))
 	}
+	if deps.EmbyCompat != nil {
+		settingsAPI.GET("/builtin-emby", builtinEmbySettingsHandler(deps.EmbyCompat))
+		settingsAPI.PUT("/builtin-emby", builtinEmbySettingsUpdateHandler(deps.EmbyCompat))
+	}
 	settingsAPI.GET("/emby", mediaServerConfigHandler(deps.MediaServers, emby.TypeEmby))
 	settingsAPI.PUT("/emby", mediaServerUpdateHandler(deps.MediaServers, emby.TypeEmby))
 	settingsAPI.POST("/emby/test", mediaServerTestHandler(deps.MediaServers, emby.TypeEmby))
@@ -161,6 +166,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/library/top-rated", libraryTopRatedHandler(deps.Library))
 	protected.GET("/library/movies/:id", libraryMovieHandler(deps.Library, deps.Catalogue))
 	protected.POST("/library/movies/:id/scrape", libraryMovieScrapeHandler(deps.Library))
+	protected.PUT("/library/movies/:id/favorite", libraryMovieFavoriteHandler(deps.Library))
 	protected.GET("/library/movies/:id/previews/:index", libraryPreviewHandler(deps.Library, deps.Metadata, deps.Images))
 	subtitlesAPI := protected.Group("/library/movies/:id/subtitles")
 	subtitlesAPI.GET("", subtitleListHandler(deps.Subtitles))
@@ -206,6 +212,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.PUT("/tasks/library-control", taskLibraryControlHandler(deps.Tasks))
 	protected.GET("/tasks/events", taskEventsHandler(deps.Tasks, deps.Monitor))
 	protected.GET("/offline/tasks", offlineActivityHandler(deps.Offline))
+	protected.POST("/offline/tasks", offlineLinkAddHandler(deps.Offline))
 	protected.POST("/offline/tasks/:id/cancel", offlineControlHandler(deps.Offline, false))
 	protected.POST("/offline/tasks/:id/next", offlineControlHandler(deps.Offline, true))
 
@@ -239,6 +246,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	panAPI.POST("/:provider/login", panBeginLoginHandler(deps.Drive))
 	panAPI.GET("/:provider/login/:id", panLoginStatusHandler(deps.Drive))
 
+	registerEmbyCompatRoutes(router, deps, loginLimiter)
+
 	if deps.Frontend != nil {
 		installFrontend(router, deps.Frontend)
 	}
@@ -259,7 +268,8 @@ func installFrontend(router *gin.Engine, frontend fs.FS) {
 		http.ServeContent(c.Writer, c.Request, "index.html", time.Time{}, bytes.NewReader(indexHTML))
 	}
 	router.NoRoute(func(c *gin.Context) {
-		if c.Request.URL.Path == "/api" || strings.HasPrefix(c.Request.URL.Path, "/api/") {
+		if c.Request.URL.Path == "/api" || strings.HasPrefix(c.Request.URL.Path, "/api/") ||
+			isEmbyCompatPath(c.Request.URL.Path) {
 			c.Error(domain.E(domain.KindNotFound, "请求的接口不存在", nil))
 			return
 		}

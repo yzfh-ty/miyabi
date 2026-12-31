@@ -20,6 +20,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/emby"
+	"github.com/ppxb/miyabi/internal/embycompat"
 	"github.com/ppxb/miyabi/internal/embyproxy"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/export"
@@ -251,6 +252,10 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	)
 	// Actors without a movie in the visible library sources stay out of the catalog.
 	actorsSvc.SetFileScope(libSvc.FileScope)
+	embyCompatSvc, err := embycompat.New(ctx, store.Client, libSvc, playSvc, images, actorsSvc, cfg.AccessPassword)
+	if err != nil {
+		return nil, fmt.Errorf("initialize emby compatibility service: %w", err)
+	}
 	monitorSvc := monitor.New(store.Client, catalogueSvc, fanza, followedActor(actorsSvc), followedFilmography(actorsSvc), taskSvc)
 	monitorSvc.SetActorIDResolver(catalogueSvc)
 	if err := monitorSvc.MigrateWorkKeys(ctx); err != nil {
@@ -337,6 +342,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		Sources:        sourceSvc,
 		Actors:         actorsSvc,
 		Subtitles:      subtitleSvc,
+		EmbyCompat:     embyCompatSvc,
 		Frontend:       miyabi.Frontend(),
 		STRMToken:      cfg.STRMToken,
 		TrustedProxies: cfg.TrustedProxies,
