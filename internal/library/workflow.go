@@ -60,7 +60,7 @@ func (s *Service) ListTasks(ctx context.Context) ([]domain.TaskInfo, error) {
 		}
 	}
 	if len(missing) > 0 {
-		parents, err := database.Task.Query().Where(task.IDIn(missing...)).All(ctx)
+		parents, err := database.Task.Query().Where(task.TypeEQ(tasks.KindScan.String()), task.IDIn(missing...)).All(ctx)
 		if err != nil {
 			return nil, err
 		}

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { apiGet, apiPost, apiPut } from '@/api/client'
+import { apiDelete, apiGet, apiPost, apiPut } from '@/api/client'
 import { offlineKeys, taskKeys } from '@/api/keys'
 import { refreshQueries } from '@/api/query-refresh'
 import type { PanDirectory } from '@/api/pan'
@@ -104,6 +104,21 @@ export function useRetryTask() {
     onSuccess: () =>
       refreshQueries(queryClient, ...taskRefreshKeys(streamConnected), offlineKeys.all),
     meta: { errorTitle: '重试失败' }
+  })
+}
+
+type Removal = { id: number } | { ids: number[] }
+
+export function useRemoveScans() {
+  const client = useQueryClient()
+  const connected = useTaskStreamConnected()
+  return useMutation({
+    mutationFn: (request: Removal) =>
+      'id' in request
+        ? apiDelete<{ removed: number[] }>(`/api/tasks/${request.id}`)
+        : apiPost<{ removed: number[] }>('/api/tasks/clear-queued', request),
+    onSuccess: () => refreshQueries(client, ...taskRefreshKeys(connected)),
+    meta: { errorTitle: '删除任务失败' }
   })
 }
 

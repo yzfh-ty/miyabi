@@ -33,8 +33,7 @@ func (s *Service) startLocalScan(ctx context.Context) (domain.TaskInfo, error) {
 	}, true)
 }
 
-// ScheduleLocalScan also runs at startup, where a fresh install may not have
-// created its export directory yet. No media needs importing in that case.
+// ScheduleLocalScan requests a scan when the configured export directory exists.
 func (s *Service) ScheduleLocalScan(ctx context.Context) error {
 	if s.exportMgr.Config().EmbyDir == "" {
 		return nil

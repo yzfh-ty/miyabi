@@ -126,7 +126,14 @@ func (pool *Pool) runWorker(ctx context.Context, pending <-chan struct{}) error 
 			continue
 		}
 		pool.logger.InfoContext(ctx, "task started", "task_id", job.ID, "type", string(job.Type))
-		runError := handler.Handle(ctx, *job)
+		runCtx := job.runContext
+		if runCtx == nil {
+			runCtx = ctx
+		}
+		var runError error
+		if runError = runCtx.Err(); runError == nil {
+			runError = handler.Handle(runCtx, *job)
+		}
 		if ctx.Err() != nil {
 			// Keep running state for startup recovery, rather than reporting a
 			// service shutdown as a failed user task.

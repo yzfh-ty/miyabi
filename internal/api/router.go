@@ -209,6 +209,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 
 	protected.GET("/tasks", tasksHandler(deps.Tasks))
 	protected.POST("/tasks/:id/retry", taskRetryHandler(deps.Tasks))
+	protected.DELETE("/tasks/:id", taskRemoveHandler(deps.Tasks))
+	protected.POST("/tasks/clear-queued", taskClearQueuedHandler(deps.Tasks))
 	protected.PUT("/tasks/library-control", taskLibraryControlHandler(deps.Tasks))
 	protected.GET("/tasks/events", taskEventsHandler(deps.Tasks, deps.Monitor))
 	protected.GET("/offline/tasks", offlineActivityHandler(deps.Offline))

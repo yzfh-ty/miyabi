@@ -54,6 +54,9 @@ func (s *Service) RetryTask(ctx context.Context, id int) (domain.TaskInfo, error
 		if err != nil {
 			return err
 		}
+		if current.Type != tasks.KindScan.String() {
+			return domain.E(domain.KindNotFound, "扫描任务已移除", nil)
+		}
 		if current.Status == task.StatusQueued || current.Status == task.StatusRunning {
 			return domain.E(domain.KindConflict, "任务正在处理中，无需重复重试", nil)
 		}

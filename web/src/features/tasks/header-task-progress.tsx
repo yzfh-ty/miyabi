@@ -14,6 +14,7 @@ import { useTaskConnection } from './task-events'
 import { usePendingOffline } from './pending-offline'
 import { collectActiveTasks, stabilizeProgress, type ProgressTask } from './task-progress-model'
 import { TaskToastActions } from './task-toast-actions'
+import { RemoveScanButton } from './remove-scan-button'
 
 const ringRadius = 15
 const ringCircumference = 2 * Math.PI * ringRadius
@@ -151,6 +152,7 @@ function TaskRow({ task }: { task: ProgressTask }) {
             {task.detail}
           </span>
         ) : null}
+        {task.scan && <RemoveScanButton task={task.scan} />}
         {task.cancelTaskID !== undefined ? (
           <TaskToastActions cancelTaskID={task.cancelTaskID} />
         ) : null}

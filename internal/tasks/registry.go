@@ -11,9 +11,10 @@ import (
 
 // Job is internal execution input. API responses never expose raw payloads.
 type Job struct {
-	ID      int             `json:"id"`
-	Type    Kind            `json:"type"`
-	Payload json.RawMessage `json:"payload"`
+	runContext context.Context
+	ID         int             `json:"id"`
+	Type       Kind            `json:"type"`
+	Payload    json.RawMessage `json:"payload"`
 }
 
 type HandleFunc func(ctx context.Context, job Job) error

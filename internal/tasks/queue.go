@@ -24,6 +24,7 @@ type Queue struct {
 	lock         syncx.ContextLock
 	errorMessage func(error) string
 
+	active      sync.Map // task ID -> context.CancelFunc, registered under the claim lock
 	pauseMu     sync.RWMutex
 	pauseValue  bool
 	pauseLoaded bool
@@ -136,19 +137,27 @@ func (q *Queue) Claim(ctx context.Context, kinds []Kind) (*Job, error) {
 			return nil, fmt.Errorf("claim task %d: %w", record.ID, err)
 		}
 		q.bus.NotifyUI()
-		return jobOf(claimed), nil
+		job := jobOf(claimed)
+		runCtx, cancel := context.WithCancel(ctx)
+		job.runContext = runCtx
+		q.active.Store(job.ID, cancel)
+		return job, nil
 	}
 }
 
 // Finish records the outcome and runs the handler's completion hook in the
 // same transaction. Revisions reported by the hook are published after commit.
 func (q *Queue) Finish(ctx context.Context, id int, runError error) error {
+	q.interrupt(id)
 	var change Change
 	var kind Kind
 	if err := ent.WithTx(ctx, q.database, func(tx *ent.Tx) error {
 		record, err := tx.Task.Get(ctx, id)
 		if err != nil {
 			return err
+		}
+		if record.Type == TrashedScan || record.Type == TrashedScrape {
+			return nil
 		}
 		kind = Kind(record.Type)
 		update := tx.Task.UpdateOneID(id)
@@ -197,6 +206,7 @@ func (q *Queue) Finish(ctx context.Context, id int, runError error) error {
 // Finish. The completion hook is skipped: it is what failed, and repeating it
 // would keep the task running forever. The task stays retryable by the user.
 func (q *Queue) Fail(ctx context.Context, id int, cause error) error {
+	q.interrupt(id)
 	message := q.errorSummary(cause)
 	changed, err := q.database.Task.Update().
 		Where(task.IDEQ(id), task.StatusEQ(task.StatusRunning)).

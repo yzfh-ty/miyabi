@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -162,5 +163,46 @@ func TestStartupQueuesIncrementalSyncPerSource(t *testing.T) {
 	payload, err := tasks.DecodePayload[domain.ScanPayload](queued.Payload)
 	if err != nil || payload.Source.Directory.Path != wantRoot || !payload.Incremental {
 		t.Fatalf("startup scan = %+v, error %v; want incremental scan of %q", payload, err, wantRoot)
+	}
+}
+
+func TestStartupDoesNotRecreateCompletedOrRemovedScans(t *testing.T) {
+	ctx := t.Context()
+	cfg := &config.Config{DataDir: t.TempDir(), EmbyDir: t.TempDir(), PublicURL: "http://localhost:8080", Listen: "127.0.0.1:0"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for i := range 3 {
+		a, err := New(ctx, cfg, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.start(ctx)
+		records := a.store.Client.Task.Query().Where(task.TypeEQ("scan")).AllX(ctx)
+		switch i {
+		case 0:
+			if len(records) != 1 {
+				t.Fatalf("initial jobs %d", len(records))
+			}
+			a.store.Client.Task.UpdateOneID(records[0].ID).SetStatus(task.StatusDone).ExecX(ctx)
+		case 1:
+			if len(records) != 1 || records[0].Status != task.StatusDone {
+				t.Fatal("restart created an extra scan")
+			}
+			req := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/tasks/%d", records[0].ID), nil)
+			rec := httptest.NewRecorder()
+			a.server.Handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+		case 2:
+			if len(records) != 0 {
+				t.Fatal("removed scan recreated")
+			}
+			if err := a.library.ScheduleLocalScan(ctx); err != nil || a.store.Client.Task.Query().Where(task.TypeEQ("scan")).CountX(ctx) != 1 {
+				t.Fatal("manual scan blocked", err)
+			}
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

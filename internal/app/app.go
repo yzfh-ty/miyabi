@@ -379,17 +379,12 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	}, nil
 }
 
-// start runs the startup side effects that New deliberately leaves out: the
-// account token refresh loop, the startup scans and the STRM rewrite. Sources
-// get a catalog sync: the root listing discovers new folders, while already
-// indexed movies are not re-listed or re-scraped on every start.
+// Initialize sources only once. Pool recovery resumes interrupted jobs using
+// their original IDs and checkpoints, even after a user cleared the queue.
 func (a *App) start(ctx context.Context) {
 	a.driveSvc.StartAccountRefresh(ctx)
-	if err := a.library.ScheduleLocalScan(ctx); err != nil {
-		a.logger.ErrorContext(ctx, "failed to queue startup Emby directory scan", "error", err)
-	}
-	if _, err := a.library.StartIncrementalSync(ctx); err != nil {
-		a.logger.ErrorContext(ctx, "failed to queue startup source sync", "error", err)
+	if err := a.library.InitializeScans(ctx); err != nil {
+		a.logger.ErrorContext(ctx, "failed to initialize library sources", "error", err)
 	}
 	if exportCfg := a.export.Config(); exportCfg.PublicURL != "" && exportCfg.EmbyDir != "" {
 		a.servers.StartStartupSTRMRewrite()

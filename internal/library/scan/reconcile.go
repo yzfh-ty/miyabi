@@ -271,6 +271,7 @@ func (r *scanRun) reconcileEnqueueTx(ctx context.Context, tx *ent.Tx, reusable m
 	if err != nil {
 		return 0, false, err
 	}
+	previousRefs := len(r.payload.ReusedTasks)
 	builders := make([]*ent.TaskCreate, 0, len(plan.Create))
 	for _, record := range records {
 		if item, reused := plan.Reused[record.ID]; reused {
@@ -287,6 +288,13 @@ func (r *scanRun) reconcileEnqueueTx(ctx context.Context, tx *ent.Tx, reusable m
 			return 0, false, err
 		}
 		builders = append(builders, create)
+	}
+	// Another workflow can be removed before the next page acquires the
+	// queue lock. Publish shared references in the transaction that joins them.
+	if len(r.payload.ReusedTasks) != previousRefs {
+		if err := SaveScanProgress(ctx, tx.Task, r.taskID, *r.payload); err != nil {
+			return 0, false, err
+		}
 	}
 	queued := len(builders) > 0
 	if queued {

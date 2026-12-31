@@ -365,28 +365,44 @@ func (s *Service) enqueueTarget(ctx context.Context, tx *ent.Tx, payload domain.
 // A source that fails to queue does not stop the others; all failures are
 // joined into the returned error.
 func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
+	return s.syncSources(ctx, false)
+}
+
+func (s *Service) syncSources(ctx context.Context, startup bool) (int, error) {
 	started := 0
 	var errs []error
+	enqueue := func(source domain.LibrarySource, metadataOnly bool) {
+		var err error
+		if startup {
+			err = s.initializeSource(ctx, source, metadataOnly, true)
+		} else if source.AccountID == domain.LocalAccountID {
+			_, err = s.EnqueueSyncMode(ctx, source, metadataOnly)
+		} else {
+			_, err = s.EnqueueCatalogSync(ctx, source, task.StatusQueued, task.StatusRunning)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("queue source %s: %w", source.Directory.Name, err))
+			return
+		}
+		started++
+	}
 	if s.localSources != nil {
 		targets, err := s.localSources(ctx)
 		errs = append(errs, err)
 		for _, target := range targets {
-			if _, err := s.StartLocalSourceScanModeIncremental(ctx, target.Path, target.MetadataOnly); err != nil {
+			root, err := canonicalDirectory(target.Path)
+			if err != nil {
 				errs = append(errs, fmt.Errorf("queue local source %s: %w", target.Path, err))
 				continue
 			}
-			started++
+			enqueue(domain.LibrarySource{AccountID: domain.LocalAccountID, Directory: domain.LibraryDirectory{ID: root, Name: "本地目录", Path: root}}, target.MetadataOnly)
 		}
 	}
 	if s.sources != nil {
 		list, err := s.sources(ctx)
 		errs = append(errs, err)
 		for _, source := range list {
-			if _, err := s.EnqueueCatalogSync(ctx, source, task.StatusQueued, task.StatusRunning); err != nil {
-				errs = append(errs, fmt.Errorf("queue cloud source %s: %w", source.AccountID, err))
-				continue
-			}
-			started++
+			enqueue(source, false)
 		}
 	}
 	return started, errors.Join(errs...)

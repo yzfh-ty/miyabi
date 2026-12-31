@@ -3,6 +3,8 @@ package library
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
@@ -113,6 +115,16 @@ func (s *Service) rescrapeFailedPage(ctx context.Context, after int, sources lib
 	defer s.tasks.Queue().Unlock()
 	pageParents := make(map[string]int)
 	err = ent.WithTx(ctx, s.database, func(tx *ent.Tx) error {
+		// A user can remove a workflow while the lock is released between pages.
+		if len(parents) > 0 {
+			live, err := tx.Task.Query().Where(task.IDIn(slices.Collect(maps.Values(parents))...), task.TypeEQ(tasks.KindScan.String())).Count(ctx)
+			if err != nil {
+				return err
+			}
+			if live != len(parents) {
+				return domain.E(domain.KindConflict, "批量刮削任务已移除", nil)
+			}
+		}
 		records, err := queryFailedMovies(ctx, tx.Movie.Query(), after, sources.fileScope(""))
 		if err != nil {
 			return fmt.Errorf("load failed movies: %w", err)

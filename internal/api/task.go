@@ -13,6 +13,7 @@ type TaskManager interface {
 	Instance() string
 	List(context.Context) ([]domain.TaskInfo, error)
 	Retry(context.Context, int) (domain.TaskInfo, error)
+	RemoveScans(context.Context, []int, bool) ([]int, error)
 	SetLibraryPaused(context.Context, bool) error
 	Subscribe() (<-chan struct{}, func())
 }
@@ -50,5 +51,31 @@ func taskRetryHandler(manager TaskManager) gin.HandlerFunc {
 		}
 		result, err := manager.Retry(c.Request.Context(), uri.ID)
 		accepted(c, result, err)
+	}
+}
+
+func taskRemoveHandler(manager TaskManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		uri, ok := bindURI[struct {
+			ID int `uri:"id" binding:"required,min=1"`
+		}](c)
+		if !ok {
+			return
+		}
+		ids, err := manager.RemoveScans(c.Request.Context(), []int{uri.ID}, false)
+		respond(c, gin.H{"removed": ids}, err)
+	}
+}
+
+func taskClearQueuedHandler(manager TaskManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		body, ok := bindJSON[struct {
+			IDs []int `json:"ids" binding:"required,min=1,max=10000,dive,min=1"`
+		}](c)
+		if !ok {
+			return
+		}
+		ids, err := manager.RemoveScans(c.Request.Context(), body.IDs, true)
+		respond(c, gin.H{"removed": ids}, err)
 	}
 }

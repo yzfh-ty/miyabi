@@ -15,6 +15,7 @@ export type ProgressTask = {
   detail?: string
   percent: number | null
   cancelTaskID?: number
+  scan?: ScanTask
 }
 
 export type ProgressGroups = {
@@ -53,11 +54,12 @@ export function scanTaskPercent(task: ScanTask): number | null {
   return taskProgressState(scanStage(task), false, phase).value ?? phase
 }
 
-function scanTitle(task: ScanTask, fallbackCode?: string) {
+export function scanTitle(task: ScanTask, fallbackCode?: string) {
   if (fallbackCode) return fallbackCode
   if (task.movie_id) return task.code ?? '重新刮削'
   if (task.bulk_rescrape) return '批量重新刮削'
-  return task.rebuild ? '媒体库重建' : '媒体库同步'
+  const name = task.source.directory.name || '媒体库'
+  return task.rebuild ? `${name} · 重建` : name
 }
 
 function scanRow(task: ScanTask, fallbackCode?: string): ProgressTask {
@@ -66,6 +68,7 @@ function scanRow(task: ScanTask, fallbackCode?: string): ProgressTask {
     progressKey: `scan:${task.id}`,
     kind: 'scrape',
     title: scanTitle(task, fallbackCode),
+    scan: task,
     status: scanStatus(task),
     detail: scanCount(task),
     percent: scanTaskPercent(task)

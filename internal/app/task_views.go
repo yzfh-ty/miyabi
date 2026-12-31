@@ -87,3 +87,11 @@ func (v *taskViews) Retry(ctx context.Context, id int) (domain.TaskInfo, error) 
 		return domain.TaskInfo{}, domain.E(domain.KindInvalid, "该任务不支持重试", nil)
 	}
 }
+
+func (v *taskViews) RemoveScans(ctx context.Context, ids []int, queuedOnly bool) ([]int, error) {
+	removed, err := v.Queue().RemoveScans(ctx, ids, queuedOnly)
+	if err == nil && !queuedOnly && len(removed) == 0 {
+		return nil, domain.E(domain.KindNotFound, "扫描任务已移除或由离线下载管理", nil)
+	}
+	return removed, err
+}

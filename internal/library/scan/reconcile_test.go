@@ -769,3 +769,28 @@ func TestReassignedExportCleanupPreservesRecreatedMovie(t *testing.T) {
 		t.Fatalf("cleanup deleted a recreated movie's export: %s, %v", body, err)
 	}
 }
+
+func TestSharedScrapeProtectedBetweenReconcilePages(t *testing.T) {
+	ctx := t.Context()
+	run := reconcileFixture(t, 0, 1)
+	db := run.scanner.db
+	owner := db.Task.Create().SetType("scan").SetStatus(task.StatusDone).SaveX(ctx)
+	film := db.Movie.Query().OnlyX(ctx)
+	payload, err := tasks.EncodePayload(scrape.MetadataPayload{Source: run.payload.Source, MovieID: film.ID, Code: film.Code, ScanTaskID: owner.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := db.Task.Create().SetType("scrape").SetResourceKey(resourceKey(film.ID)).SetPayload(payload).SaveX(ctx)
+	if err := run.withCommit(ctx, func(tx *ent.Tx) error {
+		_, _, err := run.reconcileEnqueueTx(ctx, tx, nil, 0)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run.scanner.tasksSvc.Queue().RemoveScans(ctx, []int{owner.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	if db.Task.GetX(ctx, child.ID).Type != "scrape" {
+		t.Fatal("cancelled the borrowed scrape before reconciliation finished")
+	}
+}

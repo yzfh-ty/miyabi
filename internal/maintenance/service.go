@@ -187,7 +187,7 @@ func (service *Service) logFile() (string, os.FileInfo, error) {
 // cleanup.
 func (service *Service) PruneTasks(ctx context.Context, cutoff time.Time) (int, error) {
 	scrapes, err := service.pruneTasks(ctx, cutoff, task.And(
-		task.TypeEQ(tasks.KindScrape.String()),
+		task.TypeIn(tasks.KindScrape.String(), tasks.TrashedScan, tasks.TrashedScrape),
 		task.StatusIn(task.StatusDone, task.StatusFailed),
 	))
 	if err != nil {
