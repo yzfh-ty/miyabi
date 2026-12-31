@@ -12,7 +12,7 @@ export function useLatestRelease() {
     queryKey: settingsKeys.latestRelease,
     staleTime: 30 * 60_000,
     queryFn: async ({ signal }) => {
-      const response = await fetch('https://api.github.com/repos/ppxb/miyabi/releases/latest', {
+      const response = await fetch('https://api.github.com/repos/yzfh-ty/miyabi/releases/latest', {
         headers: { Accept: 'application/vnd.github+json' },
         signal
       })

@@ -10,7 +10,8 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm install --frozen-lockfile --store-dir /pnpm/store
 
 COPY web/ ./
-RUN pnpm build
+ARG VERSION
+RUN VITE_MIYABI_VERSION="$VERSION" pnpm build
 
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS server-builder
 

@@ -250,6 +250,8 @@ jobs:
 
       - name: Build web assets
         working-directory: web
+        env:
+          VITE_MIYABI_VERSION: ${{ needs.version.outputs.version }}
         run: |
           pnpm install --frozen-lockfile
           pnpm build

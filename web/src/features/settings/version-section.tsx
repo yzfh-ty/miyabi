@@ -2,7 +2,6 @@ import { ExternalLinkIcon, InfoIcon } from 'lucide-react'
 
 import { useLatestRelease } from '@/api/release'
 import { Button } from '@/components/ui/button'
-import { version as currentVersion } from '../../../package.json'
 import { SettingRow, SettingsSection } from './shared'
 
 export function compareVersions(left: string, right: string): number {
@@ -21,16 +20,20 @@ export function compareVersions(left: string, right: string): number {
 }
 
 export function VersionSection() {
+  const currentVersion = import.meta.env.VITE_MIYABI_VERSION?.replace(/^v/i, '')
   const { data, isPending, isError } = useLatestRelease()
   const latest = !isPending && !isError && data?.tag_name ? data : null
-  const hasUpdate = latest !== null && compareVersions(latest.tag_name, currentVersion) > 0
+  const showRelease =
+    latest !== null && (!currentVersion || compareVersions(latest.tag_name, currentVersion) > 0)
 
   let status: string
   if (isPending) {
     status = '正在检查更新…'
   } else if (!latest) {
     status = '暂时无法检查更新'
-  } else if (hasUpdate) {
+  } else if (!currentVersion) {
+    status = `最新正式版 ${latest.tag_name}`
+  } else if (showRelease) {
     status = `发现新版本 ${latest.tag_name}`
   } else {
     status = '已是最新版本'
@@ -38,8 +41,12 @@ export function VersionSection() {
 
   return (
     <SettingsSection icon={<InfoIcon />} title="关于">
-      <SettingRow title={`当前版本 v${currentVersion}`} description={status} inline>
-        {hasUpdate ? (
+      <SettingRow
+        title={currentVersion ? `当前版本 v${currentVersion}` : '当前版本 开发版'}
+        description={status}
+        inline
+      >
+        {showRelease ? (
           <Button
             variant="link"
             nativeButton={false}
