@@ -23,6 +23,7 @@ import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsDataRouteImport } from './routes/settings.data'
 import { Route as SettingsDiagnosticsRouteImport } from './routes/settings.diagnostics'
 import { Route as SettingsDownloadRouteImport } from './routes/settings.download'
+import { Route as SettingsEventsRouteImport } from './routes/settings.events'
 import { Route as SettingsJavdbRouteImport } from './routes/settings.javdb'
 import { Route as SettingsMetadataRouteImport } from './routes/settings.metadata'
 import { Route as SettingsNetworkRouteImport } from './routes/settings.network'
@@ -99,6 +100,11 @@ const SettingsDownloadRoute = SettingsDownloadRouteImport.update({
   path: '/download',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsEventsRoute = SettingsEventsRouteImport.update({
+  id: '/events',
+  path: '/events',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsJavdbRoute = SettingsJavdbRouteImport.update({
   id: '/javdb',
   path: '/javdb',
@@ -138,6 +144,7 @@ export interface FileRoutesByFullPath {
   '/settings/data': typeof SettingsDataRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
   '/settings/download': typeof SettingsDownloadRoute
+  '/settings/events': typeof SettingsEventsRoute
   '/settings/javdb': typeof SettingsJavdbRoute
   '/settings/metadata': typeof SettingsMetadataRoute
   '/settings/network': typeof SettingsNetworkRoute
@@ -158,6 +165,7 @@ export interface FileRoutesByTo {
   '/settings/data': typeof SettingsDataRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
   '/settings/download': typeof SettingsDownloadRoute
+  '/settings/events': typeof SettingsEventsRoute
   '/settings/javdb': typeof SettingsJavdbRoute
   '/settings/metadata': typeof SettingsMetadataRoute
   '/settings/network': typeof SettingsNetworkRoute
@@ -180,6 +188,7 @@ export interface FileRoutesById {
   '/settings/data': typeof SettingsDataRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
   '/settings/download': typeof SettingsDownloadRoute
+  '/settings/events': typeof SettingsEventsRoute
   '/settings/javdb': typeof SettingsJavdbRoute
   '/settings/metadata': typeof SettingsMetadataRoute
   '/settings/network': typeof SettingsNetworkRoute
@@ -203,6 +212,7 @@ export interface FileRouteTypes {
     | '/settings/data'
     | '/settings/diagnostics'
     | '/settings/download'
+    | '/settings/events'
     | '/settings/javdb'
     | '/settings/metadata'
     | '/settings/network'
@@ -223,6 +233,7 @@ export interface FileRouteTypes {
     | '/settings/data'
     | '/settings/diagnostics'
     | '/settings/download'
+    | '/settings/events'
     | '/settings/javdb'
     | '/settings/metadata'
     | '/settings/network'
@@ -244,6 +255,7 @@ export interface FileRouteTypes {
     | '/settings/data'
     | '/settings/diagnostics'
     | '/settings/download'
+    | '/settings/events'
     | '/settings/javdb'
     | '/settings/metadata'
     | '/settings/network'
@@ -366,6 +378,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsDownloadRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/events': {
+      id: '/settings/events'
+      path: '/events'
+      fullPath: '/settings/events'
+      preLoaderRoute: typeof SettingsEventsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/javdb': {
       id: '/settings/javdb'
       path: '/javdb'
@@ -408,6 +427,7 @@ interface SettingsRouteChildren {
   SettingsDataRoute: typeof SettingsDataRoute
   SettingsDiagnosticsRoute: typeof SettingsDiagnosticsRoute
   SettingsDownloadRoute: typeof SettingsDownloadRoute
+  SettingsEventsRoute: typeof SettingsEventsRoute
   SettingsJavdbRoute: typeof SettingsJavdbRoute
   SettingsMetadataRoute: typeof SettingsMetadataRoute
   SettingsNetworkRoute: typeof SettingsNetworkRoute
@@ -420,6 +440,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsDataRoute: SettingsDataRoute,
   SettingsDiagnosticsRoute: SettingsDiagnosticsRoute,
   SettingsDownloadRoute: SettingsDownloadRoute,
+  SettingsEventsRoute: SettingsEventsRoute,
   SettingsJavdbRoute: SettingsJavdbRoute,
   SettingsMetadataRoute: SettingsMetadataRoute,
   SettingsNetworkRoute: SettingsNetworkRoute,

@@ -26,6 +26,7 @@ type Dependencies struct {
 	Drive          DriveManager
 	Offline        OfflineManager
 	Monitor        SubscriptionManager
+	LifeEvents     LifeManager
 	Settings       SubscriptionSettings
 	Library        LibraryManager
 	Play           PlayManager
@@ -113,6 +114,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected := api.Group("", authMiddleware(deps.Access))
 
 	settingsAPI := protected.Group("/settings")
+	registerLifeRoutes(settingsAPI.Group("/events"), deps.LifeEvents)
 	settingsAPI.GET("/scraping", metadataSettingsHandler(deps.Metadata))
 	settingsAPI.PUT("/scraping", metadataUpdateHandler(deps.Metadata))
 	settingsAPI.GET("/magnet-sources", magnetSourceSettingsHandler(deps.Catalogue))

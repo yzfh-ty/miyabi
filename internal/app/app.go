@@ -30,6 +30,7 @@ import (
 	"github.com/ppxb/miyabi/internal/library"
 	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/library/scrape"
+	"github.com/ppxb/miyabi/internal/life"
 	"github.com/ppxb/miyabi/internal/maintenance"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/metadata/providers"
@@ -37,6 +38,7 @@ import (
 	"github.com/ppxb/miyabi/internal/network"
 	"github.com/ppxb/miyabi/internal/netx"
 	"github.com/ppxb/miyabi/internal/offline"
+	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/playback"
 	"github.com/ppxb/miyabi/internal/projectjav"
 	"github.com/ppxb/miyabi/internal/settings"
@@ -74,6 +76,8 @@ type App struct {
 	pools       []*tasks.Pool
 	offline     *offline.Service
 	monitors    *monitor.Service
+	lifeEvents  *life.Service
+	lifeClient  *pan.Client
 	driveSvc    *drive.Drive
 	play        *playback.Service
 	catalogue   *catalogue.Service
@@ -150,6 +154,9 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	// Saving sources queues an incremental scan from the source service, which
 	// is constructed first because the library reads its source list.
 	sourceSvc.SetSyncScheduler(libSvc)
+	lifeClient := pan.NewLifeClient()
+	cleanup = append(cleanup, lifeClient.Close)
+	lifeEvents := life.New(store.Client, lifeClient, sourceSvc.LibrarySources, driveSvc.OpenSource, libSvc.EnqueueTargetedScan)
 	// Watch history follows the same visible library sources as the browse lists.
 	playSvc.SetFileScope(libSvc.FileScope)
 	var pendingMagnets []func()
@@ -311,6 +318,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		Drive:          driveSvc,
 		Offline:        offlineSvc,
 		Monitor:        monitorSvc,
+		LifeEvents:     lifeEvents,
 		Settings:       settings.NewStore(store.Client),
 		Library:        libSvc,
 		Play:           playSvc,
@@ -349,6 +357,8 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		pools:       pools,
 		offline:     offlineSvc,
 		monitors:    monitorSvc,
+		lifeEvents:  lifeEvents,
+		lifeClient:  lifeClient,
 		driveSvc:    driveSvc,
 		play:        playSvc,
 		catalogue:   catalogueSvc,
@@ -448,6 +458,9 @@ func (a *App) Run(ctx context.Context) error {
 		tasks.RunPeriodic(ctx, a.logger, "monitor", monitorCheckInterval, nil, a.monitors.Check)
 	})
 	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "115 life events", 10*time.Second, a.lifeEvents.Wake(), a.lifeEvents.Poll)
+	})
+	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "auto download", autoDownloadInterval, nil, a.offline.AutoDownload)
 	})
 	workers.Go(func() {
@@ -528,6 +541,7 @@ func (a *App) Close() error {
 	a.metadata.Close()
 	a.catalogue.Close()
 	a.play.Close()
+	a.lifeClient.Close()
 	a.driveSvc.Close()
 	return a.store.Close()
 }

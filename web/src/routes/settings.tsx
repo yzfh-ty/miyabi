@@ -5,6 +5,7 @@ import {
   HardDriveIcon,
   KeyRoundIcon,
   NetworkIcon,
+  RadioTowerIcon,
   ScrollTextIcon,
   Share2Icon,
   SlidersHorizontalIcon,
@@ -18,6 +19,7 @@ import { PageHeader } from '@/components/page-header'
 const SETTINGS_NAV = [
   { to: '/settings', label: '常规', icon: SlidersHorizontalIcon },
   { to: '/settings/sources', label: '存储源', icon: HardDriveIcon },
+  { to: '/settings/events', label: '事件监控', icon: RadioTowerIcon },
   { to: '/settings/metadata', label: '元数据', icon: TagsIcon },
   { to: '/settings/data', label: '数据和任务', icon: DatabaseIcon },
   { to: '/settings/diagnostics', label: '日志与磁盘', icon: ScrollTextIcon },
