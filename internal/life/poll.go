@@ -22,6 +22,8 @@ import (
 
 func (s *Service) Wake() <-chan struct{} { return s.wake }
 
+const queryEvents = "查询生活事件"
+
 func (s *Service) Poll(ctx context.Context) error {
 	cfg, err := s.load(ctx)
 	if err != nil || len(cfg.Accounts) == 0 {
@@ -57,23 +59,28 @@ func (s *Service) Poll(ctx context.Context) error {
 func (s *Service) pollAccount(ctx context.Context, id string, entry subscription, roots []domain.LibrarySource) error {
 	events, err := s.client.LifeEvents(ctx, entry.Cookie, entry.Cursor)
 	if err != nil {
-		return s.failed(ctx, id, entry, err, errors.Is(err, pan.ErrUnauthorized))
+		return s.failed(ctx, id, entry, err, queryEvents)
 	}
-	if len(events) == 0 {
-		return s.commit(ctx, id, entry, entry.Cursor, nil, nil, nil)
+	var session drive.Session
+	var changes targets
+	if len(events) > 0 {
+		session, err = s.open(ctx, roots[0])
+		if err != nil {
+			return s.failed(ctx, id, entry, err, "打开挂载")
+		}
+		changes, err = s.collect(ctx, session, roots, events)
+		if err != nil {
+			return s.failed(ctx, id, entry, err, "匹配挂载目录")
+		}
 	}
-	session, err := s.open(ctx, roots[0])
-	if err != nil {
-		return s.failed(ctx, id, entry, err, false)
+	committed, err := s.commit(ctx, id, entry, events, session, roots, changes)
+	if committed {
+		s.logPoll(ctx, roots, events, changes)
 	}
-	changes, err := s.collect(ctx, session, roots, events)
-	if err != nil {
-		return s.failed(ctx, id, entry, err, false)
-	}
-	return s.commit(ctx, id, entry, events[len(events)-1].LifeCursor, session, roots, changes)
+	return err
 }
 
-func (s *Service) failed(ctx context.Context, id string, entry subscription, cause error, expired bool) error {
+func (s *Service) failed(ctx context.Context, id string, entry subscription, cause error, stage string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -84,11 +91,13 @@ func (s *Service) failed(ctx context.Context, id string, entry subscription, cau
 		return err
 	}
 	var status *domain.HTTPError
+	expired := stage == queryEvents && errors.Is(cause, pan.ErrUnauthorized)
 	delay, _ := domain.RetryDelay(cause)
 	limited := domain.IsKind(cause, domain.KindRateLimited) || errors.As(cause, &status) && (status.StatusCode == http.StatusTooManyRequests || status.StatusCode == http.StatusMethodNotAllowed)
 	switch {
 	case expired:
 		entry.Cookie = ""
+		entry.RetryAt = 0
 		entry.Error = "监控授权已过期，请重新扫码"
 	case limited:
 		if delay <= 0 {
@@ -104,57 +113,82 @@ func (s *Service) failed(ctx context.Context, id string, entry subscription, cau
 		entry.RetryAt = time.Now().Add(max(delay, time.Duration(cfg.Minutes)*time.Minute)).Unix()
 	}
 	cfg.Accounts[id] = entry
-	return database.SaveSetting(ctx, s.db, settingsKey, cfg)
+	if err := database.SaveSetting(ctx, s.db, settingsKey, cfg); err != nil {
+		return err
+	}
+	// Upstream errors may contain signed URLs or credentials. Log only
+	// the same classified reason shown in the monitor settings.
+	var retry string
+	if entry.RetryAt > 0 {
+		retry = time.Unix(entry.RetryAt, 0).Format(time.RFC3339)
+	}
+	s.logger.WarnContext(ctx, "监控查询失败", "stage", stage, "reason", entry.Error, "retry_at", retry)
+	return nil
 }
 
-func (s *Service) commit(ctx context.Context, id string, entry subscription, cursor pan.LifeCursor,
+func (s *Service) commit(ctx context.Context, id string, entry subscription, events []pan.LifeEvent,
 	session drive.Session, roots []domain.LibrarySource, changes targets,
-) error {
+) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cfg, err := s.load(ctx)
 	if err != nil || cfg.Accounts[id] != entry {
-		return err
+		return false, err
 	}
 	entry.LastCheck = time.Now().Unix()
 	entry.RetryAt = 0
 	entry.Error = ""
-	entry.Cursor = cursor
-	cfg.Accounts[id] = entry
-	if session == nil {
-		return database.SaveSetting(ctx, s.db, settingsKey, cfg)
+	if len(events) == 0 {
+		cfg.Accounts[id] = entry
+		err = database.SaveSetting(ctx, s.db, settingsKey, cfg)
+		return err == nil, err
 	}
+	entry.Cursor = events[len(events)-1].LifeCursor
+	cfg.Accounts[id] = entry
 	current, err := s.mounted(ctx)
 	if err != nil || !slices.Equal(roots, current[id]) {
-		return err
+		return false, err
 	}
 	// Queue the scans and advance the cursor atomically under the mount version check.
-	return session.Commit(ctx, func(tx *ent.Tx) error {
+	err = session.Commit(ctx, func(tx *ent.Tx) error {
 		if len(changes) > 0 {
-			if err := changes.skipQueued(ctx, tx, id); err != nil {
+			if err := changes.matchQueued(ctx, tx, id); err != nil {
 				return err
 			}
 		}
 		for _, source := range roots {
-			for _, target := range slices.Sorted(maps.Keys(changes[source.Directory.ID])) {
-				if _, err := s.enqueue(ctx, tx, source, target, 0, ""); err != nil {
+			group := changes[source.Directory.ID]
+			for _, target := range slices.Sorted(maps.Keys(group)) {
+				if group[target].reused {
+					continue
+				}
+				taskID, err := s.enqueue(ctx, tx, source, target, 0, "")
+				if err != nil {
 					return err
 				}
+				group[target].taskID = taskID
 			}
 		}
 		return database.SaveSetting(ctx, tx.Client(), settingsKey, cfg)
 	})
+	return err == nil, err
 }
 
-// A root scan subsumes every targeted scan below it in this poll.
-type targets map[string]map[string]bool
+// Keep the event indexes behind each scan until its transaction commits.
+type scanTarget struct {
+	events map[int]bool
+	taskID int
+	reused bool
+}
+
+type targets map[string]map[string]*scanTarget
 
 // Running or resumed scans may already have passed the changed directory.
-func (t targets) skipQueued(ctx context.Context, tx *ent.Tx, account string) error {
+func (t targets) matchQueued(ctx context.Context, tx *ent.Tx, account string) error {
 	queued, err := tx.Task.Query().Where(
 		task.TypeEQ(tasks.KindScan.String()), task.StatusEQ(task.StatusQueued),
 		task.RetryCountEQ(0), task.Not(task.HasScanCheckpoint()),
-	).Select(task.FieldPayload).All(ctx)
+	).Select(task.FieldID, task.FieldPayload).All(ctx)
 	if err != nil {
 		return err
 	}
@@ -165,39 +199,50 @@ func (t targets) skipQueued(ctx context.Context, tx *ent.Tx, account string) err
 			continue
 		}
 		root := p.Source.Directory.ID
+		group := t[root]
+		if len(group) == 0 {
+			continue
+		}
 		if p.TargetID == "" {
-			delete(t, root)
-		} else {
-			delete(t[root], p.TargetID)
+			t.add(root, "")
+		}
+		if target := group[p.TargetID]; target != nil {
+			target.reused, target.taskID = true, job.ID
 		}
 	}
 	return nil
 }
 
-func (t targets) add(root, id string) {
-	if id == "" || id == root {
-		t[root] = map[string]bool{"": true}
-		return
-	}
+func (t targets) add(root, id string, indexes ...int) {
 	if t[root] == nil {
-		t[root] = make(map[string]bool)
+		t[root] = make(map[string]*scanTarget)
 	}
-	if !t[root][""] {
-		t[root][id] = true
+	group := t[root]
+	if id == root || group[""] != nil {
+		id = ""
+	}
+	if group[id] == nil {
+		target := &scanTarget{events: make(map[int]bool)}
+		// A root scan covers all earlier changes below the same mount.
+		if id == "" {
+			for _, child := range group {
+				maps.Copy(target.events, child.events)
+			}
+			clear(group)
+		}
+		group[id] = target
+	}
+	for _, i := range indexes {
+		group[id].events[i] = true
 	}
 }
 
 func (s *Service) collect(ctx context.Context, session drive.Session, roots []domain.LibrarySource, events []pan.LifeEvent) (targets, error) {
 	result := make(targets)
 	account := session.Source().AccountID
-	pending := map[string]bool{}
-	for _, event := range events {
-		switch event.Type {
-		case 1, 2, 5, 6, 14, 17, 18, 20, 22, 23, 24:
-		default:
-			continue
-		}
-		if event.FileID == "" {
+	pending := map[string][]int{}
+	for i, event := range events {
+		if eventNames[event.Type] == "" || event.FileID == "" {
 			continue
 		}
 		if event.Type == 5 || event.Type == 6 || event.Type == 22 || event.Type == 20 || event.Type == 24 {
@@ -209,9 +254,9 @@ func (s *Service) collect(ctx context.Context, session drive.Session, roots []do
 			}
 			for _, old := range previous {
 				if old.ParentID == event.FileID {
-					result.add(old.RootID, "")
+					result.add(old.RootID, "", i)
 				} else {
-					result.add(old.RootID, old.ParentID)
+					result.add(old.RootID, old.ParentID, i)
 				}
 			}
 			// A directory containing only nested folders is absent from the
@@ -224,13 +269,13 @@ func (s *Service) collect(ctx context.Context, session drive.Session, roots []do
 					return nil, err
 				}
 				for _, root := range oldRoots {
-					result.add(root, "")
+					result.add(root, "", i)
 				}
 			}
 		}
 		if event.Type == 22 || event.Type == 20 || event.Type == 24 {
 			if event.ParentID != "" {
-				pending[event.ParentID] = true
+				pending[event.ParentID] = append(pending[event.ParentID], i)
 			}
 			if event.Type == 22 || event.ParentID != "" {
 				continue
@@ -242,16 +287,16 @@ func (s *Service) collect(ctx context.Context, session drive.Session, roots []do
 			return source.Directory.ID == event.ParentID && !source.Directory.Prescraped
 		})
 		if !rootUpload && event.DirectoryName == "" && event.ParentID != "" && (event.Type == 1 || event.Type == 2 || event.Type == 23) {
-			pending[event.ParentID] = true
+			pending[event.ParentID] = append(pending[event.ParentID], i)
 		} else {
-			pending[event.FileID] = true
+			pending[event.FileID] = append(pending[event.FileID], i)
 		}
 	}
-	for id := range pending {
+	for id, indexes := range pending {
 		if id == "0" {
 			for _, source := range roots {
 				if source.Directory.ID == id {
-					result.add(id, "")
+					result.add(id, "", indexes...)
 				}
 			}
 			continue
@@ -278,7 +323,7 @@ func (s *Service) collect(ctx context.Context, session drive.Session, roots []do
 					}
 				}
 			}
-			result.add(source.Directory.ID, target)
+			result.add(source.Directory.ID, target, indexes...)
 			break
 		}
 	}

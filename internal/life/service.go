@@ -3,6 +3,7 @@ package life
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -65,6 +66,7 @@ type provider interface {
 
 type Service struct {
 	db       *ent.Client
+	logger   *slog.Logger
 	client   provider
 	sources  func(context.Context) ([]domain.LibrarySource, error)
 	open     func(context.Context, domain.LibrarySource) (drive.Session, error)
@@ -74,14 +76,23 @@ type Service struct {
 	wake     chan struct{}
 }
 
-func New(db *ent.Client, client provider,
+func New(db *ent.Client, client provider, logger *slog.Logger,
 	sources func(context.Context) ([]domain.LibrarySource, error),
 	open func(context.Context, domain.LibrarySource) (drive.Session, error),
 	enqueue func(context.Context, *ent.Tx, domain.LibrarySource, string, int, string) (int, error),
 ) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Service{
-		db: db, client: client, sources: sources, open: open, enqueue: enqueue,
-		sessions: make(map[string]*qrSession), wake: make(chan struct{}, 1),
+		logger:   logger.With("type", "115 事件监控"),
+		db:       db,
+		client:   client,
+		sources:  sources,
+		open:     open,
+		enqueue:  enqueue,
+		sessions: make(map[string]*qrSession),
+		wake:     make(chan struct{}, 1),
 	}
 }
 
@@ -159,7 +170,11 @@ func (s *Service) SetMinutes(ctx context.Context, minutes int) error {
 		return err
 	}
 	cfg.Minutes = minutes
-	return s.save(ctx, cfg)
+	if err := s.save(ctx, cfg); err != nil {
+		return err
+	}
+	s.logger.InfoContext(ctx, "查询间隔已更新", "minutes", minutes)
+	return nil
 }
 
 func (s *Service) Disable(ctx context.Context, id string) error {
@@ -170,8 +185,15 @@ func (s *Service) Disable(ctx context.Context, id string) error {
 		return err
 	}
 	delete(s.sessions, id)
+	_, active := cfg.Accounts[id]
 	delete(cfg.Accounts, id)
-	return s.save(ctx, cfg)
+	if err := s.save(ctx, cfg); err != nil {
+		return err
+	}
+	if active {
+		s.logger.InfoContext(ctx, "监控已关闭")
+	}
+	return nil
 }
 
 func (s *Service) Begin(ctx context.Context, id string) (drive.LoginSession, error) {
@@ -278,5 +300,6 @@ func (s *Service) LoginStatus(ctx context.Context, id, sessionID string) (drive.
 		return drive.LoginStatus{}, err
 	}
 	qr.authorized = true
+	s.logger.InfoContext(ctx, "监控已开启", "mounts", len(roots[id]), "minutes", cfg.Minutes)
 	return drive.LoginStatus{State: pan.LoginAuthorized, AccountID: id}, nil
 }

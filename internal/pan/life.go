@@ -113,6 +113,7 @@ type LifeCursor struct {
 type LifeEvent struct {
 	LifeCursor
 	FileID        string
+	FileName      string
 	ParentID      string
 	Type          int64
 	DirectoryName string
@@ -198,7 +199,7 @@ func (c *Client) fetchLifeEvents(ctx context.Context, cookie string, after LifeC
 				seen[id] = true
 				event := LifeEvent{
 					LifeCursor: LifeCursor{ts, id}, FileID: row.File.String(),
-					ParentID: row.Parent.String(), Type: kind,
+					FileName: row.Name, ParentID: row.Parent.String(), Type: kind,
 				}
 				if row.Category.String() == "0" {
 					event.DirectoryName = row.Name

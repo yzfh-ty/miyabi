@@ -156,7 +156,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	sourceSvc.SetSyncScheduler(libSvc)
 	lifeClient := pan.NewLifeClient()
 	cleanup = append(cleanup, lifeClient.Close)
-	lifeEvents := life.New(store.Client, lifeClient, sourceSvc.LibrarySources, driveSvc.OpenSource, libSvc.EnqueueTargetedScan)
+	lifeEvents := life.New(store.Client, lifeClient, logger, sourceSvc.LibrarySources, driveSvc.OpenSource, libSvc.EnqueueTargetedScan)
 	// Watch history follows the same visible library sources as the browse lists.
 	playSvc.SetFileScope(libSvc.FileScope)
 	var pendingMagnets []func()
@@ -458,7 +458,7 @@ func (a *App) Run(ctx context.Context) error {
 		tasks.RunPeriodic(ctx, a.logger, "monitor", monitorCheckInterval, nil, a.monitors.Check)
 	})
 	workers.Go(func() {
-		tasks.RunPeriodic(ctx, a.logger, "115 life events", 10*time.Second, a.lifeEvents.Wake(), a.lifeEvents.Poll)
+		tasks.RunPeriodic(ctx, a.logger, "115 事件监控执行失败", 10*time.Second, a.lifeEvents.Wake(), a.lifeEvents.Poll)
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "auto download", autoDownloadInterval, nil, a.offline.AutoDownload)

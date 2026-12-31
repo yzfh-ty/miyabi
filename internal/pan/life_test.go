@@ -46,7 +46,7 @@ func TestLifeLoginAndEventTransport(t *testing.T) {
 		case "/behavior/detail":
 			body = `{"state":true,"data":{"count":"4","list":[
  {"id":4,"update_time":"12","type":6,"file_id":"14","file_name":"Film","file_category":0},
- {"id":"3","update_time":11,"type":"2","file_id":13,"parent_id":"10"},
+ {"id":"3","update_time":11,"type":"2","file_id":13,"file_name":"Film.mp4","parent_id":"10"},
  {"id":3,"update_time":11,"type":2,"file_id":13},
  {"id":2,"update_time":11,"type":2,"file_id":12}]}}`
 		default:
@@ -73,7 +73,7 @@ func TestLifeLoginAndEventTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	events, err := c.LifeEvents(ctx, cookie, LifeCursor{Time: 11, ID: 2})
-	if err != nil || len(events) != 2 || events[0].ID != 3 || events[0].ParentID != "10" || events[1].DirectoryName != "Film" {
+	if err != nil || len(events) != 2 || events[0].ID != 3 || events[0].ParentID != "10" || events[0].FileName != "Film.mp4" || events[1].DirectoryName != "Film" {
 		t.Fatalf("unexpected life batch: %+v, %v", events, err)
 	}
 }

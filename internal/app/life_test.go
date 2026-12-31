@@ -1,10 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,7 +77,9 @@ func TestLifeEventsExportBothMountModes(t *testing.T) {
 	})
 	f.driveService.SetMountListener(nil)
 	client := &lifeProvider{accountID: f.source.AccountID}
-	svc := life.New(f.store.Client, client, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
 	status, err := svc.Status(ctx)
 	if err != nil || status.Minutes != 5 || len(status.Accounts) != 1 || status.Accounts[0].Enabled {
 		t.Fatalf("initial: %+v %v", status, err)
@@ -92,15 +98,31 @@ func TestLifeEventsExportBothMountModes(t *testing.T) {
 	f.drive.addFile("302", "31", "Movie.nfo", 3, []byte("nfo"))
 	f.drive.addDirectory("40", "0", "Outside")
 	client.events = []pan.LifeEvent{
-		{Type: 17, FileID: "11"}, {Type: 2, FileID: "101", ParentID: "11"},
-		{Type: 2, FileID: "301", ParentID: "31"}, {Type: 2, FileID: "302", ParentID: "31"},
-		{Type: 18, FileID: "40"}, {Type: 7, FileID: "10", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 8}},
+		{Type: 17, FileID: "11", FileName: "ABP-123"}, {Type: 2, FileID: "101", ParentID: "11", FileName: "ABP-123.mp4"},
+		{Type: 2, FileID: "301", ParentID: "31", FileName: "private/Movie.mp4?hidden"}, {Type: 2, FileID: "302", ParentID: "31", FileName: "Movie.nfo"},
+		{Type: 18, FileID: "40", FileName: "Outside"}, {Type: 7, FileID: "10", FileName: "Ignored", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 8}},
 	}
 	if err := svc.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.Poll(ctx); err != nil || len(client.cursors) != 1 {
 		t.Fatalf("interval ignored: %v", err)
+	}
+	for _, want := range []string{
+		"监控已开启", "新建目录", "上传", "ABP-123.mp4", "Imported", "Movie.mp4", "Movie.nfo",
+		`"events":6,"matched":4,"queued":2,"reused":0`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("missing monitor log field %q", want)
+		}
+	}
+	for _, hidden := range []string{"fixture", "private", "hidden", "Outside", "Ignored"} {
+		if strings.Contains(logs.String(), hidden) {
+			t.Error("monitor logged sensitive or unrelated data")
+		}
+	}
+	if strings.Count(logs.String(), "生活事件查询完成") != 1 {
+		t.Fatal("idle scheduler ticks produced extra poll logs")
 	}
 	jobs := f.runQueue(t)
 	if len(jobs) != 3 || len(f.tasksOfType(t, "scan")) != 2 || len(f.tasksOfType(t, "scrape")) != 1 {
@@ -114,12 +136,69 @@ func TestLifeEventsExportBothMountModes(t *testing.T) {
 	}
 }
 
+func TestLifeLogsEmptyPollAndBoundedRootScan(t *testing.T) {
+	ctx := t.Context()
+	f := newPipelineFixture(t)
+	f.driveService.SetMountListener(nil)
+	f.drive.addDirectory("30", "0", "Imported")
+	f.drive.addDirectory("31", "30", "Separate")
+	if _, err := f.driveService.SetLibraryMounts(ctx, f.source.AccountID, []string{"10", "30"}, "30"); err != nil {
+		t.Fatal(err)
+	}
+	client := &lifeProvider{accountID: f.source.AccountID}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `"events":0,"matched":0,"queued":0`) {
+		t.Fatal("missing empty poll summary")
+	}
+	f.drive.addDirectory("11", "10", "One")
+	for i := range 52 {
+		client.events = append(client.events, pan.LifeEvent{
+			Type: 2, FileID: fmt.Sprint(100 + i), ParentID: "11", FileName: fmt.Sprintf("file-%d.mp4", i),
+		})
+	}
+	// The root scan subsumes the first 52 uploads. The other mount's task
+	// should still be visible after the file detail budget has been spent.
+	client.events = append(client.events,
+		pan.LifeEvent{Type: 22, FileID: "12", ParentID: "10", FileName: "old.mp4"},
+		pan.LifeEvent{Type: 17, FileID: "31", FileName: "Separate"},
+	)
+	authorizeLife(t, svc, client.accountID)
+	logs.Reset()
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `"events":54,"matched":54,"queued":2,"reused":0,"omitted":4`) ||
+		strings.Count(logs.String(), "挂载目录发生变化") != 50 || !strings.Contains(logs.String(), `"changes":53`) ||
+		strings.Count(logs.String(), "扫描任务已入队") != 2 || len(f.tasksOfType(t, "scan")) != 2 {
+		t.Fatal("bulk event detail limit or root scan summary is incorrect")
+	}
+	client.events = client.events[:52]
+	f.drive.addDirectory("12", "10", "Two")
+	client.events = append(client.events, pan.LifeEvent{Type: 17, FileID: "12", FileName: "Two"})
+	authorizeLife(t, svc, client.accountID)
+	logs.Reset()
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(logs.String(), "已复用排队中的扫描任务") != 1 || !strings.Contains(logs.String(), `"changes":53`) {
+		t.Fatal("one queued root scan should cover both changed directories")
+	}
+}
+
 func TestLifeMonitorLoginAndBackoff(t *testing.T) {
 	ctx := t.Context()
 	f := newPipelineFixture(t)
 	id := f.source.AccountID
 	client := &lifeProvider{accountID: "different"}
-	svc := life.New(f.store.Client, client, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
 	qr, err := svc.Begin(ctx, id)
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +215,7 @@ func TestLifeMonitorLoginAndBackoff(t *testing.T) {
 	if err := svc.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	svc = life.New(f.store.Client, client, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	svc = life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
 	status, err := svc.Status(ctx)
 	if err != nil || status.Minutes != 7 || status.Accounts[0].RetryAt <= time.Now().Unix() || !status.Accounts[0].Enabled {
 		t.Fatalf("retry: %+v %v", status, err)
@@ -162,6 +241,10 @@ func TestLifeMonitorLoginAndBackoff(t *testing.T) {
 	if _, err := f.driveService.OpenSource(ctx, f.source); err != nil {
 		t.Fatalf("monitor changed mount authorization: %v", err)
 	}
+	if !strings.Contains(logs.String(), "115 已限流") || !strings.Contains(logs.String(), "监控授权已过期") ||
+		strings.Contains(logs.String(), "limited") || strings.Count(logs.String(), `"level":"WARN"`) != 2 {
+		t.Fatal("expected two sanitized monitor warnings")
+	}
 }
 
 func TestLifeCursorAndTasksCommitTogether(t *testing.T) {
@@ -179,17 +262,30 @@ func TestLifeCursorAndTasksCommitTogether(t *testing.T) {
 		}
 		return f.library.EnqueueTargetedScan(ctx, tx, source, target, offline, code)
 	}
-	svc := life.New(f.store.Client, client, f.driveService.Mounts, f.driveService.OpenSource, enqueue)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, enqueue)
 	authorizeLife(t, svc, client.accountID)
 	if err := svc.Poll(ctx); !errors.Is(err, failure) || len(f.tasksOfType(t, "scan")) != 0 {
 		t.Fatalf("partial queue: %v", err)
 	}
-	svc = life.New(f.store.Client, client, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
+	if strings.Contains(logs.String(), "已入队") || strings.Contains(logs.String(), "查询完成") {
+		t.Fatal("reported rolled-back scan as committed")
+	}
+	svc = life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueTargetedScan)
 	if err := svc.Poll(ctx); err != nil || len(client.cursors) != 2 || client.cursors[0] != client.cursors[1] {
 		t.Fatalf("failed batch lost: %v", err)
 	}
 	authorizeLife(t, svc, client.accountID)
 	if err := svc.Poll(ctx); err != nil || len(client.cursors) != 3 || client.cursors[2].ID != 2 || len(f.tasksOfType(t, tasks.KindScan.String())) != 2 {
 		t.Fatalf("cursor or dedup: %v", err)
+	}
+	for _, job := range f.tasksOfType(t, "scan") {
+		if strings.Count(logs.String(), fmt.Sprintf(`"scan_task":%d,"changes":1`, job.ID)) != 2 {
+			t.Fatal("missing original or reused scan ID")
+		}
+	}
+	if !strings.Contains(logs.String(), `"queued":0,"reused":2`) {
+		t.Fatal("missing reuse summary")
 	}
 }
