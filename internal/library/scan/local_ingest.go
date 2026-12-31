@@ -291,7 +291,7 @@ func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia) erro
 // or prune it when no other file or user data depends on that movie.
 func unusedLocalDrafts(tx *ent.Tx, ids []int) *ent.MovieQuery {
 	return tx.Movie.Query().Where(
-		movie.IDIn(ids...), movie.ScrapeStatusEQ(movie.ScrapeStatusPending),
+		movie.IDIn(ids...), movie.ScrapeStatusEQ(movie.ScrapeStatusPending), movie.FavoriteEQ(false),
 		movie.ManualCodeEQ(""), movie.TitleEQ(""), movie.MetadataIsNil(), movie.MetadataSnapshotIsNil(),
 		movie.Not(movie.HasFiles()), movie.Not(movie.HasWatchHistory()), movie.Not(movie.HasSubtitles()),
 		movie.Not(movie.HasActors()), movie.Not(movie.HasTags()),

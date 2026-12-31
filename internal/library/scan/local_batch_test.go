@@ -410,6 +410,24 @@ func TestLocalNFOChecksLegacyAndArtworkCachesBeforeSkipping(t *testing.T) {
 	}
 }
 
+func TestLocalNFORescanPreservesFavoritedDraft(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalVideo(t, root, "MD-0140-3.mp4", []byte("video"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	draft := scanner.db.Movie.Query().OnlyX(ctx)
+	draft.Update().SetFavorite(true).ExecX(ctx)
+	writeLocalFile(t, root, "MD-0140-3.nfo", []byte("<movie><num>MD-0140-3</num></movie>"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := scanner.db.Movie.Get(ctx, draft.ID); err != nil || !saved.Favorite || saved.Code != draft.Code {
+		t.Fatal("NFO correction discarded a favorited movie")
+	}
+}
+
 func TestLocalNFORepairsDraftEvenWhenArtworkNeedsRetry(t *testing.T) {
 	scanner := localScannerFixture(t)
 	ctx, root := t.Context(), t.TempDir()
