@@ -2,6 +2,7 @@ package netx
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	stdhttp "net/http"
@@ -15,16 +16,44 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 )
 
-func TestProxiedFingerprintClientSwitchesProxyAndCloses(t *testing.T) {
-	server := func(label string) *httptest.Server {
-		return httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+// tls-client tunnels even plain HTTP through CONNECT. Answer the GET inside
+// the tunnel so the proxy label identifies the connection actually used.
+func fingerprintTestServer(t *testing.T, label string) string {
+	t.Helper()
+	server := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		if r.Method != stdhttp.MethodConnect {
 			_, _ = io.WriteString(w, label)
-		}))
-	}
-	direct, first, second := server("direct"), server("first"), server("second")
-	defer direct.Close()
-	defer first.Close()
-	defer second.Close()
+			return
+		}
+		conn, rw, err := stdhttp.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			t.Error(err)
+			return
+		}
+		req, err := stdhttp.ReadRequest(rw.Reader)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer req.Body.Close()
+		if req.Method != stdhttp.MethodGet || req.Host != r.Host {
+			t.Errorf("unexpected tunneled request: %s %s, want GET %s", req.Method, req.Host, r.Host)
+		}
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(label), label)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func TestProxiedFingerprintClientSwitchesProxyAndCloses(t *testing.T) {
+	direct := fingerprintTestServer(t, "direct")
+	first := fingerprintTestServer(t, "first")
+	second := fingerprintTestServer(t, "second")
 	manager, err := NewProxyManager(ProxyConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +65,7 @@ func TestProxiedFingerprintClientSwitchesProxyAndCloses(t *testing.T) {
 	defer client.Close()
 	read := func(want string) {
 		t.Helper()
-		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, direct.URL, nil)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, direct, nil)
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -48,7 +77,7 @@ func TestProxiedFingerprintClientSwitchesProxyAndCloses(t *testing.T) {
 		}
 	}
 	read("direct")
-	for _, step := range []struct{ url, label string }{{first.URL, "first"}, {second.URL, "second"}, {"", "direct"}} {
+	for _, step := range []struct{ url, label string }{{first, "first"}, {second, "second"}, {"", "direct"}} {
 		applyProxy(t, manager, ProxyConfig{Enabled: step.url != "", URL: step.url})
 		select {
 		case <-client.Changes():
@@ -71,7 +100,7 @@ func TestProxiedFingerprintClientSwitchesProxyAndCloses(t *testing.T) {
 	if err := client.Refresh(); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("refresh after close: %v", err)
 	}
-	req, _ := http.NewRequest(http.MethodGet, direct.URL, nil)
+	req, _ := http.NewRequest(http.MethodGet, direct, nil)
 	if _, err := client.Do(req); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("request after close: %v", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -41,6 +42,24 @@ func filesUnderDirectory(directory string) predicate.File {
 
 func (r *scanRun) staleFiles() predicate.File {
 	return file.And(r.scanScope(), file.ScanIDNEQ(r.payload.ScanID))
+}
+
+// SQLite LIKE is case insensitive. Match the exact directory component used
+// by the walker, including native separators for local Windows libraries.
+func thumbnailFile(s *sql.Selector) {
+	column := s.C(file.FieldPath)
+	if filepath.Separator != '/' {
+		column = "replace(" + column + ", char(92), '/')"
+	}
+	s.Where(sql.ExprP("instr("+column+", ?) > 0", "/.@__thumb/"))
+}
+
+func withoutUserState() predicate.Movie {
+	return movie.And(movie.FavoriteEQ(false), movie.ManualCodeEQ(""), movie.Not(movie.HasWatchHistory()))
+}
+
+func removableMovieFile() predicate.File {
+	return file.Or(file.Not(thumbnailFile), file.HasMovieWith(withoutUserState()))
 }
 
 func (r *scanRun) scanScope() predicate.File {
@@ -198,7 +217,7 @@ func (r *scanRun) prepareReconcile(ctx context.Context, cfg export.Config) (_ ma
 // persists the export removals they require. Database work only.
 func (r *scanRun) reconcileCleanupTx(ctx context.Context, tx *ent.Tx) error {
 	stale := r.staleFiles()
-	movies, err := tx.File.Query().Where(stale).QueryMovie().IDs(ctx)
+	movies, err := tx.File.Query().Where(stale, removableMovieFile()).QueryMovie().IDs(ctx)
 	if err != nil {
 		return fmt.Errorf("find removed movie files: %w", err)
 	}

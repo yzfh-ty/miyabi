@@ -14,6 +14,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/library"
@@ -304,6 +305,71 @@ func importedEvents(t *testing.T) (*pipelineFixture, *lifeProvider, *life.Servic
 	client := &lifeProvider{accountID: f.source.AccountID}
 	svc := life.New(f.store.Client, client, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
 	return f, client, svc
+}
+
+func TestOrdinaryScanSkipsThumbnailDirectories(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	f.drive.addDirectory("11", "10", ".@__thumb")
+	f.drive.addFile("101", "11", "ABP-123.mp4", 2<<30, []byte("preview"))
+	if _, err := f.library.StartTraversal(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := f.runQueue(t); len(jobs) != 1 || f.tasksOfType(t, "scan")[0].Status != "done" || f.store.Client.File.Query().ExistX(ctx) {
+		t.Fatal("ordinary scan failed or indexed thumbnail cache")
+	}
+}
+
+func TestScanSkipsThumbnailDirectoriesAndRetiresOnlyOrphans(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	f.drive.addDirectory("31", "30", ".@__thumb")
+	f.drive.addDirectory("32", "31", "nested")
+	f.drive.addDirectory("33", "30", ".@__thumb-other")
+	f.drive.addFile("301", "32", "Movie.mp4", 1, []byte("x"))
+	f.drive.addFile("302", "31", "poster.jpg", 1, []byte("x"))
+	f.drive.addFile("303", "33", "Main.mp4", 1, []byte("v"))
+	db := f.store.Client
+	orphan := db.Movie.Create().SetCode("AAA-001").SaveX(ctx)
+	shared := db.Movie.Create().SetCode("BBB-002").SaveX(ctx)
+	other := db.Movie.Create().SetCode("CCC-003").SaveX(ctx)
+	db.File.Create().SetAccountID(f.source.AccountID).SetRootID("30").SetParentID("34").
+		SetFileID("305").SetMovieID(other.ID).SetName("Other.mp4").SetSize(1).
+		SetPath("/Imported/.@__THUMB/Other.mp4").ExecX(ctx)
+	for id, owner := range map[string]int{"301": orphan.ID, "304": shared.ID} {
+		db.File.Create().SetAccountID(f.source.AccountID).SetRootID("30").SetParentID("32").
+			SetFileID(id).SetMovieID(owner).SetName(id + ".mp4").SetSize(1).
+			SetPath("/Imported/.@__thumb/nested/" + id + ".mp4").ExecX(ctx)
+	}
+	db.File.Create().SetAccountID(f.source.AccountID).SetRootID("30").SetParentID("33").
+		SetFileID("303").SetMovieID(shared.ID).SetName("Main.mp4").SetSize(1).
+		SetPath("/Imported/.@__thumb-other/Main.mp4").ExecX(ctx)
+	// Large removals still require three consistent complete scans.
+	for i := range 3 {
+		if _, err := f.library.StartTraversal(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		f.runQueue(t)
+		if i < 2 && db.File.Query().CountX(ctx) != 4 {
+			t.Fatal("stale thumbnails were retired before cleanup was confirmed")
+		}
+	}
+	remaining := db.File.Query().WithMovie().OnlyX(ctx)
+	if remaining.FileID != "303" || remaining.Edges.Movie == nil || remaining.Edges.Movie.ID != shared.ID {
+		t.Fatal("incorrect associations after thumbnail cleanup")
+	}
+	if db.Movie.Query().CountX(ctx) != 2 || !db.Movie.Query().Where(movie.IDEQ(other.ID)).ExistX(ctx) {
+		t.Fatal("orphan cleanup must only apply to the exact thumbnail directory name")
+	}
+	client.events = []pan.LifeEvent{{Type: 2, FileID: "301", ParentID: "32", FileName: "Movie.mp4"}}
+	authorizeLife(t, svc, client.accountID)
+	if err := svc.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if _, err := os.Stat(filepath.Join(f.embyDir, "Imported", ".@__thumb")); !os.IsNotExist(err) || db.File.Query().CountX(ctx) != 1 {
+		t.Fatal("thumbnail cache imported after event")
+	}
 }
 
 func TestLifeBatchDeletesOnlyIndexedFiles(t *testing.T) {

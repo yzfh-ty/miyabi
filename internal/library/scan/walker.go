@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -26,6 +27,16 @@ import (
 	"github.com/ppxb/miyabi/internal/syncx"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
+
+// NAS thumbnail caches can contain JPEGs named after the original videos.
+func thumbnailDirectory(dir string) bool {
+	for part := range strings.SplitSeq(filepath.ToSlash(dir), "/") {
+		if part == ".@__thumb" {
+			return true
+		}
+	}
+	return false
+}
 
 // Scanner encapsulates the dependencies required to execute library scan jobs.
 type Scanner struct {
@@ -80,6 +91,9 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	source := sess.Source()
 	payload.Source = source
 	run.session = sess
+	if thumbnailDirectory(source.Directory.Path) {
+		return nil
+	}
 	if source.Directory.Prescraped {
 		return run.importPrescraped(ctx)
 	}
@@ -218,6 +232,9 @@ func (r *scanRun) runTarget(ctx context.Context, isResume bool) error {
 	}
 	r.payload.TargetPath = drive.FilePath(info.Path, info.Name)
 	r.payload.TargetFile = !info.IsDirectory
+	if thumbnailDirectory(r.payload.TargetPath) {
+		return nil
+	}
 	if r.payload.TargetFile {
 		if !domain.IsVideo(info.Name) {
 			return domain.E(domain.KindInvalid, "网盘下载结果不是视频文件", nil)
@@ -432,6 +449,10 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 	}
 	for next := 0; next < len(r.directories); next++ {
 		directory := r.directories[next]
+		// Events and saved checkpoints can start below a cache directory.
+		if thumbnailDirectory(directory.Path) {
+			continue
+		}
 		r.payload.Scan.CurrentPath = directory.Path
 		// Pause checks are cheap and run for every directory; progress and
 		// checkpoint writes are throttled because the queue grows with the source.
@@ -509,7 +530,7 @@ func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error
 	}, func(page pan.FilePage) (bool, error) {
 		for _, entry := range page.Files {
 			if entry.IsDirectory {
-				if directory.Shallow {
+				if directory.Shallow || thumbnailDirectory(entry.Name) {
 					continue
 				}
 				if err := r.discoverDirectory(ctx, directory, entry, &pending); err != nil {

@@ -40,7 +40,17 @@ func (r *scanRun) finishImport(ctx context.Context, cfg export.Config, base, key
 		}
 		return r.session.Commit(ctx, func(tx *ent.Tx) error {
 			if !r.payload.CleanupDeferred {
-				if _, err := tx.File.Delete().Where(r.staleFiles()).Exec(ctx); err != nil {
+				stale := r.staleFiles()
+				// Limit legacy cleanup to movies linked to stale thumbnail rows.
+				// Keep user state and let removeUnreferencedMovies check all mounts.
+				ids, err := tx.File.Query().Where(stale, thumbnailFile).QueryMovie().Where(withoutUserState()).IDs(ctx)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.File.Delete().Where(stale).Exec(ctx); err != nil {
+					return err
+				}
+				if _, _, err := removeUnreferencedMovies(ctx, tx, ids); err != nil {
 					return err
 				}
 			}

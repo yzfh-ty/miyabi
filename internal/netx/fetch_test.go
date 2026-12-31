@@ -175,14 +175,8 @@ func TestFingerprintClientSharesPolicy(t *testing.T) {
 }
 
 func TestFingerprintClientRefreshesProxyAndCloses(t *testing.T) {
-	labelServer := func(label string) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, label)
-		}))
-	}
-	direct, proxied := labelServer("direct"), labelServer("proxied")
-	defer direct.Close()
-	defer proxied.Close()
+	direct := fingerprintTestServer(t, "direct")
+	proxied := fingerprintTestServer(t, "proxied")
 	manager, err := NewProxyManager(ProxyConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -193,7 +187,7 @@ func TestFingerprintClientRefreshesProxyAndCloses(t *testing.T) {
 	}
 	read := func() string {
 		t.Helper()
-		response, err := client.Do(context.Background(), Request{URL: direct.URL}, Call{})
+		response, err := client.Do(context.Background(), Request{URL: direct}, Call{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +196,7 @@ func TestFingerprintClientRefreshesProxyAndCloses(t *testing.T) {
 	if got := read(); got != "direct" {
 		t.Fatalf("direct body = %q", got)
 	}
-	applyProxy(t, manager, ProxyConfig{Enabled: true, URL: proxied.URL})
+	applyProxy(t, manager, ProxyConfig{Enabled: true, URL: proxied})
 	deadline := time.Now().Add(2 * time.Second)
 	for read() != "proxied" {
 		if time.Now().After(deadline) {

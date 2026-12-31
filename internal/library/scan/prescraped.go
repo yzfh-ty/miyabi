@@ -177,6 +177,9 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 			return err
 		}
 		cloudPath := filepath.ToSlash(filepath.Join(source.Directory.Path, dir.Path))
+		if thumbnailDirectory(dir.Path) {
+			continue
+		}
 		if dir.ID != source.Directory.ID && knownFolders[dir.ID] == cloudPath && cloudPath != "" {
 			r.payload.Scan.DirectoriesSkipped++
 			continue
@@ -203,7 +206,7 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 				return errors.New("网盘文件名无法映射到导出目录")
 			}
 			if item.IsDirectory {
-				if !seen[item.ID] {
+				if !seen[item.ID] && !thumbnailDirectory(item.Name) {
 					seen[item.ID] = true
 					r.payload.Scan.DirectoriesDiscovered++
 					dirs = append(dirs, Directory{ID: item.ID, Path: filepath.Join(dir.Path, item.Name)})

@@ -119,6 +119,9 @@ func (s *LocalScanner) ScanWithObserver(ctx context.Context, rootDir string, obs
 			return nil
 		}
 		if d.IsDir() {
+			if thumbnailDirectory(path) {
+				return filepath.SkipDir
+			}
 			return s.notifyProgress(ctx, observe, result, path)
 		}
 		result.FilesScanned++
@@ -308,7 +311,7 @@ func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string
 	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
 		for batch := range slices.Chunk(missing, staleFileBatchSize) {
 			stale := file.And(indexed, file.IDIn(batch...))
-			movieIDs, err := tx.File.Query().Where(stale).QueryMovie().IDs(ctx)
+			movieIDs, err := tx.File.Query().Where(stale, removableMovieFile()).QueryMovie().IDs(ctx)
 			if err != nil {
 				return fmt.Errorf("find removed local movie files: %w", err)
 			}

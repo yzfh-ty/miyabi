@@ -29,7 +29,8 @@ func TestScanRefreshesOutdatedPostersOnceWithoutDownloadingCovers(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	cover := imaging.Paste(imaging.New(900, 600, color.White), imaging.Resize(face, 240, 0, imaging.Lanczos), image.Pt(30, 80))
+	// Keep the face on the front of the jacket, near the edge of the old crop.
+	cover := imaging.Paste(imaging.New(900, 600, color.White), imaging.Resize(face, 240, 0, imaging.Lanczos), image.Pt(410, 80))
 	encode := func(img image.Image) []byte {
 		t.Helper()
 		var buffer bytes.Buffer
