@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -344,8 +345,15 @@ func (s *actorSync) loadCatalog(ctx context.Context) (*actorCatalog, error) {
 				catalog.profileByActorName[row.Name] = row.Edges.Profile.ID
 			}
 		}
-		if row.Avatar != nil && *row.Avatar != "" {
-			catalog.avatarsByActorName[row.Name] = append(catalog.avatarsByActorName[row.Name], actorAvatar{provider: row.Provider, url: *row.Avatar})
+		// NFO is an import format, not an image provider. Its thumb can
+		// point to a local path inside another media server.
+		if row.Avatar == nil || *row.Avatar == "" || row.Provider == "nfo" {
+			continue
+		}
+		candidate := actorAvatar{provider: row.Provider, url: *row.Avatar}
+		avatars := catalog.avatarsByActorName[row.Name]
+		if !slices.Contains(avatars, candidate) {
+			catalog.avatarsByActorName[row.Name] = append(avatars, candidate)
 		}
 	}
 	profiles, err := s.db.ActorProfile.Query().

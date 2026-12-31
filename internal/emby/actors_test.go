@@ -216,6 +216,10 @@ func TestActorSync_NegativeCache(t *testing.T) {
 	svc := &actorSync{db: store.Client}
 	actorName := "nonexistent-actor"
 
+	// An imported local thumb cannot be fetched through a provider.
+	store.Client.Actor.Create().SetProvider("nfo").SetSourceID("legacy").SetName(actorName).
+		SetAvatar("/config/data/metadata/People/A/Actor/folder.jpg").ExecX(t.Context())
+
 	// Initially not cached
 	if svc.isAvatarNotFound(actorName) {
 		t.Fatal("expected actor not in negative cache initially")
@@ -238,9 +242,14 @@ func TestActorSync_NegativeCache(t *testing.T) {
 		t.Fatal("expected actor to be in negative cache after marking")
 	}
 
-	// Now add actor to DB
-	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("act-new").SetName(actorName).
-		SetAvatar("https://example.com/avatar.jpg").ExecX(t.Context())
+	// Multiple source records can refer to the same fallback image.
+	for _, id := range []string{"act-new", "act-copy"} {
+		store.Client.Actor.Create().SetProvider("javdb").SetSourceID(id).SetName(actorName).
+			SetAvatar("https://example.com/avatar.jpg").ExecX(t.Context())
+	}
+	if got := testCatalog(t, svc).avatarsByActorName[actorName]; len(got) != 1 || got[0].provider != "javdb" {
+		t.Fatal("expected a single fetchable avatar")
+	}
 
 	// Second lookup: hits negative cache, does not query DB or media fetcher
 	_, found, err = svc.findAvatar(t.Context(), nil, media, actorName, testCatalog(t, svc))

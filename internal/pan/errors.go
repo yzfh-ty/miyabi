@@ -46,6 +46,15 @@ type apiError struct {
 	Message string
 }
 
+// APIErrorCode exposes only the numeric code for diagnostics.
+func APIErrorCode(err error) (int, bool) {
+	var api *apiError
+	if errors.As(err, &api) {
+		return api.Code, true
+	}
+	return 0, false
+}
+
 func (err *apiError) Error() string {
 	return fmt.Sprintf("115 error %d: %s", err.Code, err.Message)
 }

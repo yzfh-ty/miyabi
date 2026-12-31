@@ -205,13 +205,23 @@ func (s *Service) failed(ctx context.Context, id string, entry subscription, cau
 	if err := database.SaveSetting(ctx, s.db, settingsKey, cfg); err != nil {
 		return err
 	}
-	// Upstream errors may contain signed URLs or credentials. Log only
-	// the same classified reason shown in the monitor settings.
+	// Keep raw upstream messages, signed URLs and file names out of the log.
 	var retry string
 	if entry.RetryAt > 0 {
 		retry = time.Unix(entry.RetryAt, 0).Format(time.RFC3339)
 	}
-	s.logger.WarnContext(ctx, "监控查询失败", "stage", stage, "reason", entry.Error, "retry_at", retry)
+	logger := s.logger.With("stage", stage, "reason", entry.Error, "retry_at", retry)
+	var match *matchError
+	if errors.As(cause, &match) {
+		logger = logger.With("operation", match.operation, "event_type", match.eventType, "error_kind", domain.KindOf(cause).String())
+	}
+	if code, ok := pan.APIErrorCode(cause); ok {
+		logger = logger.With("api_code", code)
+	}
+	if errors.As(cause, &status) {
+		logger = logger.With("http_status", status.StatusCode)
+	}
+	logger.WarnContext(ctx, "监控查询失败")
 	return nil
 }
 
@@ -379,6 +389,15 @@ func (s *Service) previousLocations(ctx context.Context, account string, events 
 
 func stem(name string) string { return strings.ToLower(strings.TrimSuffix(name, path.Ext(name))) }
 
+type matchError struct {
+	operation string
+	eventType int64
+	err       error
+}
+
+func (e *matchError) Error() string { return e.operation }
+func (e *matchError) Unwrap() error { return e.err }
+
 func (s *Service) collect(ctx context.Context, session drive.Session, roots []domain.LibrarySource, events []pan.LifeEvent) (targets, error) {
 	result := make(targets)
 	mounted := make(map[string]domain.LibrarySource)
@@ -387,7 +406,7 @@ func (s *Service) collect(ctx context.Context, session drive.Session, roots []do
 	}
 	matched, err := s.previousLocations(ctx, session.Source().AccountID, events, mounted, result)
 	if err != nil {
-		return nil, err
+		return nil, &matchError{operation: "查询原位置", err: err}
 	}
 	// Resolve a shared parent only once, even for a large multi-file upload.
 	infoByID := map[string]pan.FileInfo{}
@@ -421,12 +440,18 @@ func (s *Service) collect(ctx context.Context, session drive.Session, roots []do
 			continue
 		}
 		owner, known := mounted[id]
+		// 115 uses 0 for the drive root, which get_info rejects. A root
+		// mount is already matched above, and previousLocations has kept
+		// removals from the old mount even when the new parent is the root.
+		if id == "0" && !known {
+			continue
+		}
 		var info pan.FileInfo
 		if !known {
 			var err error
 			info, err = resolve(id)
 			if err != nil {
-				return nil, err
+				return nil, &matchError{operation: "查询文件详情", eventType: event.Type, err: err}
 			}
 			if info.ID == "" {
 				continue
@@ -453,8 +478,13 @@ func (s *Service) collect(ctx context.Context, session drive.Session, roots []do
 				// Legacy indexes can lack a row for a folder containing only
 				// subdirectories. Check its parent for a newly recreated namesake.
 				children, err := drive.DirectoryEntries(ctx, sessionForRoot{Session: session, root: owner}, id)
+				if errors.Is(err, pan.ErrNotFound) {
+					// The parent disappeared after lookup. Keep the ID-based
+					// removal, but don't remove a possible replacement by path.
+					continue
+				}
 				if err != nil {
-					return nil, err
+					return nil, &matchError{operation: "检查同名目录", eventType: event.Type, err: err}
 				}
 				if !slices.ContainsFunc(children, func(f pan.File) bool { return f.IsDirectory && f.Name == event.DirectoryName }) {
 					batch.RemovedDirs[path.Join(parent, event.DirectoryName)] = event.FileID

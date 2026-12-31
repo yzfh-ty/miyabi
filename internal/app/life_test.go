@@ -355,6 +355,81 @@ func TestLifeBatchDeletesOnlyIndexedFiles(t *testing.T) {
 	}
 }
 
+func TestLifeRootRemovalDoesNotBlockMountedEvents(t *testing.T) {
+	ctx := t.Context()
+	f, client, svc := importedEvents(t)
+	stub := stubOf(t, f.driveService)
+	stub.info = func(_ context.Context, _, id string) (pan.FileInfo, error) {
+		if id == "0" {
+			t.Fatal("115 rejects get_info for the drive root")
+		}
+		return pan.FileInfo{}, pan.ErrNotFound
+	}
+	stub.list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		return pan.FilePage{}, pan.ErrNotFound
+	}
+	client.events = []pan.LifeEvent{
+		{Type: 22, FileID: "41", ParentID: "0", DirectoryName: "Outside"},
+		{Type: 2, FileID: "42", ParentID: "11"},
+		{Type: 22, FileID: "43", ParentID: "30", DirectoryName: "Gone"},
+		{Type: 2, FileID: "44", ParentID: "30", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 4}},
+	}
+	authorizeLife(t, svc, client.accountID)
+	result, err := svc.SyncNow(ctx)
+	jobs := f.tasksOfType(t, "scan")
+	if err != nil || result.Checked != 1 || result.Changed != 1 || len(jobs) != 1 {
+		t.Fatalf("mixed batch: %+v, %v", result, err)
+	}
+	payload, err := tasks.DecodePayload[domain.ScanPayload](jobs[0].Payload)
+	if err != nil || payload.Changes == nil {
+		t.Fatalf("missing event changes: %v", err)
+	}
+	changes := payload.Changes
+	if _, ok := changes.Removed["43"]; !ok || len(changes.Removed) != 1 || len(changes.RemovedDirs) != 0 {
+		t.Fatalf("expected only the confirmed ID removal: %+v", changes)
+	}
+	if len(changes.Folders) != 1 || !changes.Folders["30"].Files["44"] {
+		t.Fatalf("missing upload or unrelated folder: %+v", changes.Folders)
+	}
+	client.events = nil
+	if _, err := svc.SyncNow(ctx); err != nil || len(client.cursors) != 2 || client.cursors[1].ID != 4 {
+		t.Fatalf("cursor did not advance with the queued scan: %v", err)
+	}
+}
+
+func TestLifeMatchFailureRetainsCursorAndRedactsCause(t *testing.T) {
+	ctx := t.Context()
+	f, client, _ := importedEvents(t)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	svc := life.New(f.store.Client, client, logger, f.driveService.Mounts, f.driveService.OpenSource, f.library.EnqueueEventScan)
+	client.events = []pan.LifeEvent{
+		{Type: 2, FileID: "40", ParentID: "30"},
+		{Type: 6, FileID: "41", LifeCursor: pan.LifeCursor{Time: time.Now().Unix(), ID: 2}},
+	}
+	stub := stubOf(t, f.driveService)
+	stub.info = func(context.Context, string, string) (pan.FileInfo, error) {
+		return pan.FileInfo{}, &domain.HTTPError{Source: "sensitive-upstream", StatusCode: 503}
+	}
+	authorizeLife(t, svc, client.accountID)
+	result, err := svc.SyncNow(ctx)
+	if err != nil || result.Failed != 1 || len(f.tasksOfType(t, "scan")) != 0 {
+		t.Fatalf("partial match committed: %+v, %v", result, err)
+	}
+	if strings.Contains(logs.String(), "sensitive-upstream") || !strings.Contains(logs.String(), "查询文件详情") ||
+		!strings.Contains(logs.String(), `"event_type":6`) || !strings.Contains(logs.String(), `"http_status":503`) {
+		t.Fatal("missing diagnostic fields or leaked upstream error")
+	}
+	if next, err := svc.SyncNow(ctx); err != nil || next.Deferred != 1 {
+		t.Fatalf("backoff ignored: %+v %v", next, err)
+	}
+	authorizeLife(t, svc, client.accountID)
+	client.events = nil
+	if _, err := svc.SyncNow(ctx); err != nil || len(client.cursors) != 2 || client.cursors[0] != client.cursors[1] {
+		t.Fatalf("lost failed batch: %v", err)
+	}
+}
+
 func TestLifeRootUploadSkipsOtherFilesAndSubtrees(t *testing.T) {
 	ctx := t.Context()
 	f, client, svc := importedEvents(t)
