@@ -168,6 +168,10 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 	for _, dir := range dirs {
 		seen[dir.ID] = true
 	}
+	listing := r.session
+	if source.Provider == drive.Provider115 && r.scanner.pace != nil {
+		listing = pacedSession{Session: r.session, run: r}
+	}
 	var failed []error
 	r.payload.Scan = domain.ScanProgress{Stage: "scanning", DirectoriesDiscovered: len(dirs)}
 	for len(dirs) > 0 {
@@ -184,12 +188,12 @@ func (r *scanRun) importPrescraped(ctx context.Context) error {
 			r.payload.Scan.DirectoriesSkipped++
 			continue
 		}
-		entries, err := drive.DirectoryEntries(ctx, r.session, dir.ID)
+		entries, err := drive.DirectoryEntries(ctx, listing, dir.ID)
 		if errors.Is(err, drive.ErrDirectoryIncomplete) {
 			if err := r.recordDirectoryRetry(ctx); err != nil {
 				return err
 			}
-			entries, err = drive.DirectoryEntries(ctx, r.session, dir.ID)
+			entries, err = drive.DirectoryEntries(ctx, listing, dir.ID)
 		}
 		if err != nil {
 			return err

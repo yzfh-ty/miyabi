@@ -793,6 +793,60 @@ func TestSyncNowTargetsOnlyChangedFolderAndRecoversGap(t *testing.T) {
 	}
 }
 
+func TestPrescrapedScanPacesEveryPageAndRetry(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := importedEvents(t)
+	var calls []string
+	f.library = library.New(f.store.Client, f.driveService, f.tasks, f.images, library.Options{
+		ExportManager: export.NewManager(export.Config{EmbyDir: f.embyDir, PublicURL: "http://127.0.0.1:8080"}),
+		Pacing: func(context.Context) error {
+			calls = append(calls, "pace")
+			return nil
+		},
+	})
+	f.drive.addFile("301", "30", "Film.mp4", 1, []byte("v"))
+	f.drive.addFile("302", "30", "Film.nfo", 3, []byte("nfo"))
+	retried := false
+	stubOf(t, f.driveService).list = func(ctx context.Context, token, id string, offset, limit int) (pan.FilePage, error) {
+		calls = append(calls, fmt.Sprint(offset))
+		page, err := f.drive.List(ctx, token, id, offset, 1)
+		if offset == 1 && !retried {
+			page.Total++
+			retried = true
+		}
+		return page, err
+	}
+	if _, err := f.library.StartTraversal(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if fmt.Sprint(calls) != "[pace 0 pace 1 pace 0 pace 1]" || f.store.Client.File.Query().CountX(ctx) != 1 {
+		t.Fatalf("unexpected page sequence or failed import: %v", calls)
+	}
+}
+
+func TestPrescrapedScanHonorsPauseDuringCooldown(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := importedEvents(t)
+	f.library = library.New(f.store.Client, f.driveService, f.tasks, f.images, library.Options{
+		ExportManager: export.NewManager(export.Config{EmbyDir: f.embyDir, PublicURL: "http://127.0.0.1:8080"}),
+		Pacing: func(ctx context.Context) error {
+			return f.tasks.SetLibraryPaused(ctx, true)
+		},
+	})
+	stubOf(t, f.driveService).list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		t.Fatal("requested a page after the library was paused")
+		return pan.FilePage{}, nil
+	}
+	if _, err := f.library.StartTraversal(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	f.runQueue(t)
+	if status := f.store.Client.Task.Query().OnlyX(ctx).Status; status != task.StatusQueued {
+		t.Fatalf("paused scan status = %v", status)
+	}
+}
+
 func TestPrescrapedDiscoveryAndExplicitRepair(t *testing.T) {
 	ctx := t.Context()
 	f, client, svc := importedEvents(t)
